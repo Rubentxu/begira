@@ -20,6 +20,13 @@
 //! exponen `GET /screen` (instantánea o diff `?since=N`) y
 //! `POST /resize?cols=&rows=` (control del propietario). Sin
 //! `--pty`, `/screen` responde 409 y nada cambia respecto a BEG-001.
+//!
+//! La misma salida alimenta el aviso de fin de comando (BEG-003,
+//! `notice.rs`): marcas OSC 133 observadas pasivamente o indicios
+//! (patrón, silencio, prompt) quedan en un registro retenido que se
+//! entrega desde un cursor por `GET /events?since=N&timeout_ms=T`.
+//! Sin `--pty`, `/events` responde 409 igual que `/screen`; la
+//! salida del proceso sigue siendo ámbito de `/wait` (BEG-001).
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -33,6 +40,7 @@ use std::time::{Duration, Instant};
 use crate::evidence::{
     render_marks_json, Actor, EvidenceWindow, InstanceId, Source, SystemClock, WindowConfig,
 };
+use crate::notice::{EventKind, NoticeConfig, NoticeEvent, NoticeStore};
 use crate::protocol::{
     parse_cols_rows, parse_id_param, parse_request_head, parse_since, parse_timeout_ms,
     render_http_response, render_state_json, Outcome, Request, Route, SessionState, REVOKED_JSON,
@@ -63,6 +71,9 @@ struct Inner {
     evidence: Mutex<EvidenceWindow<SystemClock>>,
     screen: Option<Arc<Mutex<Screen>>>,
     pty: Mutex<Option<Arc<PtyHandle>>>,
+    /// Avisos de fin de comando (BEG-003); solo con PTY, como la
+    /// pantalla. Retenido en memoria, nunca en disco.
+    notice: Option<Arc<NoticeStore>>,
 }
 
 impl Inner {
@@ -110,6 +121,9 @@ impl Inner {
             Outcome::Signal(signal) => format!("outcome=signal signal={signal}"),
         };
         self.record_supervisor("session_finished", &detail);
+        if let Some(notice) = &self.notice {
+            notice.mark_closed();
+        }
         self.cond.notify_all();
     }
 
@@ -118,6 +132,9 @@ impl Inner {
         s.revoked = true;
         drop(s);
         self.record_supervisor("session_revoked", "state=revoked");
+        if let Some(notice) = &self.notice {
+            notice.mark_closed();
+        }
         self.cond.notify_all();
     }
 
@@ -128,6 +145,46 @@ impl Inner {
     fn record_supervisor(&self, kind: &str, detail: &str) {
         let mut evidence = self.evidence.lock().unwrap();
         let _ = evidence.record(Source::Supervisor, Actor::Supervisor, kind, detail);
+    }
+
+    /// Alimenta la salida de la PTY al detector de fin de comando
+    /// (BEG-003) y anota cada fin en la ventana de evidencia como
+    /// hecho de sesión (aditivo: no cambia la semántica de BEG-005).
+    fn notice_feed(&self, bytes: &[u8]) {
+        if let Some(notice) = &self.notice {
+            let emitted = notice.feed(bytes);
+            for ev in &emitted {
+                self.record_notice_event(ev);
+            }
+        }
+    }
+
+    /// Tick de silencio (BEG-003) con el reloj del sistema.
+    fn notice_tick(&self) {
+        if let Some(notice) = &self.notice {
+            let emitted = notice.tick();
+            for ev in &emitted {
+                self.record_notice_event(ev);
+            }
+        }
+    }
+
+    fn record_notice_event(&self, ev: &NoticeEvent) {
+        if ev.kind != EventKind::CommandFinished {
+            return;
+        }
+        let code = ev
+            .code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let detail = format!(
+            "origin={} certainty={} code={}",
+            ev.origin.as_str(),
+            ev.certainty.as_str(),
+            code
+        );
+        let mut evidence = self.evidence.lock().unwrap();
+        let _ = evidence.record(Source::Session, Actor::System, "command_finished", &detail);
     }
 
     fn freeze_mark(&self) -> crate::evidence::Mark {
@@ -187,6 +244,7 @@ pub fn run(
     socket: &Path,
     retain: Duration,
     pty_size: Option<(u16, u16)>,
+    notice_config: NoticeConfig,
     cmd: &[String],
 ) -> std::io::Result<i32> {
     if cmd.is_empty() {
@@ -208,6 +266,8 @@ pub fn run(
 
     let screen_arc: Option<Arc<Mutex<Screen>>> = pty_size
         .map(|(cols, rows)| Arc::new(Mutex::new(Screen::new(cols as usize, rows as usize))));
+    let notice_arc: Option<Arc<NoticeStore>> =
+        pty_size.map(|_| Arc::new(NoticeStore::new(notice_config)));
     let inner = Arc::new(Inner {
         state: Mutex::new(Shared {
             outcome: None,
@@ -222,6 +282,7 @@ pub fn run(
         )),
         screen: screen_arc.clone(),
         pty: Mutex::new(None),
+        notice: notice_arc.clone(),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -230,6 +291,7 @@ pub fn run(
 
     if let Some((cols, rows)) = pty_size {
         let screen_sink = screen_arc.clone().expect("screen creado arriba");
+        let sink_inner = Arc::clone(&inner);
         let replay: Arc<Mutex<std::collections::VecDeque<u8>>> =
             Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let handle = crate::pty::spawn(cmd, cols, rows, move |bytes| {
@@ -246,7 +308,16 @@ pub fn run(
                 }
             }
             screen_sink.lock().unwrap().feed_bytes(bytes);
+            sink_inner.notice_feed(bytes);
         })?;
+        // Tick periódico del silencio (BEG-003): sin salida no hay
+        // trozos que alimenten al detector, así que un hilo liviano
+        // comprueba si el silencio ya es indicio. Muere con el proceso.
+        let tick_inner = Arc::clone(&inner);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(50));
+            tick_inner.notice_tick();
+        });
         let handle_arc = Arc::new(handle);
         *inner.pty.lock().unwrap() = Some(Arc::clone(&handle_arc));
         let waiter_inner = Arc::clone(&inner);
@@ -464,6 +535,28 @@ fn respond(
                 (200, "OK", body)
             }
         },
+        Some(Route::Events) => match &inner.notice {
+            None => (
+                409,
+                "Conflict",
+                "{\"error\":\"pty_not_enabled\"}".to_string(),
+            ),
+            Some(store) => {
+                let since = since.unwrap_or(0);
+                let result = match timeout_ms {
+                    Some(ms) => store.wait_since(since, Some(Duration::from_millis(ms))),
+                    None => store.snapshot_since(since),
+                };
+                match result {
+                    Ok(batch) => (200, "OK", batch.to_json()),
+                    Err(head) => (
+                        409,
+                        "Conflict",
+                        format!("{{\"error\":\"cursor_ahead\",\"head\":{head}}}"),
+                    ),
+                }
+            }
+        },
         Some(Route::Resize) => {
             let (cols, rows) = dims.expect("dims validados en handle_connection");
             match inner.resize_pty(cols, rows) {
@@ -523,6 +616,7 @@ mod tests {
                 &server_socket,
                 Duration::from_secs(5),
                 None,
+                NoticeConfig::default(),
                 &["/bin/true".to_string()],
             )
             .unwrap()

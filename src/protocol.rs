@@ -106,6 +106,10 @@ pub enum Route {
     /// Redimensionar la PTY (BEG-002): única escritura (control del
     /// propietario, mismo socket `0600`); `?cols=N&rows=M`.
     Resize,
+    /// Avisos de fin de comando (BEG-003): eventos retenidos desde
+    /// un cursor, `?since=N&timeout_ms=T` (sin `timeout_ms`, lote
+    /// inmediato). Solo en sesiones PTY.
+    Events,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -129,13 +133,16 @@ impl Request {
             "/evidence" => Some(Route::Evidence),
             "/screen" => Some(Route::Screen),
             "/resize" => Some(Route::Resize),
+            "/events" => Some(Route::Events),
             _ => None,
         }
     }
 
     pub fn method_allowed(&self) -> bool {
         match self.route() {
-            Some(Route::Status) | Some(Route::Wait) | Some(Route::Screen) => self.method == "GET",
+            Some(Route::Status) | Some(Route::Wait) | Some(Route::Screen) | Some(Route::Events) => {
+                self.method == "GET"
+            }
             Some(Route::Revoke) => self.method == "DELETE" || self.method == "POST",
             Some(Route::Mark) => self.method == "POST" || self.method == "DELETE",
             Some(Route::Marks) | Some(Route::Evidence) => self.method == "GET",
@@ -403,6 +410,19 @@ mod tests {
         assert!(parse_cols_rows("/resize?cols=1001&rows=10").is_err());
         assert!(parse_cols_rows("/resize?cols=x&rows=10").is_err());
         assert!(parse_cols_rows("/resize").is_err());
+    }
+
+    #[test]
+    fn events_route_and_method() {
+        let r = parse_request_head("GET /events?since=4&timeout_ms=250 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Events));
+        assert!(r.method_allowed());
+        // El cursor de eventos reusa `since` (como el diff de pantalla).
+        assert_eq!(parse_since(&r.target), Ok(Some(4)));
+        assert_eq!(parse_timeout_ms(&r.target), Ok(Some(250)));
+        let r = parse_request_head("POST /events HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Events));
+        assert!(!r.method_allowed());
     }
 
     #[test]

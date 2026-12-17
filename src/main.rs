@@ -9,10 +9,11 @@
 //! lo expira sin matar al comando.
 //!
 //! Subcomandos: run, serve (interno), status, wait, revoke, mark,
-//! evidence, discard, help, version.
+//! evidence, discard, screen, resize, events, help, version.
 
 mod client;
 mod evidence;
+mod notice;
 mod protocol;
 mod pty;
 mod screen;
@@ -31,7 +32,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|shoulder|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|shoulder|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -50,6 +51,7 @@ fn main() {
         Some("mark") => cmd_client(&args[1..], "POST", "/mark"),
         Some("evidence") => cmd_client(&args[1..], "GET", "/evidence"),
         Some("discard") => cmd_discard(&args[1..]),
+        Some("events") => cmd_events(&args[1..]),
         Some("screen") => cmd_screen(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
@@ -65,13 +67,15 @@ fn print_help() {
     println!(
         "begira {} — compartir la espera de un comando local (socket Unix, solo lectura)\n\
          \n\
-         begira run [--socket RUTA] [--retain-secs N] [--pty] [--cols N] [--rows N] -- <comando> [argumentos...]\n\
+         begira run [--socket RUTA] [--retain-secs N] [--pty] [--cols N] [--rows N] [--end-pattern TEXTO] [--prompt-pattern TEXTO] [--silence-ms N] -- <comando> [argumentos...]\n\
          \x20   Ejecuta el comando en un supervisor desacoplado, imprime una única\n\
          \x20   instrucción de descubrimiento local y espera su resultado.\n\
          \x20   El primer plano sale con el código del comando (128+señal si muere por señal).\n\
          \x20   Retención del resultado tras terminar: --retain-secs (defecto {DEFAULT_RETAIN_SECS}).\n\
          \x20   --pty ejecuta el comando en una PTY observada (sin entrada) con vista\n\
          \x20   en /screen; tamaño: --cols/--rows, la terminal propia o 80x24.\n\
+         \x20   --end-pattern/--prompt-pattern TEXTO (literales) y --silence-ms N\n\
+         \x20   (defecto 5000) configuran los indicios de fin de comando (BEG-003).\n\
          \n\
          begira status --socket RUTA      Estado actual: running | finished (JSON)\n\
          begira wait   --socket RUTA [--timeout-ms N]\n\
@@ -92,6 +96,12 @@ fn print_help() {
          \x20                                 (snapshot_required=true si debe pedir una nueva).\n\
          begira resize --socket RUTA --cols N --rows M\n\
          \x20                                 Redimensiona la PTY (SIGWINCH) y su modelo.\n\
+         begira events --socket RUTA [--since N] [--timeout-ms N]\n\
+         \x20                                 Avisos de fin de comando (--pty): eventos desde\n\
+         \x20                                 el cursor N (defecto 0); con --timeout-ms espera\n\
+         \x20                                 hasta que llegue alguno o venza el plazo.\n\
+         \x20                                 Certeza (OSC 133) o indicio (patrón/silencio/\n\
+         \x20                                 prompt), siempre con origen y código o null.\n\
          \n\
          begira shoulder discover --url http://127.0.0.1:PUERTO/TOKEN [--state FICHERO]\n\
          \x20                                 Descubre la guía de una sesión de Shoulder ya\n\
@@ -118,6 +128,7 @@ fn print_help() {
          \x20   curl --unix-socket RUTA http://localhost/evidence\n\
          \x20   curl -X DELETE --unix-socket 'RUTA' 'http://localhost/mark?id=1'\n\
          \x20   curl --unix-socket RUTA http://localhost/screen?since=N\n\
+         \x20   curl --unix-socket RUTA 'http://localhost/events?since=N&timeout_ms=T'\n\
          \n\
          begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
@@ -133,6 +144,9 @@ struct RunArgs {
     pty: bool,
     cols: Option<u16>,
     rows: Option<u16>,
+    end_pattern: Option<String>,
+    prompt_pattern: Option<String>,
+    silence_ms: u64,
     cmd: Vec<String>,
 }
 
@@ -144,6 +158,9 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
         pty: false,
         cols: None,
         rows: None,
+        end_pattern: None,
+        prompt_pattern: None,
+        silence_ms: notice::DEFAULT_SILENCE_MS,
         cmd: Vec::new(),
     };
     let mut i = 0;
@@ -178,6 +195,37 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
             }
             "--pty" => {
                 out.pty = true;
+            }
+            "--end-pattern" | "--prompt-pattern" => {
+                let flag = args[i].clone();
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} necesita un texto"))?;
+                if v.is_empty() || v.chars().count() > notice::MAX_PATTERN_CHARS {
+                    return Err(format!(
+                        "{flag} inválido: vacío o mayor que {} caracteres",
+                        notice::MAX_PATTERN_CHARS
+                    ));
+                }
+                if flag == "--end-pattern" {
+                    out.end_pattern = Some(v.clone());
+                } else {
+                    out.prompt_pattern = Some(v.clone());
+                }
+            }
+            "--silence-ms" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--silence-ms necesita un número".to_string())?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| format!("--silence-ms inválido: {v}"))?;
+                if !(1..=600_000).contains(&n) {
+                    return Err(format!("--silence-ms fuera de rango 1..=600000: {v}"));
+                }
+                out.silence_ms = n;
             }
             "--cols" | "--rows" => {
                 let flag = args[i].clone();
@@ -349,6 +397,15 @@ fn cmd_run(args: &[String]) -> i32 {
             .arg("--rows")
             .arg(rows.to_string());
     }
+    if let Some(p) = &parsed.end_pattern {
+        supervisor.arg("--end-pattern").arg(p);
+    }
+    if let Some(p) = &parsed.prompt_pattern {
+        supervisor.arg("--prompt-pattern").arg(p);
+    }
+    supervisor
+        .arg("--silence-ms")
+        .arg(parsed.silence_ms.to_string());
     supervisor
         .arg("--")
         .args(&parsed.cmd)
@@ -403,7 +460,10 @@ fn cmd_run(args: &[String]) -> i32 {
     // Única instrucción de descubrimiento local (una línea por stderr).
     let screen_hint = if pty_size.is_some() {
         format!(
-            " · pantalla: curl --unix-socket {} http://localhost/screen",
+            " · pantalla: curl --unix-socket {} http://localhost/screen \
+             · avisos de fin de comando: curl --unix-socket {} \
+             http://localhost/events",
+            socket.display(),
             socket.display()
         )
     } else {
@@ -469,10 +529,16 @@ fn cmd_serve(args: &[String]) -> i32 {
     } else {
         None
     };
+    let notice_config = notice::NoticeConfig::new(
+        parsed.end_pattern.clone(),
+        parsed.prompt_pattern.clone(),
+        parsed.silence_ms,
+    );
     match serve::run(
         &socket,
         Duration::from_secs(parsed.retain_secs),
         pty_size,
+        notice_config,
         &parsed.cmd,
     ) {
         Ok(code) => code,
@@ -818,6 +884,41 @@ fn cmd_shoulder(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_events(args: &[String]) -> i32 {
+    let parsed = match parse_client_socket(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("begira events: {e}");
+            return 2;
+        }
+    };
+    let mut target = match parsed.since {
+        Some(n) => format!("/events?since={n}"),
+        None => "/events".to_string(),
+    };
+    if let Some(ms) = parsed.timeout_ms {
+        let sep = if parsed.since.is_some() { '&' } else { '?' };
+        target.push_str(&format!("{sep}timeout_ms={ms}"));
+    }
+    match client::request(&parsed.socket, "GET", &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira events: no se pudo contactar el servidor en {}: {e}",
+                parsed.socket.display()
+            );
+            1
+        }
+    }
+}
+
 fn cmd_resize(args: &[String]) -> i32 {
     let parsed = match parse_client_socket(args) {
         Ok(a) => a,
@@ -937,6 +1038,54 @@ mod tests {
         let b = parse_run_args(&["--".into(), "true".into()], false).unwrap();
         assert_eq!(b.retain_secs, DEFAULT_RETAIN_SECS);
         assert!(parse_run_args(&["sleep".into()], false).is_err());
+    }
+
+    #[test]
+    fn parse_run_args_notice_flags() {
+        let a = parse_run_args(
+            &[
+                "--pty".into(),
+                "--end-pattern".into(),
+                "FIN".into(),
+                "--prompt-pattern".into(),
+                "$ ".into(),
+                "--silence-ms".into(),
+                "400".into(),
+                "--".into(),
+                "sh".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(a.end_pattern.as_deref(), Some("FIN"));
+        assert_eq!(a.prompt_pattern.as_deref(), Some("$ "));
+        assert_eq!(a.silence_ms, 400);
+        // Defecto: silencio de 5 s sin patrones.
+        let b = parse_run_args(&["--".into(), "sh".into()], false).unwrap();
+        assert_eq!(b.silence_ms, notice::DEFAULT_SILENCE_MS);
+        assert_eq!(b.silence_ms, 5_000);
+        assert!(b.end_pattern.is_none() && b.prompt_pattern.is_none());
+        // Inválidos: patrón vacío y silencio fuera de rango.
+        assert!(parse_run_args(
+            &["--end-pattern".into(), "".into(), "--".into(), "sh".into()],
+            false
+        )
+        .is_err());
+        assert!(parse_run_args(
+            &["--silence-ms".into(), "0".into(), "--".into(), "sh".into()],
+            false
+        )
+        .is_err());
+        assert!(parse_run_args(
+            &[
+                "--silence-ms".into(),
+                "abc".into(),
+                "--".into(),
+                "sh".into()
+            ],
+            false
+        )
+        .is_err());
     }
 
     #[test]
