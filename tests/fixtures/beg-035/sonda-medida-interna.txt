@@ -1,0 +1,60 @@
+Sonda BEG-035: geometría interna del contrato público de NextDraw
+(solo lectura, 2026-12-17). Pregunta: ¿qué medida interna expone hoy
+el contrato para decidir si un recorte nace en la medición del texto
+o en la caja aplicada durante la exportación?
+
+Hallazgo: NO hay medida interna de texto utilizable en el contrato
+público v1. Lo que sí existe, verificado en el repo de NextDraw sin
+modificarlo:
+
+1. Elemento del contrato v1 (crates/nextdraw-core/src/semantic.rs,
+   fn contract_element): id, kind, order, label{text,source}, meta,
+   bounds{x,y,width,height,angle}, frame, groups, locked, container,
+   directed, bindings{start,end,boundText,attached},
+   capabilities{readable,editable}. Sin ancho medido del texto, sin
+   fontSize/fontFamily y sin unidades/escala declaradas de medición.
+2. bounds es la caja dibujada (scene.drawn_bounds -> get_bounds en
+   crates/nextdraw-core/src/bounds.rs). Para un elemento de texto,
+   get_bounds usa su caja almacenada (x,y,width,height): el propio
+   código dice que el glifo se pinta dentro de esa caja y que la
+   caja, no las métricas del glifo, es lo que el kernel reporta
+   ("The measurer (a future cycle) would change this"). Es decir:
+   bounds responde "qué caja tiene asignada", no "qué midió".
+3. El SVG exportado (crates/nextdraw-core/src/svg.rs, text_element)
+   emite por fila: <text data-id x y font-family font-size
+   text-anchor direction transform>. Sin ancho medido, sin
+   textLength y sin la caja del contenedor por texto. La raíz del
+   SVG sí declara width/height (es lo que lee svgSizeOf en
+   client/export.mjs), pero es el tamaño del documento rasterizado,
+   no la medida de ningún texto.
+4. La única medición real de texto está en el cliente y no cruza la
+   fachada: ctx.measureText(text).width en
+   client/text-editor-wiring.mjs (marcos de nombre y caret del
+   editor). Ni semantic-facade.mjs (getElement/queryElements/
+   getConnections/getSceneSummary) ni el adaptador WebMCP
+   (client/webmcp-adapter.mjs) exponen esa medida ni la invocan.
+
+Consecuencia para BEG-035: con las lecturas autorizadas de hoy no se
+puede distinguir "medida interna corta" de "caja estrecha", porque
+solo llega la caja almacenada. La explicación de origen se construye
+consumiendo una muestra de medida interna cuando el anfitrión
+autorizado la entregue (mismo sello BEG-017, destino y operación
+exactos), y sin ella se conserva el diagnóstico de representación
+de BEG-019 declarando la falta. Las muestras de las pruebas son un
+doble fiel (provenance "doble-fiel") construido desde bounds.width
+y la forma ctx.measureText del contrato público; nunca se presentan
+como montaje real ni como medida autorizada.
+
+Requisito registrado contra NextDraw (NO resuelto, fuera de alcance
+escribir en ese repo): el contrato v1 debe exponer, por elemento de
+texto, la medida que la propia escena calcula para ese texto. Forma
+mínima propuesta, junto a bounds en contract_element
+(crates/nextdraw-core/src/semantic.rs):
+  "textMeasure": {"width": <f64>, "height": <f64>,
+                   "fontSize": <f64>, "fontFamily": <string>,
+                   "units": "scene", "scale": 1000}
+o, en su lugar, una lectura dedicada en la fachada (p. ej.
+getTextMeasure(id)) con el mismo sello de sesión. Con eso, Begira
+podrá vincular la medida a texto/revisión/vista/destino/operación
+sin doble. Hasta entonces este requisito sigue abierto: no se da
+por resuelto.

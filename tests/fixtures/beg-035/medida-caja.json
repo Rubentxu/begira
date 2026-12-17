@@ -1,0 +1,28 @@
+{
+  "request": {
+    "container_id": "box-1",
+    "text_id": "txt-1",
+    "declared_style": {"font_family": "Excalifont", "font_size_milli": 20000, "font_weight": 400},
+    "stamp": {"instance": "inst-a", "document": "doc-a", "source": "webmcp-doc-a", "revision": "7", "view": "100%"},
+    "font_family": "Excalifont",
+    "zoom_permille": 1000,
+    "scale_permille": 1000,
+    "destination": "copia-beg-035",
+    "operation": "export-png"
+  },
+  "samples": [
+    {"stage": "screen", "stamp": {"instance": "inst-a", "document": "doc-a", "source": "webmcp-doc-a", "revision": "7", "view": "100%"}, "container_id": "box-1", "text_id": "txt-1", "font_family": "Excalifont", "zoom_permille": 1000, "scale_permille": 1000, "destination": "copia-beg-035", "declared_style": {"font_family": "Excalifont", "font_size_milli": 20000, "font_weight": 400}, "applied_style": {"font_family": "Excalifont", "font_size_milli": 20000, "font_weight": 400}, "measured": {"width_milli": 90000, "units": "px", "scale_permille": 1000}, "box": {"width_milli": 120000, "units": "px", "scale_permille": 1000}, "origin": "already-available"},
+    {"stage": "svg", "stamp": {"instance": "inst-a", "document": "doc-a", "source": "webmcp-doc-a", "revision": "7", "view": "100%"}, "container_id": "box-1", "text_id": "txt-1", "font_family": "Excalifont", "zoom_permille": 1000, "scale_permille": 1000, "destination": "copia-beg-035", "declared_style": {"font_family": "Excalifont", "font_size_milli": 20000, "font_weight": 400}, "applied_style": {"font_family": "Excalifont", "font_size_milli": 20000, "font_weight": 400}, "measured": {"width_milli": 90000, "units": "px", "scale_permille": 1000}, "box": {"width_milli": 120000, "units": "px", "scale_permille": 1000}, "origin": {"authorized-copy": "copia-beg-035"}},
+    {"stage": "png", "stamp": {"instance": "inst-a", "document": "doc-a", "source": "webmcp-doc-a", "revision": "7", "view": "100%"}, "container_id": "box-1", "text_id": "txt-1", "font_family": "Excalifont", "zoom_permille": 1000, "scale_permille": 1000, "destination": "copia-beg-035", "declared_style": {"font_family": "Excalifont", "font_size_milli": 20000, "font_weight": 400}, "applied_style": {"font_family": "Excalifont", "font_size_milli": 20000, "font_weight": 400}, "measured": {"width_milli": 90000, "units": "px", "scale_permille": 1000}, "box": {"width_milli": 60000, "units": "px", "scale_permille": 1000}, "origin": {"authorized-copy": "copia-beg-035"}}
+  ],
+  "internal_measure": {
+    "stamp": {"instance": "inst-a", "document": "doc-a", "source": "webmcp-doc-a", "revision": "7", "view": "100%"},
+    "container_id": "box-1",
+    "text_id": "txt-1",
+    "destination": "copia-beg-035",
+    "operation": "export-png",
+    "provenance": "doble-fiel",
+    "measured": {"width_milli": 90000, "units": "px", "scale_permille": 1000},
+    "export_box": {"width_milli": 60000, "units": "px", "scale_permille": 1000}
+  }
+}
