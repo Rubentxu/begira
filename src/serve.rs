@@ -53,6 +53,15 @@
 //! (nunca atribuida a la orden). Sin permisos o sin PSI degrada
 //! al estado básico de la sesión; no se lee cmdline ni entorno
 //! de ningún proceso, esté o no en PTY.
+//!
+//! El transporte remoto opcional (BEG-036, `remote.rs`) vive fuera
+//! de este proceso: aquí solo se crean, listan, revocan y validan
+//! las invitaciones de solo lectura (ligadas a instancia,
+//! destinatario y caducidad) sobre el socket local. Sin invitación
+//! explícita no se abre listener alguno; el proxy directo o
+//! retransmitido es un proceso aparte que revalida en cada petición
+//! y solo reenvía consultas de lectura. Revocar la sesión revoca
+//! también las invitaciones.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -140,6 +149,10 @@ struct Inner {
     /// arranque, ámbito)` capturada al lanzar y línea base de
     /// presión. `None` solo hasta la captura tras el lanzamiento.
     process: Mutex<Option<crate::process::ProcessWatch>>,
+    /// Invitaciones remotas de solo lectura (BEG-036): ligadas a
+    /// esta instancia de sesión. En memoria, como el resto; ningún
+    /// transporte sale de este proceso.
+    remote: Mutex<crate::remote::InvitationStore>,
 }
 
 impl Inner {
@@ -206,6 +219,9 @@ impl Inner {
         s.revoked = true;
         drop(s);
         self.record_supervisor("session_revoked", "state=revoked");
+        // BEG-036: revocar la sesión también impide nuevas
+        // consultas remotas (el proxy revalida contra este almacén).
+        self.remote.lock().unwrap().revoke_all();
         // Revocar la sesión (BEG-001) también devuelve el turno sin
         // interrumpir una orden ya enviada (BEG-022, AC#2).
         let turn_events = self
@@ -825,6 +841,122 @@ impl Inner {
         }
     }
 
+    /// `POST /remote/invite?...` (BEG-036, solo socket local):
+    /// crea una invitación de solo lectura ligada a (instancia,
+    /// destinatario, caducidad). El token se entrega solo aquí.
+    fn remote_invite_create(&self, target: &str) -> (u16, &'static str, String) {
+        let bad = (400, "Bad Request", "{\"error\":\"bad_request\"}".to_string());
+        let Some(raw_recipient) = query_value(target, "recipient") else {
+            return bad;
+        };
+        let recipient = percent_decode(raw_recipient);
+        if !crate::remote::valid_recipient(&recipient) {
+            return bad;
+        }
+        let ttl_ms: u64 = if let Some(v) = query_value(target, "ttl_ms") {
+            match v.parse::<u64>() {
+                Ok(n) if (crate::remote::MIN_TTL_MS..=crate::remote::MAX_TTL_MS).contains(&n) => n,
+                _ => return bad,
+            }
+        } else if let Some(v) = query_value(target, "ttl_secs") {
+            match v.parse::<u64>() {
+                Ok(n) if (1..=86_400).contains(&n) => n * 1000,
+                _ => return bad,
+            }
+        } else {
+            crate::remote::DEFAULT_TTL_MS
+        };
+        let body = self
+            .remote
+            .lock()
+            .unwrap()
+            .create_json(&recipient, ttl_ms);
+        // Indicador en evidencia: destinatario sí, token jamás.
+        self.record_supervisor(
+            "remote_invite_created",
+            &format!("recipient={recipient} access=read_only"),
+        );
+        (200, "OK", body)
+    }
+
+    /// `GET /remote/invites` (BEG-036): indicador visible local de
+    /// destinatarios con invitación; nunca incluye tokens.
+    fn remote_invites(&self) -> (u16, &'static str, String) {
+        (200, "OK", self.remote.lock().unwrap().list_json())
+    }
+
+    /// `DELETE /remote/invite?recipient=ID|?token=` (BEG-036):
+    /// revoca al instante de ese destinatario. Exactamente uno de
+    /// los dos parámetros; ninguno activo = 404 declarado.
+    fn remote_invite_revoke(&self, target: &str) -> (u16, &'static str, String) {
+        let bad = (400, "Bad Request", "{\"error\":\"bad_request\"}".to_string());
+        let recipient = query_value(target, "recipient").map(percent_decode);
+        let token = query_value(target, "token").map(percent_decode);
+        let revoked = match (&recipient, &token) {
+            (Some(r), None) => {
+                if !crate::remote::valid_recipient(r) {
+                    return bad;
+                }
+                self.remote.lock().unwrap().revoke_recipient(r)
+            }
+            (None, Some(t)) => {
+                if !crate::remote::valid_token_format(t) {
+                    return bad;
+                }
+                self.remote.lock().unwrap().revoke_token(t)
+            }
+            _ => return bad,
+        };
+        if revoked {
+            let who = recipient.as_deref().unwrap_or("token");
+            self.record_supervisor(
+                "remote_invite_revoked",
+                &format!("recipient={who} access=read_only"),
+            );
+            let key = if recipient.is_some() {
+                format!("\"recipient\":\"{}\"", recipient.unwrap())
+            } else {
+                "\"by\":\"token\"".to_string()
+            };
+            (200, "OK", format!("{{\"revoked\":true,{key}}}"))
+        } else {
+            (
+                404,
+                "Not Found",
+                "{\"error\":\"invite_not_found\"}".to_string(),
+            )
+        }
+    }
+
+    /// `POST /remote/validate?...` (BEG-036): revalidación del
+    /// proxy remoto en cada petición. Una denegación se anota con
+    /// el destinatario declarado (sin token); un acierto no genera
+    /// hecho por petición.
+    fn remote_validate(&self, target: &str) -> (u16, &'static str, String) {
+        let bad = (400, "Bad Request", "{\"error\":\"bad_request\"}".to_string());
+        let (Some(raw_r), Some(raw_t)) =
+            (query_value(target, "recipient"), query_value(target, "token"))
+        else {
+            return bad;
+        };
+        let recipient = percent_decode(raw_r);
+        let token = percent_decode(raw_t);
+        if !crate::remote::valid_recipient(&recipient) || !crate::remote::valid_token_format(&token)
+        {
+            return bad;
+        }
+        let (status, body) = self.remote.lock().unwrap().validate_json(&recipient, &token);
+        if status != 200 {
+            let reason = crate::remote::json_str_value(&body, "error")
+                .unwrap_or_else(|| "invite_invalid".to_string());
+            self.record_supervisor(
+                "remote_invite_denied",
+                &format!("recipient={recipient} reason={reason}"),
+            );
+        }
+        (status, if status == 200 { "OK" } else { "Forbidden" }, body)
+    }
+
     fn is_revoked(&self) -> bool {
         self.state.lock().unwrap().revoked
     }
@@ -1045,6 +1177,11 @@ pub fn run(
         // instancia que identifica sus hechos de evidencia.
         turn: Mutex::new(TurnManager::new(instance_id.to_string())),
         process: Mutex::new(None),
+        // BEG-036: las invitaciones nacen ligadas a esta instancia
+        // (la misma que identifica la evidencia y el turno).
+        remote: Mutex::new(crate::remote::InvitationStore::new(
+            instance_id.to_string(),
+        )),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -1424,6 +1561,12 @@ fn respond(
         Some(Route::TurnReturn) => inner.turn_return(&req.target),
         Some(Route::TurnRevoke) => inner.turn_revoke(&req.target),
         Some(Route::Process) => (200, "OK", inner.process_observe_json()),
+        Some(Route::RemoteInvite) if req.method == "POST" => {
+            inner.remote_invite_create(&req.target)
+        }
+        Some(Route::RemoteInvite) => inner.remote_invite_revoke(&req.target),
+        Some(Route::RemoteInvites) => inner.remote_invites(),
+        Some(Route::RemoteValidate) => inner.remote_validate(&req.target),
         None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
     stream.write_all(&render_http_response(status, reason, &body))?;

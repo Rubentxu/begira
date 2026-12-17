@@ -31,6 +31,7 @@ mod pipelinek;
 mod process;
 mod protocol;
 mod pty;
+mod remote;
 mod screen;
 mod serve;
 mod shoulder;
@@ -49,7 +50,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|mcp|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|mcp|remote|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -96,6 +97,9 @@ fn main() {
         // BEG-020: servidor MCP de solo lectura por stdio, ligado a
         // un único socket fijado al arrancar (`--socket` obligatorio).
         Some("mcp") => cmd_mcp(&args[1..]),
+        // BEG-036: compartir la espera con un agente en otra
+        // máquina, solo lectura y solo con invitación explícita.
+        Some("remote") => cmd_remote(&args[1..]),
         // BEG-021: cliente MCP de solo lectura frente a un servidor
         // externo elegido explícitamente (comando tras `--`).
         Some("mcp-query") => cmd_mcp_query(&args[1..]),
@@ -342,6 +346,34 @@ fn print_help() {
          \x20   curl --unix-socket RUTA http://localhost/domain/operations\n\
          \x20   curl -X POST --unix-socket RUTA -H 'Content-Type: application/json' --data-binary @traza.json http://localhost/v1/traces\n\
          \x20   curl --unix-socket RUTA 'http://localhost/v1/traces/explain?trace_id=ID'\n\
+         \n\
+         begira remote invite  --socket RUTA --recipient ID [--ttl-secs N|--ttl-ms N]\n\
+         begira remote invites --socket RUTA\n\
+         begira remote revoke  --socket RUTA (--recipient ID|--token T)\n\
+         begira remote listen  --socket RUTA --listen IP:PUERTO\n\
+         begira remote relay   --socket RUTA\n\
+         begira remote query [--url http://IP:PUERTO | --ssh HOST --remote-socket RUTA]\n\
+         \x20                               --recipient ID --token T [--transport direct|relayed]\n\
+         \x20                               <status|wait|events|process> [--since N] [--timeout-ms N]\n\
+         \x20                                 Compartir la espera con un agente en otra máquina\n\
+         \x20                                 (BEG-036), solo lectura y solo con invitación explícita\n\
+         \x20                                 ligada a (instancia de sesión, destinatario, caducidad;\n\
+         \x20                                 defecto 1 h). Sin invitación no hay acceso remoto y\n\
+         \x20                                 nada escucha fuera del socket local: el transporte\n\
+         \x20                                 directo exige --listen IP:PUERTO explícito (HTTP en\n\
+         \x20                                 claro sobre esa interfaz: prefiere loopback o el modo\n\
+         \x20                                 retransmitido); el retransmitido viaja por un canal SSH\n\
+         \x20                                 ya existente (begira remote relay en el otro extremo,\n\
+         \x20                                 sin servidor nuevo en tu máquina). El otro extremo solo\n\
+         \x20                                 consulta estado/espera/eventos/proceso; cualquier\n\
+         \x20                                 escritura recibe read_only. Revocar la invitación (o la\n\
+         \x20                                 sesión) impide nuevas consultas al instante. Tras una\n\
+         \x20                                 pérdida, events reanuda por cursor (--since) o declara\n\
+         \x20                                 el hueco (gap_declared) si el cursor caducó de la\n\
+         \x20                                 retención; la presentación distingue \"connection\":\n\
+         \x20                                 \"directa\" de \"retransmitida\" y nombra al destinatario.\n\
+         \x20                                 La lista local `remote invites` es el indicador visible\n\
+         \x20                                 del destinatario (nunca muestra el token).\n\
          \n\
          begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
@@ -852,6 +884,283 @@ fn cmd_acp(args: &[String]) -> i32 {
     report.exit_code
 }
 
+/// `begira remote` (BEG-036): invitación explícita de solo lectura
+/// y transporte directo/retransmitido para compartir la espera con
+/// un agente en otra máquina. Verbos: `invite`, `invites`,
+/// `revoke` (sobre el socket local del propietario), `listen`
+/// (directo: exige `--listen IP:PUERTO` explícito), `relay`
+/// (retransmitido por stdio para un canal SSH ya existente) y
+/// `query` (consulta remota de solo lectura con presentación).
+/// Salida: 0 éxito, 1 denegado/fallo, 2 uso.
+fn cmd_remote(args: &[String]) -> i32 {
+    let usage = "uso: begira remote <invite|invites|revoke|listen|relay|query> [opciones] (begira remote --help con cada verbo en `begira help`)";
+    fn find_opt(args: &[String], name: &str) -> Option<String> {
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == name {
+                return Some(args[i + 1].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+    fn find_opts(args: &[String], name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == name {
+                out.push(args[i + 1].clone());
+            }
+            i += 1;
+        }
+        out
+    }
+    let Some(verb) = args.first().map(|s| s.as_str()) else {
+        eprintln!("begira remote: falta el verbo\n{usage}");
+        return 2;
+    };
+    let enc = |v: &str| guide::percent_encode(v);
+    match verb {
+        "invite" => {
+            let (Some(socket), Some(recipient)) =
+                (find_opt(args, "--socket"), find_opt(args, "--recipient"))
+            else {
+                eprintln!("begira remote invite: faltan --socket RUTA y --recipient ID\n{usage}");
+                return 2;
+            };
+            if !remote::valid_recipient(&recipient) {
+                eprintln!("begira remote invite: --recipient inválido: {recipient} (1..=96 de [A-Za-z0-9._@-])");
+                return 2;
+            }
+            let mut target = format!("/remote/invite?recipient={}", enc(&recipient));
+            if let Some(v) = find_opt(args, "--ttl-ms") {
+                target.push_str(&format!("&ttl_ms={v}"));
+            } else if let Some(v) = find_opt(args, "--ttl-secs") {
+                target.push_str(&format!("&ttl_secs={v}"));
+            }
+            match client::request(PathBuf::from(&socket).as_path(), "POST", &target) {
+                Ok(resp) => {
+                    println!("{}", resp.body.trim());
+                    if resp.status == 200 {
+                        let expires_in =
+                            remote::json_u64_value(&resp.body, "expires_in_ms").unwrap_or(0);
+                        eprintln!(
+                            "begira remote: invitación de solo lectura para {recipient} (caduca en {expires_in} ms; visible en `begira remote invites --socket {socket}`)"
+                        );
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(e) => {
+                    eprintln!("begira remote invite: no se pudo contactar el servidor en {socket}: {e}");
+                    1
+                }
+            }
+        }
+        "invites" => {
+            let Some(socket) = find_opt(args, "--socket") else {
+                eprintln!("begira remote invites: falta --socket RUTA\n{usage}");
+                return 2;
+            };
+            match client::request(PathBuf::from(&socket).as_path(), "GET", "/remote/invites") {
+                Ok(resp) => {
+                    println!("{}", resp.body.trim());
+                    if resp.status == 200 { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("begira remote invites: no se pudo contactar el servidor en {socket}: {e}");
+                    1
+                }
+            }
+        }
+        "revoke" => {
+            let Some(socket) = find_opt(args, "--socket") else {
+                eprintln!("begira remote revoke: falta --socket RUTA\n{usage}");
+                return 2;
+            };
+            let target = match (find_opt(args, "--recipient"), find_opt(args, "--token")) {
+                (Some(r), None) => format!("/remote/invite?recipient={}", enc(&r)),
+                (None, Some(t)) => format!("/remote/invite?token={}", enc(&t)),
+                _ => {
+                    eprintln!("begira remote revoke: exactamente uno de --recipient ID o --token T\n{usage}");
+                    return 2;
+                }
+            };
+            match client::request(PathBuf::from(&socket).as_path(), "DELETE", &target) {
+                Ok(resp) => {
+                    println!("{}", resp.body.trim());
+                    if resp.status == 200 { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("begira remote revoke: no se pudo contactar el servidor en {socket}: {e}");
+                    1
+                }
+            }
+        }
+        "listen" => {
+            let (Some(socket), Some(listen)) =
+                (find_opt(args, "--socket"), find_opt(args, "--listen"))
+            else {
+                eprintln!("begira remote listen: faltan --socket RUTA y --listen IP:PUERTO (sin --listen no se abre ningún puerto)\n{usage}");
+                return 2;
+            };
+            let addr: std::net::SocketAddr = match listen.parse() {
+                Ok(a) => a,
+                Err(_) => {
+                    eprintln!("begira remote listen: --listen inválido: {listen} (escribe IP:PUERTO, p. ej. 127.0.0.1:8765)");
+                    return 2;
+                }
+            };
+            match remote::run_direct(PathBuf::from(&socket).as_path(), addr, |actual| {
+                println!(
+                    "begira remote: transporte directo (direct) en {actual} — solo lectura con invitación"
+                );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("begira remote listen: {e}");
+                    1
+                }
+            }
+        }
+        "relay" => {
+            let Some(socket) = find_opt(args, "--socket") else {
+                eprintln!("begira remote relay: falta --socket RUTA\n{usage}");
+                return 2;
+            };
+            let mut stdin = std::io::stdin();
+            let mut stdout = std::io::stdout();
+            match remote::run_relay(PathBuf::from(&socket).as_path(), &mut stdin, &mut stdout) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("begira remote relay: {e}");
+                    1
+                }
+            }
+        }
+        "query" => cmd_remote_query(args, &find_opt, &find_opts),
+        other => {
+            eprintln!("begira remote: verbo desconocido: {other}\n{usage}");
+            2
+        }
+    }
+}
+
+/// `begira remote query ... <status|wait|events|process>`: consulta
+/// remota de solo lectura. Imprime la presentación (transporte,
+/// conexión, destinatario, instancia, cursor/hueco) como JSON.
+fn cmd_remote_query(
+    args: &[String],
+    find_opt: &dyn Fn(&[String], &str) -> Option<String>,
+    find_opts: &dyn Fn(&[String], &str) -> Vec<String>,
+) -> i32 {
+    let usage = "uso: begira remote query [--url http://IP:PUERTO | --ssh HOST --remote-socket RUTA] --recipient ID --token T [--transport direct|relayed] <status|wait|events|process> [--since N] [--timeout-ms N]";
+    // Última coincidencia: un valor de opción (p. ej. --recipient
+    // wait) no debe tapar el verbo posicional.
+    let Some(verb) = args
+        .iter()
+        .rev()
+        .find(|a| matches!(a.as_str(), "status" | "wait" | "events" | "process"))
+        .map(|s| s.as_str())
+    else {
+        eprintln!("begira remote query: falta el verbo (status|wait|events|process)\n{usage}");
+        return 2;
+    };
+    let (Some(recipient), Some(token)) =
+        (find_opt(args, "--recipient"), find_opt(args, "--token"))
+    else {
+        eprintln!("begira remote query: faltan --recipient ID y --token T (sin invitación no hay consulta)\n{usage}");
+        return 2;
+    };
+    if !remote::valid_recipient(&recipient) {
+        eprintln!("begira remote query: --recipient inválido: {recipient}");
+        return 2;
+    }
+    let endpoint = if let Some(url) = find_opt(args, "--url") {
+        match remote::Endpoint::parse_url(&url) {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("begira remote query: {e}\n{usage}");
+                return 2;
+            }
+        }
+    } else if let (Some(host), Some(remote_socket)) =
+        (find_opt(args, "--ssh"), find_opt(args, "--remote-socket"))
+    {
+        remote::Endpoint::Ssh {
+            host,
+            remote_socket,
+            options: find_opts(args, "--ssh-option"),
+        }
+    } else {
+        eprintln!("begira remote query: falta --url http://IP:PUERTO o --ssh HOST --remote-socket RUTA\n{usage}");
+        return 2;
+    };
+    let declared = match find_opt(args, "--transport") {
+        Some(v) => match remote::Transport::parse(&v) {
+            Some(t) => t,
+            None => {
+                eprintln!("begira remote query: --transport inválido: {v} (direct|relayed)");
+                return 2;
+            }
+        },
+        None => endpoint.declared_transport(),
+    };
+    let since: Option<u64> = match find_opt(args, "--since") {
+        Some(v) => match v.parse() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                eprintln!("begira remote query: --since inválido: {v}");
+                return 2;
+            }
+        },
+        None => None,
+    };
+    let timeout_ms: Option<u64> = match find_opt(args, "--timeout-ms") {
+        Some(v) => match v.parse() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                eprintln!("begira remote query: --timeout-ms inválido: {v}");
+                return 2;
+            }
+        },
+        None => None,
+    };
+    let target = match verb {
+        "status" => "/status".to_string(),
+        "process" => "/process".to_string(),
+        "wait" => match timeout_ms {
+            Some(ms) => format!("/wait?timeout_ms={ms}"),
+            None => "/wait".to_string(),
+        },
+        "events" => {
+            let mut t = format!("/events?since={}", since.unwrap_or(0));
+            if let Some(ms) = timeout_ms {
+                t.push_str(&format!("&timeout_ms={ms}"));
+            }
+            t
+        }
+        _ => unreachable!("verbo ya clasificado"),
+    };
+    match remote::query(&endpoint, &recipient, &token, &target) {
+        Ok(resp) => {
+            println!("{}", remote::presentation(declared, &recipient, &resp));
+            if resp.status == 200 { 0 } else { 1 }
+        }
+        Err(e) => {
+            let cursor = if verb == "events" { since } else { None };
+            println!(
+                "{}",
+                remote::connection_lost_presentation(declared, &recipient, cursor)
+            );
+            eprintln!("begira remote query: conexión perdida ({e}); reanuda por cursor o re-pregunta el estado");
+            1
+        }
+    }
+}
+
 /// `begira ext-producer` (BEG-015): productor externo de hechos de
 /// dominio. `--socket` es obligatorio; `--instance` solo rellena la
 /// forma de dos tokens del guion (ver `correlation`).
@@ -1057,7 +1366,10 @@ fn cmd_run(args: &[String]) -> i32 {
          proceso y presión del grupo: \
          curl --unix-socket {} http://localhost/process · \
          marcar «aquí me he perdido»: \
-         curl -X POST --unix-socket {} http://localhost/mark{}",
+         curl -X POST --unix-socket {} http://localhost/mark · \
+         compartir en solo lectura con otra máquina (opcional, apagado \
+         por defecto): begira remote invite --socket {} --recipient ID{}",
+        socket.display(),
         socket.display(),
         socket.display(),
         socket.display(),
