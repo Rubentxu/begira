@@ -548,6 +548,7 @@ pub struct WindowStatus {
     pub dropped_facts: u64,
     pub dropped_bytes: u64,
     pub mark_count: usize,
+    pub dropped_marks: u64,
     pub session_started_at_ms: u64,
     pub window_ms: u64,
     pub max_bytes: usize,
@@ -556,7 +557,7 @@ pub struct WindowStatus {
 impl WindowStatus {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"instance\":{},\"epoch\":{},\"fact_count\":{},\"bytes\":{},\"dropped_facts\":{},\"dropped_bytes\":{},\"mark_count\":{},\"session_started_at_ms\":{},\"window_ms\":{},\"max_bytes\":{}}}",
+            "{{\"instance\":{},\"epoch\":{},\"fact_count\":{},\"bytes\":{},\"dropped_facts\":{},\"dropped_bytes\":{},\"mark_count\":{},\"dropped_marks\":{},\"session_started_at_ms\":{},\"window_ms\":{},\"max_bytes\":{}}}",
             json_string(self.instance.as_str()),
             self.epoch,
             self.fact_count,
@@ -564,6 +565,7 @@ impl WindowStatus {
             self.dropped_facts,
             self.dropped_bytes,
             self.mark_count,
+            self.dropped_marks,
             self.session_started_at_ms,
             self.window_ms,
             self.max_bytes,
@@ -601,6 +603,13 @@ pub fn render_marks_json(marks: &[&Mark]) -> String {
 ///   de época vuelve a 1 tras insertar el marcador de hueco.
 /// - Ningún método toca disco: al caer la ventana (salir el proceso)
 ///   la evidencia desaparece con ella.
+/// Cota de marcas congeladas retenidas (fuga de memoria): cada
+/// marca es una copia de hasta `max_bytes`; sin cota, congelar
+/// marcas sin descartarlas crecía sin límite. Al llenar la cota,
+/// la marca más antigua se expulsa y se cuenta en `dropped_marks`
+/// (su id pasa a `mark_not_found`, nunca a éxito silencioso).
+pub const MAX_MARKS: usize = 32;
+
 pub struct EvidenceWindow<C: Clock> {
     config: WindowConfig,
     clock: C,
@@ -615,6 +624,7 @@ pub struct EvidenceWindow<C: Clock> {
     session_started_at_ms: u64,
     marks: HashMap<u64, Mark>,
     next_mark_id: u64,
+    dropped_marks: u64,
 }
 
 impl<C: Clock> EvidenceWindow<C> {
@@ -634,6 +644,7 @@ impl<C: Clock> EvidenceWindow<C> {
             session_started_at_ms,
             marks: HashMap::new(),
             next_mark_id: 1,
+            dropped_marks: 0,
         }
     }
 
@@ -761,6 +772,11 @@ impl<C: Clock> EvidenceWindow<C> {
             gaps,
         };
         self.next_mark_id += 1;
+        if self.marks.len() >= MAX_MARKS {
+            let oldest = *self.marks.keys().min().expect("hay marcas");
+            self.marks.remove(&oldest);
+            self.dropped_marks += 1;
+        }
         self.marks.insert(mark.id, mark.clone());
         mark
     }
@@ -791,6 +807,7 @@ impl<C: Clock> EvidenceWindow<C> {
             dropped_facts: self.dropped_facts,
             dropped_bytes: self.dropped_bytes,
             mark_count: self.marks.len(),
+            dropped_marks: self.dropped_marks,
             session_started_at_ms: self.session_started_at_ms,
             window_ms: self.config.window_ms,
             max_bytes: self.config.max_bytes,
@@ -1264,5 +1281,20 @@ mod tests {
         assert!(list.contains(&format!("\"mark_id\":{}", mark.id)), "{list}");
         assert!(list.contains("\"dropped_facts\":1"), "{list}");
         assert!(list.contains("\"complete\":false"), "{list}");
+    }
+
+    #[test]
+    fn mark_retention_is_bounded_under_mass_freeze() {
+        // Fuga de memoria: las marcas congeladas deben ser acotadas
+        // y las expulsiones deben quedar declaradas en el estado.
+        let clock = ManualClock::new(0);
+        let mut w = EvidenceWindow::new(WindowConfig::default(), instance("inst-a"), clock);
+        rec(&mut w, "a");
+        for _ in 0..100 {
+            w.mark();
+        }
+        assert!(w.marks().len() <= 32, "marks={}", w.marks().len());
+        let json = w.status().to_json();
+        assert!(json.contains("\"dropped_marks\":68"), "json={json}");
     }
 }

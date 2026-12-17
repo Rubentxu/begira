@@ -520,14 +520,35 @@ pub fn render_declaration_json(instance: &InstanceId, caps: ProducerCapabilities
 /// productor externo. Sin reloj ni transporte: la llegada se numera
 /// (`arrival`, desde 1) solo para conservar el orden de recepción;
 /// ningún estado depende de tiempos ni del orden (ver
-/// [`derive_state`]). Retiene todo en memoria; nada toca disco.
+/// [`derive_state`]). Retención acotada en memoria (ver cotas
+/// `MAX_*` abajo); nada toca disco.
+/// Cotas de retención del correlador (fuga de memoria): sin ellas,
+/// cada operación/instancia/hecho nuevo quedaba retenido para
+/// siempre. Los descartes se cuentan y se declaran en la
+/// instantánea (`dropped_*`), como en la ventana de evidencia.
+pub const MAX_OPERATIONS: usize = 1024;
+pub const MAX_FACTS_PER_OPERATION: usize = 64;
+pub const MAX_UNATTRIBUTED: usize = 1024;
+pub const MAX_VIOLATIONS: usize = 256;
+pub const MAX_INSTANCES: usize = 256;
+
 #[derive(Debug, Default)]
 pub struct Correlator {
     operations: HashMap<(InstanceId, OperationId), Vec<DomainFactRecord>>,
+    /// Claves de `operations` en orden de primera aparición (para
+    /// expulsar la más antigua al llenar la cota).
+    op_order: Vec<(InstanceId, OperationId)>,
     unattributed: Vec<UnattributedFact>,
     declared: HashMap<InstanceId, DeclaredCapabilities>,
+    /// Instancias declaradas en orden de primera declaración.
+    declared_order: Vec<InstanceId>,
     violations: Vec<CapabilityViolation>,
     next_arrival: u64,
+    dropped_operations: u64,
+    dropped_facts: u64,
+    dropped_unattributed: u64,
+    dropped_violations: u64,
+    dropped_instances: u64,
 }
 
 impl Correlator {
@@ -543,6 +564,14 @@ impl Correlator {
     /// Registra (o sustituye) las capacidades declaradas de una
     /// instancia. Re-declarar no borra hechos ya correlacionados.
     pub fn declare(&mut self, instance: InstanceId, capabilities: ProducerCapabilities) {
+        if !self.declared.contains_key(&instance) {
+            if self.declared.len() >= MAX_INSTANCES {
+                let victim = self.declared_order.remove(0);
+                self.declared.remove(&victim);
+                self.dropped_instances += 1;
+            }
+            self.declared_order.push(instance.clone());
+        }
         let entry = self
             .declared
             .entry(instance.clone())
@@ -574,6 +603,10 @@ impl Correlator {
         let arrival = self.take_arrival();
         if let Some(declared) = self.declared.get(&instance) {
             if !declared.capabilities.allows(kind) {
+                if self.violations.len() >= MAX_VIOLATIONS {
+                    self.violations.remove(0);
+                    self.dropped_violations += 1;
+                }
                 self.violations.push(CapabilityViolation {
                     instance: instance.clone(),
                     kind,
@@ -581,11 +614,22 @@ impl Correlator {
                 });
             }
         }
-        let facts = self
-            .operations
-            .entry((instance.clone(), operation.clone()))
-            .or_default();
+        let key = (instance.clone(), operation.clone());
+        if !self.operations.contains_key(&key) {
+            if self.operations.len() >= MAX_OPERATIONS {
+                let victim = self.op_order.remove(0);
+                self.operations.remove(&victim);
+                self.dropped_operations += 1;
+            }
+            self.op_order.push(key.clone());
+        }
+        let facts = self.operations.entry(key).or_default();
         facts.push(DomainFactRecord { kind, arrival });
+        if facts.len() > MAX_FACTS_PER_OPERATION {
+            let excess = facts.len() - MAX_FACTS_PER_OPERATION;
+            facts.drain(..excess);
+            self.dropped_facts += excess as u64;
+        }
         self.view_of(&instance, &operation)
             .expect("la operación acaba de registrarse")
     }
@@ -606,6 +650,10 @@ impl Correlator {
             reason,
             arrival: self.take_arrival(),
         };
+        if self.unattributed.len() >= MAX_UNATTRIBUTED {
+            self.unattributed.remove(0);
+            self.dropped_unattributed += 1;
+        }
         self.unattributed.push(fact.clone());
         fact
     }
@@ -702,7 +750,7 @@ impl Correlator {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"operations\":[{}],\"unattributed\":[{}],\"capabilities\":[{}],\"violations\":[{}],\"operation_count\":{},\"unattributed_count\":{},\"violation_count\":{}}}",
+            "{{\"operations\":[{}],\"unattributed\":[{}],\"capabilities\":[{}],\"violations\":[{}],\"operation_count\":{},\"unattributed_count\":{},\"violation_count\":{},\"dropped_operations\":{},\"dropped_facts\":{},\"dropped_unattributed\":{},\"dropped_violations\":{},\"dropped_instances\":{}}}",
             operations,
             unattributed,
             capabilities,
@@ -710,6 +758,11 @@ impl Correlator {
             self.operations.len(),
             self.unattributed.len(),
             self.violations.len(),
+            self.dropped_operations,
+            self.dropped_facts,
+            self.dropped_unattributed,
+            self.dropped_violations,
+            self.dropped_instances,
         )
     }
 }
@@ -1327,5 +1380,36 @@ mod tests {
         assert!(json.contains("\"operation_count\":2"), "json={json}");
         assert!(json.contains("\"unattributed_count\":1"), "json={json}");
         assert!(json.contains("\"violation_count\":0"), "json={json}");
+    }
+
+    #[test]
+    fn retention_is_bounded_under_mass_ingest() {
+        // Fuga de memoria: la retención del correlador debe ser
+        // acotada y los descartes deben quedar declarados.
+        let mut c = Correlator::new();
+        for i in 0..5000 {
+            feed(&mut c, "inst-x", &format!("op-{i}"), DomainKind::Accepted);
+        }
+        assert!(
+            c.operations().len() <= 1024,
+            "operations={}",
+            c.operations().len()
+        );
+        for _ in 0..3000 {
+            c.ingest_unattributed(
+                DomainKind::Accepted,
+                None,
+                None,
+                UnattributedReason::MissingOperation,
+            );
+        }
+        assert!(
+            c.unattributed().len() <= 1024,
+            "unattributed={}",
+            c.unattributed().len()
+        );
+        let json = c.render_snapshot_json();
+        assert!(json.contains("\"dropped_operations\":3976"), "json={json}");
+        assert!(json.contains("\"dropped_unattributed\":1976"), "json={json}");
     }
 }

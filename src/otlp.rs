@@ -72,6 +72,13 @@ use crate::evidence::{json_string, InstanceId};
 
 /// Tope de bytes de una carga OTLP/JSON aceptada.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Cotas de retención del almacén (fuga de memoria): sin ellas,
+/// cada traza nueva quedaba retenida para siempre. Las expulsiones
+/// se cuentan (`evicted_traces`) y los tramos sobrantes por traza
+/// se cuentan en el acuse (`dropped_spans`).
+pub const MAX_TRACES: usize = 256;
+pub const MAX_SPANS_PER_TRACE: usize = 4096;
 /// Tope de tramos por carga.
 const MAX_SPANS: usize = 10_000;
 /// Longitud máxima conservada de nombres (servicio, ámbito, tramo).
@@ -444,6 +451,7 @@ pub struct IngestReport {
     pub accepted: u64,
     pub duplicates: u64,
     pub invalid_dropped: u64,
+    pub dropped_spans: u64,
     pub dropped: DropCounters,
     pub trace_ids: Vec<String>,
 }
@@ -457,10 +465,11 @@ impl IngestReport {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"accepted\":true,\"accepted_spans\":{},\"duplicates\":{},\"invalid_dropped\":{},\"dropped\":{},\"traces\":[{}]}}",
+            "{{\"accepted\":true,\"accepted_spans\":{},\"duplicates\":{},\"invalid_dropped\":{},\"dropped_spans\":{},\"dropped\":{},\"traces\":[{}]}}",
             self.accepted,
             self.duplicates,
             self.invalid_dropped,
+            self.dropped_spans,
             self.dropped.to_json(),
             traces,
         )
@@ -585,6 +594,10 @@ impl TraceData {
 #[derive(Default)]
 pub struct TraceStore {
     traces: HashMap<String, TraceData>,
+    /// IDs en orden de primera aparición (para expulsar la traza
+    /// más antigua al llenar `MAX_TRACES`).
+    order: Vec<String>,
+    evicted_traces: u64,
     dropped_total: DropCounters,
 }
 
@@ -639,6 +652,14 @@ impl TraceStore {
     }
 
     fn trace_mut(&mut self, trace_id: &str) -> &mut TraceData {
+        if !self.traces.contains_key(trace_id) {
+            if self.traces.len() >= MAX_TRACES {
+                let victim = self.order.remove(0);
+                self.traces.remove(&victim);
+                self.evicted_traces += 1;
+            }
+            self.order.push(trace_id.to_string());
+        }
         self.traces
             .entry(trace_id.to_string())
             .or_insert_with(TraceData::new)
@@ -661,6 +682,7 @@ impl TraceStore {
             accepted: 0,
             duplicates: 0,
             invalid_dropped: 0,
+            dropped_spans: 0,
             dropped: DropCounters::default(),
             trace_ids: Vec::new(),
         };
@@ -920,6 +942,14 @@ impl TraceStore {
             // Medida duplicada: manda la primera (decisión arriba).
             *trace.duplicates.entry(span_id).or_insert(0) += 1;
             report.duplicates += 1;
+            return;
+        }
+        if trace.spans.len() >= MAX_SPANS_PER_TRACE {
+            // Cota por traza: el tramo sobrante se cuenta y se
+            // descarta; la traza queda marcada parcial por la
+            // pérdida (memoria acotada, nunca crece sin límite).
+            trace.add_hint("spans_overflow_dropped");
+            report.dropped_spans += 1;
             return;
         }
         trace.span_index.insert(span_id.clone(), trace.spans.len());
@@ -1552,9 +1582,10 @@ impl TraceStore {
             }
         }
         format!(
-            "{{\"traces\":[{}],\"trace_count\":{},\"dropped_total\":{},\"format\":\"otlp_json\",\"endpoint\":\"POST /v1/traces\"}}",
+            "{{\"traces\":[{}],\"trace_count\":{},\"evicted_traces\":{},\"dropped_total\":{},\"format\":\"otlp_json\",\"endpoint\":\"POST /v1/traces\"}}",
             parts.join(","),
             self.traces.len(),
+            self.evicted_traces,
             self.dropped_total.to_json(),
         )
     }
@@ -1978,5 +2009,27 @@ mod tests {
 
     fn store_ingest_err(body: &[u8]) -> bool {
         TraceStore::new().ingest_json(body).is_err()
+    }
+
+    #[test]
+    fn trace_retention_is_bounded_under_mass_ingest() {
+        // Fuga de memoria: el almacén de trazas debe ser acotado y
+        // las expulsiones deben quedar declaradas.
+        let mut store = TraceStore::new();
+        for i in 1..=300u32 {
+            let trace = format!("{i:032x}");
+            let body = payload(
+                &[span_json(&trace, "00000000000000a0", None, "root", 0, 10, "")],
+                "svc",
+            );
+            store.ingest_json(body.as_bytes()).unwrap();
+        }
+        assert!(
+            store.trace_ids().len() <= 256,
+            "traces={}",
+            store.trace_ids().len()
+        );
+        let list = store.render_list_json(&|_, _| None);
+        assert!(list.contains("\"evicted_traces\":44"), "list={list}");
     }
 }
