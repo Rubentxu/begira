@@ -18,7 +18,13 @@
 //! tipadas: un teclado que no alcanza la operación mientras
 //! ratón/agente sí es `teclado_inalcanzable`, no un fallo global
 //! ni un éxito enmascarado. El `veredicto` es solo un resumen; la
-//! autoridad es el estado por canal.
+//! autoridad es el estado por canal. La paridad completa (BEG-039)
+//! exige todos los canales esperados acreditados en una misma
+//! versión: un conjunto sin éxitos conserva el fallo o la
+//! incertidumbre y la mezcla de versiones se declara, sin afirmar
+//! paridad. Un intento sin evidencia queda pendiente
+//! (`sin_evidencia`), distinto del fallo demostrado y del canal
+//! omitido sin intento.
 //!
 //! Silencio (BEG-008): con `silent=true` el canal agente nunca se
 //! acredita —aunque un intento declare ejecuciones, en sesión
@@ -226,6 +232,9 @@ pub enum DiscrepancyKind {
     AgenteAnunciadoNoEjecutado,
     CanalPendiente,
     AgentePendientePorSilencio,
+    CanalFallido,
+    CanalSinEvidencia,
+    VersionesDistintas,
 }
 
 impl DiscrepancyKind {
@@ -237,6 +246,9 @@ impl DiscrepancyKind {
             DiscrepancyKind::AgenteAnunciadoNoEjecutado => "agente_anunciado_no_ejecutado",
             DiscrepancyKind::CanalPendiente => "canal_pendiente",
             DiscrepancyKind::AgentePendientePorSilencio => "agente_pendiente_por_silencio",
+            DiscrepancyKind::CanalFallido => "canal_fallido",
+            DiscrepancyKind::CanalSinEvidencia => "canal_sin_evidencia",
+            DiscrepancyKind::VersionesDistintas => "versiones_distintas",
         }
     }
 }
@@ -332,8 +344,10 @@ pub struct OperationComparison {
     pub operacion: String,
     pub canales: Vec<ChannelResult>,
     pub discrepancias: Vec<Discrepancy>,
-    /// Resumen: `paridad_completa`, `discrepancia_teclado`,
-    /// `discrepancia_raton`, `discrepancia_agente`,
+    /// Resumen: `paridad_completa` (solo todos acreditados en una
+    /// misma versión), `discrepancia_teclado`, `discrepancia_raton`,
+    /// `discrepancia_agente`, `versiones_distintas`,
+    /// `fallo_sin_exitos`, `sin_evidencia_sin_exitos`,
     /// `con_discrepancias` o `incompleta_pendiente`.
     pub veredicto: String,
 }
@@ -498,7 +512,35 @@ fn channel_result(
     }
 }
 
-fn verdict(discrepancias: &[Discrepancy]) -> String {
+fn verdict(canales: &[ChannelResult], discrepancias: &[Discrepancy]) -> String {
+    // Paridad satisfactoria (BEG-039): todos los canales esperados
+    // acreditados en una misma versión. Sin esa acreditación nunca
+    // se afirma paridad completa.
+    let todas_ok =
+        !canales.is_empty() && canales.iter().all(|c| c.estado == ChannelState::ProbadoOk);
+    let misma_version = canales.iter().all(|c| c.version.is_some())
+        && canales.windows(2).all(|w| w[0].version == w[1].version);
+    if todas_ok && misma_version {
+        return "paridad_completa".to_string();
+    }
+    if todas_ok {
+        return "versiones_distintas".to_string();
+    }
+    let hay_ok = canales.iter().any(|c| c.estado == ChannelState::ProbadoOk);
+    if !hay_ok
+        && canales
+            .iter()
+            .any(|c| c.estado == ChannelState::ProbadoFallo)
+    {
+        return "fallo_sin_exitos".to_string();
+    }
+    if !hay_ok
+        && canales
+            .iter()
+            .any(|c| c.estado == ChannelState::SinEvidencia)
+    {
+        return "sin_evidencia_sin_exitos".to_string();
+    }
     let has = |tipo: DiscrepancyKind| discrepancias.iter().any(|d| d.tipo == tipo);
     if has(DiscrepancyKind::TecladoInalcanzable) {
         "discrepancia_teclado".to_string()
@@ -508,17 +550,19 @@ fn verdict(discrepancias: &[Discrepancy]) -> String {
         || has(DiscrepancyKind::AgenteNoAlcanza)
     {
         "discrepancia_agente".to_string()
-    } else if !discrepancias.is_empty() {
-        if discrepancias.iter().all(|d| {
-            d.tipo == DiscrepancyKind::CanalPendiente
-                || d.tipo == DiscrepancyKind::AgentePendientePorSilencio
-        }) {
-            "incompleta_pendiente".to_string()
-        } else {
-            "con_discrepancias".to_string()
-        }
+    } else if !discrepancias.is_empty()
+        && discrepancias.iter().all(|d| {
+            matches!(
+                d.tipo,
+                DiscrepancyKind::CanalPendiente
+                    | DiscrepancyKind::AgentePendientePorSilencio
+                    | DiscrepancyKind::CanalSinEvidencia
+            )
+        })
+    {
+        "incompleta_pendiente".to_string()
     } else {
-        "paridad_completa".to_string()
+        "con_discrepancias".to_string()
     }
 }
 
@@ -553,7 +597,6 @@ pub fn compare(
                 .find(|a| a.operacion == *operacion && a.canal == *canal);
             canales.push(channel_result(*canal, intento, silent));
         }
-        let hay_ok = canales.iter().any(|c| c.estado == ChannelState::ProbadoOk);
         let mut discrepancias: Vec<Discrepancy> = Vec::new();
         for c in &canales {
             let detalle = |extra: &str| {
@@ -594,26 +637,66 @@ pub fn compare(
                         ),
                     })
                 }
-                ChannelState::ProbadoFallo | ChannelState::SinEvidencia if hay_ok => {
+                ChannelState::ProbadoFallo => {
                     let tipo = match c.canal {
                         ChannelKind::Keyboard => DiscrepancyKind::TecladoInalcanzable,
                         ChannelKind::Mouse => DiscrepancyKind::RatonInalcanzable,
                         ChannelKind::Agent => DiscrepancyKind::AgenteNoAlcanza,
-                        ChannelKind::ScreenReader => DiscrepancyKind::CanalPendiente,
+                        ChannelKind::ScreenReader => DiscrepancyKind::CanalFallido,
                     };
                     discrepancias.push(Discrepancy {
                         tipo,
                         canal: c.canal,
                         operacion: operacion.clone(),
                         detalle: detalle(
-                            "este canal no alcanza la operacion mientras otro canal si la acredita",
+                            "fallo demostrado en este canal; la operacion no se acredita aqui",
                         ),
                     })
                 }
+                ChannelState::SinEvidencia => discrepancias.push(Discrepancy {
+                    tipo: DiscrepancyKind::CanalSinEvidencia,
+                    canal: c.canal,
+                    operacion: operacion.clone(),
+                    detalle: detalle(
+                        "intento presente sin evidencia acreditada; pendiente, no fallo demostrado ni canal omitido",
+                    ),
+                }),
                 _ => {}
             }
         }
-        let veredicto = verdict(&discrepancias);
+        // Mezcla de versiones (BEG-039): con todos los canales
+        // acreditados, la paridad exige una misma versión; si las
+        // versiones difieren, la mezcla es la discrepancia. En
+        // cualquier caso cada canal conserva su versión propia en
+        // su resultado.
+        if canales.iter().all(|c| c.estado == ChannelState::ProbadoOk) {
+            if let Some(referencia) = canales.iter().find_map(|c| c.version.as_ref()) {
+                let mut distintas: Vec<String> =
+                    canales.iter().filter_map(|c| c.version.clone()).collect();
+                distintas.sort();
+                distintas.dedup();
+                if distintas.len() > 1 {
+                    for c in &canales {
+                        if c.version.as_ref() != Some(referencia) {
+                            discrepancias.push(Discrepancy {
+                                tipo: DiscrepancyKind::VersionesDistintas,
+                                canal: c.canal,
+                                operacion: operacion.clone(),
+                                detalle: format!(
+                                    "operacion={} canal={} estado={} version={} mezcla de versiones en la operacion: {}",
+                                    operacion,
+                                    c.canal.as_str(),
+                                    c.estado.as_str(),
+                                    c.version.as_deref().unwrap_or("?"),
+                                    distintas.join(", "),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let veredicto = verdict(&canales, &discrepancias);
         operaciones.push(OperationComparison {
             operacion: operacion.clone(),
             canales,
@@ -772,7 +855,7 @@ mod tests {
 
     #[test]
     fn tras_corregir_el_foco_los_tres_canales_quedan_probados() {
-        let attempts = vec![
+        let mut attempts = vec![
             intento(ChannelKind::Mouse, "raton-1", OutcomeKind::Success, None),
             intento(
                 ChannelKind::Keyboard,
@@ -782,6 +865,11 @@ mod tests {
             ),
             agente_ok(),
         ];
+        // Tras corregir se repiten los tres en la misma versión
+        // corregida: solo ahí cabe paridad completa (BEG-039).
+        for attempt in &mut attempts {
+            attempt.version = "formulario-corregido-v1".to_string();
+        }
         let report = compare(&attempts, &default_channels(), false).unwrap();
         let op = report.operation("exportar-png").unwrap();
         assert_eq!(op.veredicto, "paridad_completa");
@@ -956,5 +1044,86 @@ mod tests {
         let evidencia = AgentToolEvidence::from_webmcp_tool(&tool, 2);
         assert!(evidencia.anunciada && evidencia.ejecuciones == 2);
         assert_eq!(AgentToolEvidence::version_of(&tool), "0123456789abcdef:3");
+    }
+
+    #[test]
+    fn sin_exitos_nunca_afirma_paridad() {
+        // Todos en fallo demostrado: se conserva el fallo (BEG-039).
+        let attempts = vec![
+            intento(ChannelKind::Mouse, "raton-1", OutcomeKind::Failure, None),
+            intento(
+                ChannelKind::Keyboard,
+                "teclado-1",
+                OutcomeKind::Failure,
+                None,
+            ),
+            intento(
+                ChannelKind::Agent,
+                "agente-1",
+                OutcomeKind::Failure,
+                Some(AgentToolEvidence {
+                    anunciada: true,
+                    ejecuciones: 0,
+                }),
+            ),
+        ];
+        let report = compare(&attempts, &default_channels(), false).unwrap();
+        let op = report.operation("exportar-png").unwrap();
+        assert_eq!(op.veredicto, "fallo_sin_exitos");
+        assert_eq!(op.discrepancias.len(), 3);
+
+        // Todos sin evidencia: incertidumbre pendiente, no fallo.
+        let attempts = vec![
+            intento(ChannelKind::Mouse, "raton-1", OutcomeKind::NoEvidence, None),
+            intento(
+                ChannelKind::Keyboard,
+                "teclado-1",
+                OutcomeKind::NoEvidence,
+                None,
+            ),
+            intento(
+                ChannelKind::Agent,
+                "agente-1",
+                OutcomeKind::NoEvidence,
+                Some(AgentToolEvidence {
+                    anunciada: true,
+                    ejecuciones: 0,
+                }),
+            ),
+        ];
+        let report = compare(&attempts, &default_channels(), false).unwrap();
+        let op = report.operation("exportar-png").unwrap();
+        assert_eq!(op.veredicto, "sin_evidencia_sin_exitos");
+        assert!(op
+            .discrepancias
+            .iter()
+            .all(|d| d.tipo == DiscrepancyKind::CanalSinEvidencia));
+    }
+
+    #[test]
+    fn mezcla_versiones_no_es_paridad_aunque_todo_ok() {
+        // intento() da a cada canal una versión propia distinta:
+        // acreditados pero en versiones distintas no hay paridad.
+        let attempts = vec![
+            intento(ChannelKind::Mouse, "raton-1", OutcomeKind::Success, None),
+            intento(
+                ChannelKind::Keyboard,
+                "teclado-1",
+                OutcomeKind::Success,
+                None,
+            ),
+            agente_ok(),
+        ];
+        let report = compare(&attempts, &default_channels(), false).unwrap();
+        let op = report.operation("exportar-png").unwrap();
+        assert_eq!(op.veredicto, "versiones_distintas");
+        assert!(op
+            .discrepancias
+            .iter()
+            .any(|d| d.tipo == DiscrepancyKind::VersionesDistintas));
+        assert!(op
+            .canales
+            .iter()
+            .all(|c| c.estado == ChannelState::ProbadoOk));
     }
 }
