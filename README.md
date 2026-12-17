@@ -85,6 +85,26 @@ Garantías de la vista:
 
 Sin dependencias externas: PTY vía `/dev/ptmx` + FFI mínimo a libc y un modelo VT propio acotado a ese subconjunto (los atributos SGR no se exponen: la vista es solo texto). Límite del modo PTY: revocar y salir cierra el máster, así que el hijo puede recibir `SIGHUP` al quedarse sin terminal (en modo normal la revocación no toca al comando, como en BEG-001).
 
+## Avisar del fin de un comando en una shell interactiva (BEG-003)
+
+La shell sobrevive a cada orden, así que su salida no es la señal de fin de un comando. Begira observa pasivamente su salida (sin cambiar su perfil ni escribirle nada) y registra avisos con **origen y certeza** explícitos, entregados desde un cursor sobre los eventos retenidos en la sesión:
+
+| Origen | Certeza | Código |
+| --- | --- | --- |
+| Marca OSC 133 `133;D;<code>` (FinalTerm) | `certain` | el de la marca, o `null` si la marca no lo trae |
+| Patrón configurado (`--end-pattern`) | `indication` | `null` siempre |
+| Silencio de 5 s (`--silence-ms` para ajustar) | `indication` | `null` siempre |
+| Retorno del prompt (`--prompt-pattern` o `133;A` sin `D`) | `indication` | `null` siempre |
+
+```bash
+curl --unix-socket $SOCK 'http://localhost/events?since=0&timeout_ms=60000'
+begira events --socket $SOCK --since 4 --timeout-ms 60000
+```
+
+Cada aviso relaciona comienzo y fin cuando hay marca `133;C` (`started_seq` + `command_id` compartidos). La entrega es **exactamente una vez por cursor**: un evento rápido acaecido entre la consulta del cursor y la suscripción queda retenido y no se pierde; cancelar o dejar vencer una espera no consume eventos futuros no entregados, y repetir desde el cursor avanzado no duplica avisos. Si la retención (1024 eventos, solo en memoria) expulsa eventos anteriores a tu cursor, la respuesta lo declara (`truncated:true`); un cursor por delante responde `409 cursor_ahead`. Sin `--pty`, `/events` responde `409` como `/screen`: la salida del proceso sigue siendo cosa de `/wait`.
+
+Límites declarados: sin marcas ni patrón de prompt, el comienzo de un ciclo se infiere de la primera salida visible y el silencio solo cierra ciclos abiertos — son indicios, nunca éxito. Un comando totalmente silencioso sin marcas solo se delata si el prompt (o el patrón) vuelve a aparecer.
+
 ## Estado
 
 Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix) y la ventana de evidencia en memoria ya funcionan; el resto está por construir.

@@ -2,7 +2,7 @@
 name = "begira"
 version = "0.1.0"
 edition = "2021"
-description = "Compartir la espera y la pantalla de un comando local por socket Unix (BEG-001, BEG-002) y ventana de evidencia en memoria (BEG-005)"
+description = "Compartir la espera y la pantalla de un comando local por socket Unix (BEG-001, BEG-002), avisar del fin de comando en sesión interactiva (BEG-003) y ventana de evidencia en memoria (BEG-005)"
 license = "MIT"
 
 [[bin]]
