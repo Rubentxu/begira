@@ -33,10 +33,12 @@
 //! pantalla, no una orden literal: cualquier acción de la persona
 //! que deje ese hecho acreditado (p. ej. `ls` a secas, que lista
 //! `Cargo.toml` en su propia línea, en vez de la propuesta
-//! `ls Cargo.toml`) hace avanzar igual. La máquina ni siquiera puede
-//! distinguir qué tecleó la persona —la entrada nunca entra en
-//! Begira—, así que el registro guarda `via:"condition_met"`: la
-//! condición se acreditó, vengan de donde vengan las líneas.
+//! `ls Cargo.toml`) hace avanzar igual, siempre que esa evidencia
+//! se produzca *después* de empezar el paso (abajo). La máquina ni
+//! siquiera puede distinguir qué tecleó la persona —la entrada
+//! nunca entra en Begira—, así que el registro guarda
+//! `via:"condition_met"`: la condición se acreditó, vengan de
+//! donde vengan las líneas nuevas.
 //!
 //! **Pista, pausa y abandono sin repetir órdenes (AC#3).** Pedir una
 //! pista no avanza ni reinicia el paso (solo suma al contador de
@@ -71,10 +73,19 @@
 //! `last_notice` (origen, certeza y código o `null`): la guía nunca
 //! presenta un indicio como éxito cierto.
 //!
-//! Cada evaluación avanza **como máximo un paso**: si la pantalla ya
-//! acredita también el paso siguiente (acciones hechas por adelantado),
-//! la siguiente consulta lo acredita; el avance paso a paso queda
-//! registrado en el historial en orden.
+//! **Evidencia posterior a la orden (BEG-048).** Al empezar cada
+//! paso la guía guarda una marca: cuántas líneas acreditaban la
+//! condición (y cuántas declaraban su contradicción) en ese
+//! instante, y desde qué cursor de avisos se consume. Solo una
+//! aparición *nueva* tras la marca resuelve el paso: una línea
+//! `Cargo.toml` que ya estaba en pantalla no resuelve la orden
+//! actual, y repetir `GET /guide` sin eventos conserva veredicto,
+//! paso y cursor. Un comando aún abierto, un cierre con error en
+//! este paso o una vista aún no aplicada (BEG-047:
+//! `pending_apply`/`up_to_date`) impiden avanzar; una acción
+//! equivalente posterior que acredita la condición y cierra sin
+//! error sí resuelve. Cada evaluación avanza **como máximo un
+//! paso**, y el avance queda registrado en el historial en orden.
 
 use crate::notice::{Certainty, EventKind, NoticeEvent, Origin};
 use crate::screen::quoted;
@@ -319,6 +330,37 @@ impl GuideStartError {
     }
 }
 
+/// Frescura de la vista que se evalúa, con el vocabulario de
+/// BEG-047 (`/screen`): si la última entrega aún no se aplicó
+/// (`pending_apply > 0`) o hay bytes perdidos sin reflejar, la
+/// vista no está actualizada (`up_to_date:false`) y la guía no
+/// avanza sobre ella. La guía siempre lee la pantalla completa
+/// (instantánea), nunca un diferencial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenFreshness {
+    pub up_to_date: bool,
+    pub pending_apply: u64,
+}
+
+impl ScreenFreshness {
+    /// Vista fiable: quien llama sin cola de presión (pruebas
+    /// directas, recorrido UAT) declara la pantalla al día.
+    pub const TRUSTED: ScreenFreshness = ScreenFreshness {
+        up_to_date: true,
+        pending_apply: 0,
+    };
+}
+
+/// Marca de inicio de un paso (BEG-048): cuántas líneas acreditaban
+/// la condición y cuántas declaraban su contradicción al empezar.
+/// Solo un recuento mayor en una evaluación posterior cuenta como
+/// evidencia producida tras la orden del paso.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepBaseline {
+    condition: usize,
+    contradiction: usize,
+}
+
 /// La máquina de pasos local. Vive en el supervisor (lo guarda
 /// `serve`); ningún campo depende de un agente o de una conexión.
 #[derive(Debug)]
@@ -336,6 +378,13 @@ pub struct Guide {
     open_command: Option<u64>,
     /// Un `command_finished` (cierto o indicio) consumido en el paso actual.
     finished_on_current: bool,
+    /// El último cierre consumido en el paso actual tuvo código de
+    /// error (`Some(!=0)`). Un cierre posterior con código 0 lo
+    /// limpia; un indicio sin código no lo toca.
+    last_finish_failed: bool,
+    /// Marca de inicio del paso actual (BEG-048). `None` solo hasta
+    /// fijarla [`Guide::prime`] o la primera evaluación activa.
+    step_baseline: Option<StepBaseline>,
     last_notice: Option<NoticeSummary>,
 }
 
@@ -428,6 +477,8 @@ impl Guide {
             cursor: 0,
             open_command: None,
             finished_on_current: false,
+            last_finish_failed: false,
+            step_baseline: None,
             last_notice: None,
         })
     }
@@ -486,22 +537,59 @@ impl Guide {
                         self.open_command = None;
                     }
                     self.finished_on_current = true;
+                    match ev.code {
+                        Some(c) if c != 0 => self.last_finish_failed = true,
+                        Some(_) => self.last_finish_failed = false,
+                        None => {}
+                    }
                 }
             }
         }
         self.cursor = next_cursor;
     }
 
+    /// Fija la marca del paso actual (BEG-048) antes de la primera
+    /// evaluación: debe llamarse justo después de crear la guía,
+    /// con la pantalla y la cabeza de avisos de ese instante
+    /// (`serve` lo hace en `POST /guide/start`). Desde ahí solo
+    /// cuenta evidencia nueva: lo que ya estaba en pantalla y los
+    /// avisos anteriores a la guía quedan fuera por construcción.
+    pub fn prime(&mut self, lines: &[String], cursor: u64) {
+        if let Some(step) = self.current_step().cloned() {
+            let trimmed: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
+            self.step_baseline = Some(baseline_for(&step, &trimmed));
+        }
+        self.cursor = cursor;
+        self.finished_on_current = false;
+        self.last_finish_failed = false;
+    }
+
     /// Evalúa el paso actual contra las líneas de pantalla y los
     /// avisos nuevos desde el cursor de la guía, y devuelve la vista.
-    /// Si la condición se acredita, registra el avance (una sola vez
-    /// por paso) y la vista ya muestra el paso siguiente. En pausa,
-    /// abandono o completada no avanza nunca.
+    /// Si la condición se acredita con evidencia posterior a la
+    /// marca del paso, registra el avance (una sola vez por paso) y
+    /// la vista ya muestra el paso siguiente, con su propia marca
+    /// tomada de esta misma pantalla. En pausa, abandono o
+    /// completada no avanza nunca. Repetir sin eventos nuevos
+    /// conserva veredicto, paso y cursor (BEG-048 AC#3).
     pub fn evaluate(
         &mut self,
         lines: &[String],
         events: &[NoticeEvent],
         next_cursor: u64,
+    ) -> GuideView {
+        self.evaluate_fresh(lines, events, next_cursor, ScreenFreshness::TRUSTED)
+    }
+
+    /// Como [`Guide::evaluate`], declarando si la vista está al día
+    /// (BEG-047). Mientras no lo esté, la guía no avanza: el
+    /// veredicto es `pending`/`pending_apply`.
+    pub fn evaluate_fresh(
+        &mut self,
+        lines: &[String],
+        events: &[NoticeEvent],
+        next_cursor: u64,
+        freshness: ScreenFreshness,
     ) -> GuideView {
         self.consume(events, next_cursor);
         let mut advanced_from: Option<&'static str> = None;
@@ -515,10 +603,38 @@ impl Guide {
                     .expect("activa sin paso actual: invariante rota")
                     .clone();
                 let trimmed: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
-                if condition_met(&step.condition, &trimmed) {
-                    // La condición se acreditó (propuesta literal o
-                    // acción equivalente: la máquina no distingue lo
-                    // tecleado, solo el resultado en pantalla).
+                // Sin prime previo (llamadas directas), la primera
+                // vista activa fija la marca: lo que ya estaba en
+                // pantalla no cuenta como evidencia del paso.
+                if self.step_baseline.is_none() {
+                    self.step_baseline = Some(baseline_for(&step, &trimmed));
+                }
+                let base = self.step_baseline.expect("marca del paso fijada arriba");
+                let fresh_condition = condition_count(&step.condition, &trimmed) > base.condition;
+                let fresh_marker = contradiction_count(&step, &trimmed) > base.contradiction;
+                let marker_reason = contradiction(&step, &trimmed);
+                if self.open_command.is_some() {
+                    // Un ciclo cierto sigue abierto: el comando aún
+                    // no terminó. Ni éxito ni fracaso todavía; un
+                    // comando abierto nunca deja avanzar (BEG-048).
+                    ("pending", "command_running")
+                } else if !freshness.up_to_date {
+                    // BEG-047: la vista aún no incorpora la última
+                    // entrega; juzgarla ahora acreditaría texto a
+                    // medias o ajeno al paso.
+                    (
+                        "pending",
+                        if freshness.pending_apply > 0 {
+                            "pending_apply"
+                        } else {
+                            "snapshot_required"
+                        },
+                    )
+                } else if fresh_condition && !self.last_finish_failed {
+                    // Evidencia nueva tras la orden (propuesta literal
+                    // o acción equivalente: la máquina no distingue
+                    // lo tecleado, solo el resultado en pantalla) y
+                    // sin un error nuevo que la contradiga.
                     self.history.push(StepRecord {
                         step_id: step.id,
                         proposal: step.proposal,
@@ -528,19 +644,30 @@ impl Guide {
                     advanced_from = Some(step.id);
                     self.current += 1;
                     self.finished_on_current = false;
+                    self.last_finish_failed = false;
                     self.hints_on_current = 0;
+                    self.step_baseline =
+                        self.current_step().map(|next| baseline_for(next, &trimmed));
                     if self.current >= self.steps.len() {
                         self.status = GuideStatus::Completed;
                         ("completed", "condition_met")
                     } else {
                         ("satisfied", "condition_met")
                     }
-                } else if self.open_command.is_some() {
-                    // Un ciclo cierto sigue abierto: el comando aún
-                    // no terminó. Ni éxito ni fracaso todavía.
-                    ("pending", "command_running")
-                } else if let Some(marker_reason) = contradiction(&step, &trimmed) {
-                    ("not_satisfied", marker_reason)
+                } else if fresh_condition && self.last_finish_failed {
+                    // Hay línea nueva, pero el último cierre del paso
+                    // fue un error: lo nuevo manda el no-avance.
+                    let reason = if fresh_marker {
+                        marker_reason.unwrap_or("command_failed")
+                    } else {
+                        "command_failed"
+                    };
+                    ("not_satisfied", reason)
+                } else if fresh_marker {
+                    (
+                        "not_satisfied",
+                        marker_reason.expect("marcador fresco: motivo"),
+                    )
                 } else if self.finished_on_current {
                     // Terminó (certeza o indicio) sin acreditar la
                     // condición y sin marcador: no es «aún no», es
@@ -585,6 +712,7 @@ impl Guide {
         if self.status == GuideStatus::Paused {
             self.status = GuideStatus::Active;
             self.finished_on_current = false;
+            self.last_finish_failed = false;
         }
         true
     }
@@ -637,13 +765,46 @@ impl Guide {
     }
 }
 
-fn condition_met(condition: &Condition, lines: &[&str]) -> bool {
+/// Cuántas líneas acreditan la condición. Línea completa: una
+/// mención dentro de un error no cuenta.
+fn condition_count(condition: &Condition, lines: &[&str]) -> usize {
     match condition {
-        // Línea completa: una mención dentro de un error no cuenta.
-        Condition::ScreenLineEquals(text) => lines.contains(&text.as_str()),
-        Condition::ScreenLineStartsWith(prefix) => {
-            lines.iter().any(|l| l.starts_with(prefix.as_str()))
-        }
+        Condition::ScreenLineEquals(text) => lines.iter().filter(|l| **l == text.as_str()).count(),
+        Condition::ScreenLineStartsWith(prefix) => lines
+            .iter()
+            .filter(|l| l.starts_with(prefix.as_str()))
+            .count(),
+    }
+}
+
+/// ¿Declara esta línea la contradicción del paso? Un marcador
+/// literal del paso, o —solo para condiciones de igualdad— otra
+/// ruta absoluta (la salida de un `pwd` en la carpeta equivocada).
+fn line_contradicts(step: &StepDef, line: &str) -> bool {
+    if step
+        .contradiction_markers
+        .iter()
+        .any(|m| line.contains(m.as_str()))
+    {
+        return true;
+    }
+    if let Condition::ScreenLineEquals(expected) = &step.condition {
+        return line.starts_with('/')
+            && !line.contains(' ')
+            && !line.contains('\t')
+            && line != expected.as_str();
+    }
+    false
+}
+
+fn contradiction_count(step: &StepDef, lines: &[&str]) -> usize {
+    lines.iter().filter(|l| line_contradicts(step, l)).count()
+}
+
+fn baseline_for(step: &StepDef, lines: &[&str]) -> StepBaseline {
+    StepBaseline {
+        condition: condition_count(&step.condition, lines),
+        contradiction: contradiction_count(step, lines),
     }
 }
 
@@ -712,7 +873,11 @@ mod tests {
     const PROJ: &str = "/tmp/begira-guide-test/proyecto";
 
     fn guide() -> Guide {
-        Guide::new(JOURNEY_LOCATE_PROJECT, Some(PROJ.to_string())).unwrap()
+        // Como hace serve al crearla: marca del paso fijada con la
+        // pantalla vacía antes de la primera evaluación (BEG-048).
+        let mut g = Guide::new(JOURNEY_LOCATE_PROJECT, Some(PROJ.to_string())).unwrap();
+        g.prime(&[], 0);
+        g
     }
 
     fn started(seq: u64, command_id: u64) -> NoticeEvent {
@@ -1013,6 +1178,163 @@ mod tests {
         assert_eq!(g.expected_dir, PROJ);
         let g = Guide::new(JOURNEY_LOCATE_PROJECT, Some("/".into())).unwrap();
         assert_eq!(g.expected_dir, "/");
+    }
+
+    #[test]
+    fn line_already_on_screen_at_guide_start_does_not_resolve_first_step() {
+        // BEG-048: la ruta del proyecto ya estaba en pantalla cuando
+        // la guía nació (nadie tecleó la propuesta en este paso). Sin
+        // evidencia posterior a la orden, el paso no se resuelve.
+        let mut g = Guide::new(JOURNEY_LOCATE_PROJECT, Some(PROJ.to_string())).unwrap();
+        let v = g.evaluate(&lines(&[PROJ]), &[], 0);
+        assert_eq!(v.step_id, Some("confirm-folder"), "{v:?}");
+        assert!(v.history.is_empty());
+        let v = g.evaluate(&lines(&[PROJ]), &[], 0);
+        assert_eq!(
+            v.step_id,
+            Some("confirm-folder"),
+            "repetir no avanza: {v:?}"
+        );
+        assert!(v.history.is_empty());
+        assert_eq!(g.cursor(), 0, "repetir sin eventos conserva el cursor");
+        // Control: la línea producida después de la orden (segunda
+        // aparición, tras un ciclo que empezó en este paso) sí resuelve.
+        let v = g.evaluate(
+            &lines(&[PROJ, PROJ]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        assert_eq!(v.advanced_from, Some("confirm-folder"), "{v:?}");
+    }
+
+    #[test]
+    fn preexisting_manifest_line_does_not_resolve_manifest_step() {
+        // BEG-048 AC#1: la línea Cargo.toml ya estaba en pantalla
+        // cuando empezó el paso del manifiesto (venía en la pantalla
+        // que acreditó el paso anterior). No resuelve la orden actual.
+        let mut g = Guide::new(JOURNEY_LOCATE_PROJECT, Some(PROJ.to_string())).unwrap();
+        // La pantalla ya trae la ruta y el manifiesto; la primera
+        // vista solo fija la marca del paso de carpeta.
+        let _ = g.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[], 0);
+        let v = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml", PROJ]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        assert_eq!(v.advanced_from, Some("confirm-folder"), "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-manifest"));
+        let cursor = g.cursor();
+        for _ in 0..2 {
+            let v = g.evaluate(&lines(&[PROJ, "Cargo.toml", PROJ]), &[], cursor);
+            assert_eq!(v.step_id, Some("confirm-manifest"), "{v:?}");
+            assert_eq!(v.history.len(), 1, "sin evidencia nueva no hay avance");
+            assert_eq!(g.cursor(), cursor, "el cursor del paso se conserva");
+        }
+        // Control: una aparición nueva posterior a la orden sí acredita.
+        let v = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml", PROJ, "Cargo.toml"]),
+            &[started(3, 2), finished(4, 2, Some(0))],
+            4,
+        );
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-toolchain"));
+    }
+
+    #[test]
+    fn open_command_blocks_advance_even_with_condition_on_screen() {
+        // BEG-048 AC#2: un comando abierto impide avanzar aunque la
+        // condición ya se lea en pantalla; al cerrar con éxito,
+        // la evidencia producida en el paso acredita.
+        let mut g = guide();
+        let _ = g.evaluate(
+            &lines(&[PROJ]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        let v = g.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[started(3, 2)], 3);
+        assert_eq!(v.verdict, "pending", "{v:?}");
+        assert_eq!(v.verdict_reason, "command_running");
+        assert_eq!(v.step_id, Some("confirm-manifest"));
+        assert_eq!(v.history.len(), 1);
+        let v = g.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[finished(4, 2, Some(0))], 4);
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+    }
+
+    #[test]
+    fn new_error_blocks_advance_and_equivalent_action_resolves() {
+        // BEG-048 AC#2: un error nuevo del paso (ls que falla con su
+        // marcador) bloquea aunque la línea antigua de Cargo.toml
+        // siga en pantalla; la acción equivalente posterior que deja
+        // una línea nueva y cierra con éxito sí resuelve.
+        let mut g = guide();
+        let _ = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml"]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        let err_line = "ls: cannot access 'Cargo.toml': No such file or directory";
+        let screen = lines(&[PROJ, "Cargo.toml", err_line]);
+        let v = g.evaluate(&screen, &[started(3, 2), finished(4, 2, Some(2))], 4);
+        assert_eq!(v.verdict, "not_satisfied", "{v:?}");
+        assert_eq!(v.verdict_reason, "missing_manifest");
+        assert_eq!(v.step_id, Some("confirm-manifest"));
+        assert_eq!(v.history.len(), 1, "el error nuevo no acreditó nada");
+        // Repetir la lectura sin eventos conserva veredicto y cursor.
+        let v = g.evaluate(&screen, &[], 4);
+        assert_eq!(v.verdict_reason, "missing_manifest", "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-manifest"));
+        assert_eq!(g.cursor(), 4);
+        // Acción equivalente comprobada: ls en el proyecto deja una
+        // línea nueva de Cargo.toml y cierra con código 0.
+        let screen = lines(&[PROJ, "Cargo.toml", err_line, "Cargo.toml"]);
+        let v = g.evaluate(&screen, &[started(5, 3), finished(6, 3, Some(0))], 6);
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-toolchain"));
+    }
+
+    #[test]
+    fn failed_finish_blocks_even_a_fresh_condition_line() {
+        // BEG-048 AC#2: un cierre con error en este paso impide dar
+        // el paso por resuelto; un cierre posterior con éxito y la
+        // misma evidencia fresca sí lo acredita.
+        let mut g = guide();
+        let _ = g.evaluate(
+            &lines(&[PROJ]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        let v = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml"]),
+            &[started(3, 2), finished(4, 2, Some(2))],
+            4,
+        );
+        assert_eq!(v.verdict, "not_satisfied", "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-manifest"));
+        assert_eq!(v.history.len(), 1);
+        let v = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml"]),
+            &[started(5, 3), finished(6, 3, Some(0))],
+            6,
+        );
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+    }
+
+    #[test]
+    fn screen_not_yet_applied_blocks_advance() {
+        // BEG-047/048: con la entrega aún en vuelo la vista no está
+        // al día y la guía no avanza sobre ella; al aplicarse, la
+        // misma evidencia fresca acredita el paso.
+        let mut g = guide();
+        let stale = ScreenFreshness {
+            up_to_date: false,
+            pending_apply: 1,
+        };
+        let v = g.evaluate_fresh(&lines(&[PROJ]), &[], 0, stale);
+        assert_eq!(v.verdict, "pending", "{v:?}");
+        assert_eq!(v.verdict_reason, "pending_apply");
+        assert!(v.history.is_empty());
+        let v = g.evaluate(&lines(&[PROJ]), &[], 0);
+        assert_eq!(v.advanced_from, Some("confirm-folder"), "{v:?}");
     }
 
     #[test]

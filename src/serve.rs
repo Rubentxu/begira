@@ -150,7 +150,7 @@ use crate::findings::{
     assemble_finding, build_preview, fragments_json, parse_fragment_list, summarize_marks,
     valid_revision_format, FindingError, FindingStore, BUILD,
 };
-use crate::guide::{percent_decode, Guide};
+use crate::guide::{percent_decode, Guide, ScreenFreshness};
 use crate::notice::{EventKind, NoticeConfig, NoticeEvent, NoticeStore};
 use crate::otlp::{DomainLinkView, TraceStore, MAX_BODY_BYTES};
 use crate::protocol::{
@@ -790,10 +790,12 @@ impl Inner {
     /// pérdida, el diff se sirve como instantánea completa
     /// (`snapshot_required:true`): nunca un diferencial sobre
     /// bytes que faltan.
-    fn screen_body(&self, since: Option<u64>) -> String {
-        let Some(screen) = &self.screen else {
-            return "{\"error\":\"pty_not_enabled\"}".to_string();
-        };
+    /// Marca de continuidad de la vista (BEG-047) compartida por
+    /// `GET /screen` y la guía (BEG-048): `(up_to_date,
+    /// pending_apply, continuity_broken, dropped_overflow,
+    /// dropped_bytes, unreflected_loss)`. Sin `since`, «base
+    /// anterior a la pérdida» no aplica.
+    fn continuity_view(&self, since: Option<u64>) -> (bool, u64, bool, u64, u64, bool) {
         let queue = self.pressure.snapshot();
         let (reflected, broken_since) = {
             let continuity = self.continuity.lock().unwrap();
@@ -806,7 +808,29 @@ impl Inner {
             .unwrap_or(false);
         let continuity_broken = unreflected_loss || broken_before;
         let up_to_date = queue.pending == 0 && queue.in_flight == 0 && !unreflected_loss;
-        let pending_apply = queue.pending + queue.in_flight;
+        let pending_apply = (queue.pending + queue.in_flight) as u64;
+        (
+            up_to_date,
+            pending_apply,
+            continuity_broken,
+            queue.dropped_overflow,
+            queue.dropped_bytes,
+            unreflected_loss,
+        )
+    }
+
+    fn screen_body(&self, since: Option<u64>) -> String {
+        let Some(screen) = &self.screen else {
+            return "{\"error\":\"pty_not_enabled\"}".to_string();
+        };
+        let (
+            up_to_date,
+            pending_apply,
+            continuity_broken,
+            dropped_overflow,
+            dropped_bytes,
+            unreflected_loss,
+        ) = self.continuity_view(since);
         let s = screen.lock().unwrap();
         let base = match since {
             None => render_snapshot_json(&s.snapshot()),
@@ -821,8 +845,8 @@ impl Inner {
             up_to_date,
             continuity_broken,
             pending_apply,
-            queue.dropped_overflow,
-            queue.dropped_bytes,
+            dropped_overflow,
+            dropped_bytes,
             &base[1..]
         )
     }
@@ -1356,8 +1380,14 @@ impl Inner {
         if self.screen.is_none() {
             return Err(GuideError::NotPty);
         }
-        let machine =
+        let mut machine =
             Guide::new(journey, expected_dir).map_err(|e| GuideError::BadRequest(e.as_str()))?;
+        // BEG-048: la marca del primer paso se fija con la pantalla
+        // y la cabeza de avisos de este instante; el texto que ya
+        // estaba en pantalla no resuelve la primera orden.
+        let prime_lines = self.guide_lines();
+        let prime_cursor = self.notice.as_ref().map(|s| s.head()).unwrap_or(0);
+        machine.prime(&prime_lines, prime_cursor);
         {
             let mut slot = self.guide.lock().unwrap();
             if let Some(existing) = slot.as_ref() {
@@ -1384,7 +1414,16 @@ impl Inner {
         };
         let (events, next_cursor) = self.guide_events(guide.cursor());
         let lines = self.guide_lines();
-        Ok(guide.evaluate(&lines, &events, next_cursor).to_json())
+        // BEG-047 reutilizado, sin duplicar: si la entrega aún no
+        // se aplicó, la guía no avanza sobre esa vista.
+        let (up_to_date, pending_apply, ..) = self.continuity_view(None);
+        let freshness = ScreenFreshness {
+            up_to_date,
+            pending_apply,
+        };
+        Ok(guide
+            .evaluate_fresh(&lines, &events, next_cursor, freshness)
+            .to_json())
     }
 
     /// Pista del paso actual: no evalúa, no avanza, no repite órdenes.

@@ -93,6 +93,21 @@ fn advances(body: &str) -> usize {
     body.matches("advanced_condition_met").count()
 }
 
+/// Secuencia del último aviso consumido por la guía, para comprobar
+/// que repetir GET sin eventos no mueve el cursor (AC#3).
+fn last_notice_seq(body: &str) -> u64 {
+    let needle = "\"seq\":";
+    let start = body
+        .rfind(needle)
+        .unwrap_or_else(|| panic!("sin seq en {body}"))
+        + needle.len();
+    let rest = &body[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().unwrap()
+}
+
 fn touch_flag(flags: &Path, n: u32) {
     std::fs::write(flags.join(n.to_string()), b"").unwrap();
 }
@@ -115,7 +130,7 @@ fn make_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
 }
 
 fn cleanup(socket: &Path, serve: &mut Child, flags: &Path, base: &Path) {
-    for n in 1..=7 {
+    for n in 1..=9 {
         let _ = std::fs::write(flags.join(n.to_string()), b"");
     }
     let _ = http(socket, "DELETE", "/revoke");
@@ -141,7 +156,9 @@ fn locate_project_journey_with_disconnected_agent() {
     // 2: ciclo cierto abierto sin salida (pendiente). 3: pwd en el
     // proyecto. 4: ls del manifiesto en la vacía (error engañoso).
     // 5: `ls` a secas en el proyecto (acción equivalente). 6: cargo.
-    // 7: pwd de nuevo (para la segunda guía, en pausa).
+    // 7: pwd/ls/cargo de nuevo durante la pausa de la segunda guía.
+    // 8 y 9: ls y cargo tras reanudar (evidencia posterior a cada
+    // orden de la segunda guía, BEG-048).
     let script = r#"
 F=$GUIDE_FLAGS
 waitf(){ n=0; while [ ! -f "$F/$1" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; }
@@ -153,7 +170,9 @@ waitf 3; cd "$PROJ_DIR"; cmark; pwd; dmark 0
 waitf 4; cd "$EMPTY_DIR"; cmark; ls Cargo.toml; dmark 2
 waitf 5; cd "$PROJ_DIR"; cmark; ls; dmark 0
 waitf 6; cmark; cargo --version; dmark 0
-waitf 7; cd "$PROJ_DIR"; cmark; pwd; dmark 0
+waitf 7; cd "$PROJ_DIR"; cmark; pwd; dmark 0; cmark; ls; dmark 0; cmark; cargo --version; dmark 0
+waitf 8; cmark; ls; dmark 0
+waitf 9; cmark; cargo --version; dmark 0
 "#;
     let mut serve = Command::new(bin())
         .arg("serve")
@@ -324,9 +343,11 @@ waitf 7; cd "$PROJ_DIR"; cmark; pwd; dmark 0
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("guide_finished"), "{body}");
 
-    // Segunda guía tras completar: pausa congela aunque la condición
-    // ya esté en pantalla; reanudar reevalúa el mismo paso sin
-    // repetir órdenes en el historial.
+    // Segunda guía tras completar: la pantalla ya trae las tres
+    // líneas acreditadas, pero el texto anterior a cada orden no
+    // resuelve (BEG-048). La pausa congela aunque la evidencia
+    // llegue durante ella; reanudar reevalúa el mismo paso sin
+    // repetir órdenes en el historial y acredita solo lo posterior.
     let (status, body) = http(
         &socket,
         "POST",
@@ -358,12 +379,22 @@ waitf 7; cd "$PROJ_DIR"; cmark; pwd; dmark 0
     assert!(out.status.success(), "guide CLI --resume: {out:?}");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
-        text.contains("\"advanced_from\":\"confirm-manifest\""),
-        "reanudó en su paso y acreditó una sola vez: {text}"
+        text.contains("\"advanced_from\":\"confirm-folder\""),
+        "reanudó en su paso y acreditó solo la evidencia posterior: {text}"
     );
+    // Lo ejecutado durante la pausa para los pasos siguientes es
+    // anterior a sus órdenes: cada uno exige su evidencia después
+    // de que la guía lo proponga (BEG-048).
     let (status, body) = http(&socket, "GET", "/guide");
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("\"status\":\"completed\""), "{body}");
+    assert!(body.contains("\"step_id\":\"confirm-manifest\""), "{body}");
+    assert_eq!(advances(&body), 1, "{body}");
+    touch_flag(&flags, 8);
+    let body = wait_guide_contains(&socket, "\"advanced_from\":\"confirm-manifest\"");
+    assert!(body.contains("\"step_id\":\"confirm-toolchain\""), "{body}");
+    touch_flag(&flags, 9);
+    let body = wait_guide_contains(&socket, "\"status\":\"completed\"");
+    assert_eq!(advances(&body), 3, "{body}");
 
     cleanup(&socket, &mut serve, &flags, &base);
 }
@@ -428,6 +459,154 @@ fn guide_abandon_is_terminal_and_restartable() {
     );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"active\""), "{body}");
+    cleanup(&socket, &mut serve, &flags, &base);
+}
+
+/// BEG-048 (DoD): en una misma sesión, texto preexistente que no
+/// resuelve, error nuevo que bloquea y resolución posterior que
+/// avanza, con dos lecturas por fase que conservan resultado y
+/// cursor. Etapas del guion hijo: 1 = `ls` en el proyecto ANTES de
+/// crear la guía (deja la línea Cargo.toml en pantalla); 2 = `pwd`
+/// en el proyecto (resuelve el paso de carpeta); 3 = `ls Cargo.toml`
+/// en la carpeta vacía (error nuevo); 4 = `ls` a secas en el
+/// proyecto (acción equivalente posterior).
+#[test]
+fn guide_requires_evidence_after_the_step_order() {
+    let socket = test_socket("posterior");
+    let (base, proj, empty, flags) = make_dirs("posterior");
+    let proj_s = proj.to_string_lossy().into_owned();
+    let empty_s = empty.to_string_lossy().into_owned();
+    let script = r#"
+F=$GUIDE_FLAGS
+waitf(){ n=0; while [ ! -f "$F/$1" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; }
+cmark(){ printf '\033]133;C\007'; }
+dmark(){ printf '\033]133;D;%s\007' "$1"; }
+waitf 1; cd "$PROJ_DIR"; cmark; ls; dmark 0
+waitf 2; cmark; pwd; dmark 0
+waitf 3; cd "$EMPTY_DIR"; cmark; ls Cargo.toml; dmark 2
+waitf 4; cd "$PROJ_DIR"; cmark; ls; dmark 0
+"#;
+    let mut serve = Command::new(bin())
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--retain-secs")
+        .arg("30")
+        .arg("--pty")
+        .arg("--cols")
+        .arg("80")
+        .arg("--rows")
+        .arg("24")
+        .arg("--silence-ms")
+        .arg("60000")
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&empty)
+        .env("GUIDE_FLAGS", &flags)
+        .env("PROJ_DIR", &proj_s)
+        .env("EMPTY_DIR", &empty_s)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_socket(&socket);
+
+    // La línea Cargo.toml queda en pantalla ANTES de la guía.
+    touch_flag(&flags, 1);
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, screen) = http(&socket, "GET", "/screen");
+            if screen.contains("Cargo.toml") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "ls previo no llegó: {screen}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let (status, body) = http(
+        &socket,
+        "POST",
+        &format!(
+            "/guide/start?journey=locate-project&expected_dir={}",
+            proj_s
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"step_id\":\"confirm-folder\""), "{body}");
+
+    // Resolución legítima del paso de carpeta (control).
+    touch_flag(&flags, 2);
+    let body = wait_guide_contains(&socket, "\"step_id\":\"confirm-manifest\"");
+    assert_eq!(advances(&body), 1, "{body}");
+
+    // Fase coincidencia antigua: la línea Cargo.toml preexistente no
+    // resuelve el paso del manifiesto. Dos lecturas idénticas.
+    let (status, first) = http(&socket, "GET", "/guide");
+    assert_eq!(status, 200, "{first}");
+    let (status, second) = http(&socket, "GET", "/guide");
+    assert_eq!(status, 200, "{second}");
+    for body in [&first, &second] {
+        assert!(
+            body.contains("\"step_id\":\"confirm-manifest\""),
+            "la coincidencia antigua no resuelve: {body}"
+        );
+        assert_eq!(advances(body), 1, "{body}");
+    }
+    assert_eq!(
+        first, second,
+        "sin eventos, repetir GET conserva el resultado"
+    );
+    assert_eq!(
+        last_notice_seq(&first),
+        last_notice_seq(&second),
+        "sin eventos, el cursor no se mueve"
+    );
+
+    // Fase error nuevo: ls en la carpeta vacía falla y bloquea.
+    touch_flag(&flags, 3);
+    let body = wait_guide_contains(&socket, "\"verdict_reason\":\"missing_manifest\"");
+    assert!(body.contains("\"step_id\":\"confirm-manifest\""), "{body}");
+    let seq_at_error = last_notice_seq(&body);
+    let (status, first) = http(&socket, "GET", "/guide");
+    assert_eq!(status, 200, "{first}");
+    let (status, second) = http(&socket, "GET", "/guide");
+    assert_eq!(status, 200, "{second}");
+    for body in [&first, &second] {
+        assert!(
+            body.contains("\"verdict_reason\":\"missing_manifest\""),
+            "{body}"
+        );
+        assert!(body.contains("\"step_id\":\"confirm-manifest\""), "{body}");
+        assert_eq!(advances(body), 1, "{body}");
+        assert_eq!(last_notice_seq(body), seq_at_error, "{body}");
+    }
+    assert_eq!(first, second, "repetir GET en error conserva el resultado");
+
+    // Fase resolución: ls a secas en el proyecto, posterior a la
+    // orden, acredita el paso (acción equivalente comprobada).
+    touch_flag(&flags, 4);
+    let body = wait_guide_contains(&socket, "\"advanced_from\":\"confirm-manifest\"");
+    assert!(body.contains("\"step_id\":\"confirm-toolchain\""), "{body}");
+    assert_eq!(advances(&body), 2, "{body}");
+    let seq_at_resolution = last_notice_seq(&body);
+    let (status, second) = http(&socket, "GET", "/guide");
+    assert_eq!(status, 200, "{second}");
+    assert!(
+        second.contains("\"step_id\":\"confirm-toolchain\""),
+        "{second}"
+    );
+    assert!(second.contains("\"advanced_from\":null"), "{second}");
+    assert_eq!(advances(&second), 2, "sin duplicar el avance: {second}");
+    assert_eq!(
+        last_notice_seq(&second),
+        seq_at_resolution,
+        "sin eventos nuevos el cursor se conserva"
+    );
+
     cleanup(&socket, &mut serve, &flags, &base);
 }
 

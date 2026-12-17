@@ -1025,12 +1025,17 @@ mod tests {
     const PROJ: &str = "/tmp/begira-uat-test/proyecto";
 
     fn run(opts: CaseOptions) -> UatRun {
-        UatRun::new(
+        let mut r = UatRun::new(
             JOURNEY_LOCATE_PROJECT,
             Some(PROJ.to_string()),
             opts,
         )
-        .unwrap()
+        .unwrap();
+        // Como hace serve al crear la guía (BEG-048): marca del
+        // primer paso fijada con la pantalla vacía, sin pasar por
+        // la observación del recorrido.
+        r.guide.prime(&[], 0);
+        r
     }
 
     fn started(seq: u64, command_id: u64) -> NoticeEvent {
