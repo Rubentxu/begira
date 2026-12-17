@@ -1,0 +1,8 @@
+Corrida manual del binario (doble fiel: transcripción JSONL con la forma
+pública real del contrato v1; la app real no expone WebMCP en este
+entorno, ver sonda-nextdraw.txt). Referencia capturada al 100% de zoom;
+las lecturas llegan selladas al 150%: resuelve y conserva la vista nueva.
+{"resolved":true,"outcome":"resolved","container_id":"box-1","text_id":"txt-1","text":"Hola, texto vinculado","text_truncated":false,"via":"boundText","instance":"inst-a","document":"doc-a","source":"webmcp-doc-a","revision":"7","view":"150%","reads":2,"dropped_fields":["order","meta","bounds","frame","groups","locked","directed","capabilities","bindings.start","bindings.end","bindings.attached"]}
+resolve exit=0
+{"resolved":false,"outcome":"no_bridge","missing":"puente WebMCP de lectura de NextDraw: hace falta un navegador con navigator.modelContext/document.modelContext, la persona consintiendo «Agent tools (WebMCP)» en la página y las herramientas getElement y queryElements registradas","human_route":true,"human_route_note":"sin puente de lectura no se extrae la escena: el recorrido humano (guía y pestaña compartida) sigue disponible"}
+diagnose exit=1

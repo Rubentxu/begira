@@ -1,0 +1,27 @@
+✔ reads are bounded, validated and never touch the selection or a revision (6.244595ms)
+✔ an invalid filter, id, relation or id list is refused with no call (0.799186ms)
+✔ the selection is the one operation that changes session state, and it says so (1.279433ms)
+✔ mutating operations are declared and fail closed, never with a raw session (0.815913ms)
+✔ placeRelative computes the box beside the anchor and inserts one undoable element (0.919414ms)
+✔ placeRelative fails closed: view-only, unknown, locked, bad arguments, kernel refusal (0.708602ms)
+✔ connectElements writes the arrow with both bindings, and refuses a label or a locked end (0.887424ms)
+✔ setElementMeta writes the author's words through the domain action (0.356344ms)
+✔ undo is the facade's one history primitive (0.396865ms)
+✔ with the page's snapshot cache the facade reads it and derives connections without navigating (0.654351ms)
+✔ without support or consent nothing is registered (7.08366ms)
+✔ with support and consent it registers exactly the read tools with schemas (0.623675ms)
+✔ the tools answer from the facade, validate their input and never mutate (1.81903ms)
+✔ disabling removes the registration and can be repeated (0.664173ms)
+✔ the detected context accepts both registration dialects, and nothing else (0.310839ms)
+✔ a revoked consent stops every tool, including the reads (0.835751ms)
+✔ the default is read-only, and write tools need the scope and the host's authorization (0.48842ms)
+✔ a write needs authorization and confirmation; a rejection changes nothing (6.217063ms)
+✔ the write surface is exactly the four primitives and exposes no session, clipboard or network (0.451364ms)
+ℹ tests 19
+ℹ suites 0
+ℹ pass 19
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 114.531807
