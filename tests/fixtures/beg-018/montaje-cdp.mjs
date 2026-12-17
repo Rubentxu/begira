@@ -20,6 +20,18 @@
 //   sí entra en el kernel y se pinta; lo que falta es la
 //   conservación. Sin recibo, el resultado debe quedar sin
 //   confirmar aunque la espera se agote.
+// - BEG-044 (revisión del productor): el montaje NUNCA sella un
+//   recibo con la revisión que la pantalla muestra al observar
+//   después —ese era el defecto: acreditaba como guardada una
+//   revisión posterior a la confirmada—. Envuelve
+//   `window.__events.push` (el `onChange` de la página embebible)
+//   y, dentro de esa misma llamada síncrona tras escribir,
+//   conserva `session.documentRevision()` como revisión del
+//   productor del recibo (`producer_revision`). Caso
+//   segunda-interrumpida: una primera edición se confirma, el
+//   montaje interrumpe la escritura de la segunda y la pantalla
+//   queda por delante del recibo; el veredicto debe confirmar
+//   solo la primera y declarar la segunda pendiente.
 //
 // Salida: dos transcripciones JSON {expected, receipts} listas
 // para `begira nextdraw watch --file`, más el resumen de
@@ -184,11 +196,11 @@ async function waitFor(cdp, expression, timeoutMs, label) {
 
 const STAMP_BASE = { instance: "beg018-qa", document: "nextdraw-embed", source: "onChange-embed" };
 
-// Un caso: montar (o recargar limpio), instrumentar, dibujar un
-// rectángulo como lo haría una persona y escuchar en pasivo el
-// recibo natural. `sabotage`=true interrumpe la escritura en el
-// único sitio donde el montaje puede: el almacén, antes de dibujar.
-async function runCase(cdp, origin, { sabotage, waitMs }) {
+// Montar (o recargar limpio) e instrumentar. La captura BEG-044
+// envuelve `__events.push` —el `onChange` de la página— y conserva
+// la revisión del productor DENTRO de esa llamada, tras escribir;
+// jamás la que la pantalla muestre al observar después.
+async function mountAndInstrument(cdp, origin) {
     // Esperar la carga del documento NUEVO antes de tocar nada:
     // sin esto, las sondas ven el documento anterior y el gesto
     // se pierde en él (verificado en la sonda de desarrollo).
@@ -201,6 +213,7 @@ async function runCase(cdp, origin, { sabotage, waitMs }) {
     // prueba está contaminada.
     const instrumented = await cdp.evaluate(`(() => {
         window.__beg018 = { whenIdle: 0, destroy: 0, exportSvg: 0, exportPng: 0 };
+        window.__beg044 = [];
         const app = window.__app;
         const session = app.session();
         const wrap = (obj, name) => {
@@ -211,12 +224,25 @@ async function runCase(cdp, origin, { sabotage, waitMs }) {
                 return "wrapped";
             } catch { return "unwrappable"; }
         };
+        let capture = "absent";
+        try {
+            const origPush = window.__events.push.bind(window.__events);
+            window.__events.push = (doc) => {
+                window.__beg044.push({
+                    producerRevision: window.__app.session().documentRevision(),
+                    elements: doc?.elements?.length ?? -1,
+                });
+                return origPush(doc);
+            };
+            capture = "wrapped";
+        } catch { capture = "unwrappable"; }
         const zoomEls = [...document.querySelectorAll("*")].filter((e) => /^\\d+%$/.test(e.textContent ?? ""));
         return JSON.stringify({
             whenIdle: wrap(app, "whenIdle"),
             destroy: wrap(app, "destroy"),
             exportSvg: wrap(session, "exportSvg"),
             exportPng: wrap(session, "exportPng"),
+            capture,
             revision: session.documentRevision(),
             zoom: (zoomEls[0]?.textContent ?? "100%").trim(),
             canvasRect: (() => {
@@ -227,26 +253,30 @@ async function runCase(cdp, origin, { sabotage, waitMs }) {
     })()`);
     const mounted = JSON.parse(instrumented);
     if (!mounted.canvasRect) throw new Error("montaje: sin canvas para dibujar");
-    if (sabotage) {
-        await cdp.evaluate(`(() => {
-            const orig = Storage.prototype.setItem;
-            Storage.prototype.setItem = function (key, value) {
-                if (key === "nextdraw.document.v1") {
-                    const err = new Error("montaje BEG-018: escritura interrumpida a propósito");
-                    err.name = "QuotaExceededError";
-                    throw err;
-                }
-                return orig.call(this, key, value);
-            };
-            return true;
-        })()`);
-    }
-    // Dibujar como una persona: un clic en el lienzo le da el foco
-    // (la tecla de herramienta se escucha con el lienzo enfocado),
-    // tecla R (rectángulo) y arrastre.
-    const { x, y } = mounted.canvasRect;
-    const from = { x: x + 200, y: y + 200 };
-    const to = { x: x + 380, y: y + 320 };
+    return mounted;
+}
+
+// Interrumpir la escritura en el único sitio donde el montaje
+// puede: el almacén, solo para la clave del documento.
+async function sabotageStorage(cdp) {
+    await cdp.evaluate(`(() => {
+        const orig = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+            if (key === "nextdraw.document.v1") {
+                const err = new Error("montaje BEG-018: escritura interrumpida a propósito");
+                err.name = "QuotaExceededError";
+                throw err;
+            }
+            return orig.call(this, key, value);
+        };
+        return true;
+    })()`);
+}
+
+// Dibujar como una persona: un clic en el lienzo le da el foco
+// (la tecla de herramienta se escucha con el lienzo enfocado),
+// tecla R (rectángulo) y arrastre.
+async function drawRectangle(cdp, canvasRect, from, to) {
     await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...from, button: "left", clickCount: 1 });
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...from, button: "left", clickCount: 1 });
     await sleep(300);
@@ -276,38 +306,62 @@ async function runCase(cdp, origin, { sabotage, waitMs }) {
     }
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...to, button: "left", clickCount: 1 });
     await sleep(400);
+}
+
+async function readCaptures(cdp) {
+    return JSON.parse(await cdp.evaluate(`JSON.stringify(window.__beg044 ?? [])`));
+}
+
+// Recibos desde las capturas del productor: la revisión del sello
+// y `producer_revision` son la capturada al confirmarse, nunca la
+// de pantalla al empaquetar.
+function receiptsFromCaptures(captures, zoom) {
+    return captures.map((c) => ({
+        kind: "saved",
+        provenance: "autorizada",
+        producer_revision: c.producerRevision,
+        stamp: { ...STAMP_BASE, revision: c.producerRevision, view: zoom },
+    }));
+}
+
+// Un caso: montar (o recargar limpio), instrumentar, dibujar un
+// rectángulo como lo haría una persona y escuchar en pasivo el
+// recibo natural. `sabotage`=true interrumpe la escritura en el
+// único sitio donde el montaje puede: el almacén, antes de dibujar.
+async function runCase(cdp, origin, { sabotage, waitMs }) {
+    const mounted = await mountAndInstrument(cdp, origin);
+    if (sabotage) await sabotageStorage(cdp);
+    const { x, y } = mounted.canvasRect;
+    const from = { x: x + 200, y: y + 200 };
+    const to = { x: x + 380, y: y + 320 };
+    await drawRectangle(cdp, mounted.canvasRect, from, to);
     const justAfter = await cdp.evaluate(`JSON.stringify({
         revision: window.__app.session().documentRevision(),
         elements: (() => { try { return JSON.parse(window.__app.session().toJson()).elements?.length ?? -1; } catch { return -2; } })(),
         events: window.__events.length,
     })`);
     if (process.env.BEG018_DEBUG) console.error(`montaje[debug]: tras soltar: ${justAfter} from=${JSON.stringify(from)} to=${JSON.stringify(to)} rect=${JSON.stringify(mounted.canvasRect)}`);
-    // Escucha pasiva: solo lecturas (revisión del kernel y eventos
-    // ya anunciados). Cuando la revisión se mueve, la edición
-    // está en el documento; el recibo, si el guardado aterrizó
-    // solo, aparece en __events sin que nadie lo pida.
+    // Escucha pasiva: solo lecturas (revisión del kernel en pantalla
+    // y capturas ya hechas en el `onChange`). Cuando la revisión
+    // se mueve, la edición está en el documento; el recibo, si el
+    // guardado aterrizó solo, ya quedó capturado sin que nadie lo
+    // pida. BEG-044: el recibo se construye desde la captura del
+    // productor, nunca desde la revisión de pantalla al observar.
     const started = Date.now();
     let revAfter = null;
-    let seenEvents = 0;
-    const receipts = [];
+    let captures = [];
     while (Date.now() - started < waitMs) {
         const probe = JSON.parse(await cdp.evaluate(`JSON.stringify({
             revision: window.__app.session().documentRevision(),
-            events: window.__events.length,
+            captures: window.__beg044?.length ?? 0,
             stored: (() => { try { return window.localStorage.getItem("nextdraw.document.v1") !== null; } catch { return false; } })(),
         })`));
         if (revAfter === null && probe.revision !== mounted.revision) revAfter = probe.revision;
-        while (seenEvents < probe.events) {
-            receipts.push({
-                kind: "saved",
-                provenance: "autorizada",
-                stamp: { ...STAMP_BASE, revision: probe.revision, view: mounted.zoom },
-            });
-            seenEvents += 1;
-        }
-        if (revAfter !== null && receipts.length > 0) break;
+        captures = await readCaptures(cdp);
+        if (revAfter !== null && captures.length > 0) break;
         await sleep(200);
     }
+    const receipts = receiptsFromCaptures(captures, mounted.zoom);
     const counters = JSON.parse(await cdp.evaluate(`JSON.stringify(window.__beg018)`));
     const stored = await cdp.evaluate(
         `(() => { try { return window.localStorage.getItem("nextdraw.document.v1") !== null; } catch { return false; } })()`,
@@ -326,10 +380,72 @@ async function runCase(cdp, origin, { sabotage, waitMs }) {
             destroy: mounted.destroy,
             exportSvg: mounted.exportSvg,
             exportPng: mounted.exportPng,
+            capture: mounted.capture,
         },
         revisionBefore: mounted.revision,
         revisionAfter: revAfter,
-        eventsSeen: seenEvents,
+        producerRevisions: captures.map((c) => c.producerRevision),
+        captures,
+        eventsSeen: captures.length,
+        storedPresent: stored,
+        waitedMs: Date.now() - started,
+    };
+}
+
+// BEG-044, escenario del DoD: dos ediciones consecutivas; la
+// primera se confirma (recibo del productor) y la segunda queda
+// interrumpida por el montaje antes de dibujarla. La pantalla
+// termina por delante del recibo: el veredicto debe confirmar
+// solo la revisión del productor y declarar pendiente la de
+// pantalla. El observador sigue sin pedir ningún guardado.
+async function runSecondInterrupted(cdp, origin, waitMs) {
+    const mounted = await mountAndInstrument(cdp, origin);
+    const { x, y } = mounted.canvasRect;
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 200, y: y + 200 }, { x: x + 380, y: y + 320 });
+    // Primera edición confirmada: esperar su captura del productor.
+    let captures = [];
+    const firstStarted = Date.now();
+    while (Date.now() - firstStarted < 15_000) {
+        captures = await readCaptures(cdp);
+        if (captures.length > 0) break;
+        await sleep(200);
+    }
+    const screenAfterFirst = await cdp.evaluate(`window.__app.session().documentRevision()`);
+    await sabotageStorage(cdp);
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 420, y: y + 420 }, { x: x + 560, y: y + 540 });
+    await sleep(400);
+    // Escucha pasiva de la segunda: la pantalla se mueve pero no
+    // llega captura nueva; se espera el plazo completo con margen
+    // sobre el timeout idle para que la ausencia sea el resultado.
+    const started = Date.now();
+    let screenRevision = screenAfterFirst;
+    while (Date.now() - started < waitMs) {
+        screenRevision = await cdp.evaluate(`window.__app.session().documentRevision()`);
+        captures = await readCaptures(cdp);
+        await sleep(200);
+    }
+    const counters = JSON.parse(await cdp.evaluate(`JSON.stringify(window.__beg018)`));
+    const stored = await cdp.evaluate(
+        `(() => { try { return window.localStorage.getItem("nextdraw.document.v1") !== null; } catch { return false; } })()`,
+    );
+    return {
+        expected: { ...STAMP_BASE, revision: screenRevision, view: mounted.zoom },
+        receipts: receiptsFromCaptures(captures, mounted.zoom),
+        counters,
+        wrapped: {
+            whenIdle: mounted.whenIdle,
+            destroy: mounted.destroy,
+            exportSvg: mounted.exportSvg,
+            exportPng: mounted.exportPng,
+            capture: mounted.capture,
+        },
+        revisionBefore: mounted.revision,
+        revisionAfterFirst: captures[0]?.producerRevision ?? null,
+        screenAfterFirst,
+        revisionAfter: screenRevision,
+        producerRevisions: captures.map((c) => c.producerRevision),
+        captures,
+        eventsSeen: captures.length,
         storedPresent: stored,
         waitedMs: Date.now() - started,
     };
@@ -373,21 +489,31 @@ async function main() {
         // recibo no llega y eso es el resultado, no un fallo.
         await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => undefined);
         cases.interrumpido = await runCase(cdp, origin, { sabotage: true, waitMs: 6_000 });
+        // BEG-044: dos ediciones consecutivas; la primera se
+        // confirma y el montaje interrumpe la escritura de la
+        // segunda. Pantalla por delante del recibo del productor.
+        await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => undefined);
+        cases.segundaInterrumpida = await runSecondInterrupted(cdp, origin, 6_000);
         cdp.close();
         for (const [name, result] of Object.entries(cases)) {
             const transcript = { expected: result.expected, receipts: result.receipts };
             writeFileSync(join(outDir, `${name}.json`), `${JSON.stringify(transcript, null, 2)}\n`);
             console.log(`CASO ${name}: ${JSON.stringify(result)}`);
         }
-        console.log(`TRANSCRIPCIONES en ${outDir}/normal.json y ${outDir}/interrumpido.json`);
+        console.log(`TRANSCRIPCIONES en ${outDir}/normal.json, ${outDir}/interrumpido.json y ${outDir}/segundaInterrumpida.json`);
         const n = cases.normal;
         const i = cases.interrumpido;
+        const s = cases.segundaInterrumpida;
         const ok =
             n.revisionAfter !== null && n.receipts.length > 0 &&
+            n.producerRevisions[0] === n.expected.revision &&
             i.revisionAfter !== null && i.receipts.length === 0 &&
+            s.receipts.length === 1 && s.producerRevisions.length === 1 &&
+            Number(s.expected.revision) > Number(s.producerRevisions[0]) &&
             Object.values(n.counters).every((v) => v === 0) &&
-            Object.values(i.counters).every((v) => v === 0);
-        console.log(`MONTAJE ${ok ? "OBSERVADO" : "NO-CONCLUYENTE"} (normal con recibo, interrumpido sin recibo, contadores a cero)`);
+            Object.values(i.counters).every((v) => v === 0) &&
+            Object.values(s.counters).every((v) => v === 0);
+        console.log(`MONTAJE ${ok ? "OBSERVADO" : "NO-CONCLUYENTE"} (normal con recibo, interrumpido sin recibo, segunda interrumpida: productor por detrás de pantalla, contadores a cero)`);
         cleanup();
         process.exit(ok ? 0 : 3);
     } catch (error) {

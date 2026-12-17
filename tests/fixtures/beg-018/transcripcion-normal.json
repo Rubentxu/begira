@@ -10,6 +10,7 @@
     {
       "kind": "saved",
       "provenance": "autorizada",
+      "producer_revision": "1",
       "stamp": {
         "instance": "beg018-qa",
         "document": "nextdraw-embed",
