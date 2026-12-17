@@ -42,6 +42,7 @@ mod protocol;
 mod representation;
 mod pty;
 mod remote;
+mod repetition;
 mod screen;
 mod serve;
 mod shoulder;
@@ -63,7 +64,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -137,6 +138,9 @@ fn main() {
         // BEG-034: regla Rust de recorte compartida navegador/
         // escritorio; este subcomando es el motor local (nativo).
         Some("clipping") => cmd_clipping(&args[1..]),
+        // BEG-013: evaluación de intentos repetidos — JSONL por
+        // stdin, grupos e hipótesis por stdout, sin puntuación.
+        Some("repetition") => cmd_repetition(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -450,6 +454,8 @@ fn print_help() {
          \x20                                la razón (falta_fuente, escala_distinta,\n\
          \x20                                hueco_relevante). Lote inválido: error\n\
          \x20                                declarado, salida 1.\n\
+         \n\
+         begira repetition evaluate       Evalúa intentos repetidos (BEG-013) desde JSONL por stdin: grupos por intención/paso e hipótesis con comprobación pendiente; puntuación de calidad siempre null.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
@@ -3240,6 +3246,139 @@ fn cmd_clipping(args: &[String]) -> i32 {
         }
         Err(e) => report_error(e.kind(), &e.to_string()),
     }
+}
+
+/// `begira repetition evaluate` (BEG-013): cableado mínimo del
+/// evaluador de repeticiones. Lee intentos observados JSONL por
+/// stdin (una línea por intento, claves de la casa: `intencion`,
+/// `paso`, `respuesta`, `ayuda`, `inspeccion` con
+/// `rule`/`component`/`variant`) y emite por stdout el informe
+/// de [`repetition::EvaluationReport`] (grupos con cada intento
+/// conservado, hipótesis con comprobación pendiente y clave de
+/// hallazgo regla+componente confirmado+variante; sin
+/// puntuación de calidad). Entrada vacía o JSON inválido: error
+/// honesto por stderr, salida 1, sin agrupar en silencio.
+/// Salida: 0 evaluado, 1 entrada/dominio inválido, 2 uso.
+fn cmd_repetition(args: &[String]) -> i32 {
+    use std::io::Read as _;
+
+    let usage = "uso: begira repetition evaluate  (intentos JSONL por stdin)";
+    if args.len() != 1 || args[0] != "evaluate" {
+        eprintln!("begira repetition: {usage}");
+        return 2;
+    }
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        eprintln!("begira repetition: no se pudo leer stdin");
+        return 1;
+    }
+    let mut attempts: Vec<repetition::AttemptObservation> = Vec::new();
+    for (index, line) in input.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match repetition_attempt_from_line(line) {
+            Ok(attempt) => attempts.push(attempt),
+            Err(reason) => {
+                eprintln!(
+                    "begira repetition: línea {} inválida ({reason}); nada evaluado",
+                    index + 1
+                );
+                return 1;
+            }
+        }
+    }
+    if attempts.is_empty() {
+        eprintln!("begira repetition: sin intentos en stdin; nada que evaluar");
+        return 1;
+    }
+    match repetition::evaluate_attempts(&attempts, None) {
+        Ok(report) => {
+            println!("{}", report.to_json());
+            0
+        }
+        Err(error) => {
+            eprintln!("begira repetition: {} ({error:?})", error.as_str());
+            1
+        }
+    }
+}
+
+/// Traduce una línea JSONL a un intento observado (BEG-013)
+/// reusando el vocabulario y las claves de salida del módulo;
+/// el error nombra el defecto sin adivinar valores.
+fn repetition_attempt_from_line(
+    line: &str,
+) -> Result<repetition::AttemptObservation, &'static str> {
+    use tabhost::Json;
+
+    let value = tabhost::parse_json(line).map_err(|_| "json_invalido")?;
+    let obj = value.as_object().ok_or("linea_no_es_objeto")?;
+    let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let required_str = |key: &str| -> Result<String, &'static str> {
+        match field(key) {
+            Some(Json::Str(s)) => Ok(s.clone()),
+            _ => Err("campo_obligatorio_ausente_o_no_texto"),
+        }
+    };
+    let optional_str = |key: &str| -> Result<Option<String>, &'static str> {
+        match field(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Str(s)) => Ok(Some(s.clone())),
+            _ => Err("campo_opcional_no_texto"),
+        }
+    };
+    let wait = match field("espera_observada_ms") {
+        None | Some(Json::Null) => None,
+        Some(Json::Num(n)) if *n >= 0.0 && n.fract() == 0.0 && *n <= i64::MAX as f64 => {
+            Some(*n as u64)
+        }
+        _ => return Err("espera_observada_ms_invalida"),
+    };
+    let response = match optional_str("respuesta")? {
+        None => None,
+        Some(s) => Some(
+            correlation::DomainKind::parse(&s).ok_or("respuesta_fuera_de_vocabulario")?,
+        ),
+    };
+    let help = match optional_str("ayuda")? {
+        None => None,
+        Some(s) => Some(uat::HelpKind::parse(&s).ok_or("ayuda_fuera_de_vocabulario")?),
+    };
+    let inspection = match field("inspeccion") {
+        None | Some(Json::Null) => None,
+        Some(Json::Obj(ins)) => {
+            let get = |key: &str| ins.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+            let rule = match get("rule") {
+                Some(Json::Str(s)) => s.clone(),
+                _ => return Err("inspeccion_sin_regla"),
+            };
+            let opt = |key: &str| match get(key) {
+                None | Some(Json::Null) => Ok(None),
+                Some(Json::Str(s)) => Ok(Some(s.clone())),
+                _ => Err("inspeccion_campo_no_texto"),
+            };
+            Some(repetition::InspectionRef {
+                rule,
+                component: opt("component")?,
+                variant: opt("variant")?,
+                theme: opt("theme")?,
+            })
+        }
+        Some(_) => return Err("inspeccion_no_es_objeto"),
+    };
+    Ok(repetition::AttemptObservation {
+        id: required_str("id")?,
+        intention: required_str("intencion")?,
+        step_id: required_str("paso")?,
+        screen: required_str("pantalla")?,
+        observed_wait_ms: wait,
+        response,
+        operation: optional_str("operacion")?,
+        help,
+        reproduction: required_str("reproduccion")?,
+        inspection,
+    })
 }
 
 fn cmd_wasm_rules(args: &[String]) -> i32 {
