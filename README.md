@@ -32,6 +32,25 @@ Primera plataforma: **Linux, Wayland y Chromium**. Otras plataformas (Windows co
 | Analizadores extensibles | Wasmtime, WIT |
 | Persistencia local selectiva | SQLite |
 
+## Compartir la espera de un comando local (BEG-001)
+
+Primera entrega utilizable: ejecutar un trabajo largo vigilado por otro cliente local sin enviar teclas al comando ni exponer argv, stdin o entorno.
+
+```bash
+cargo build --release
+./target/release/begira run -- sleep 30
+```
+
+Al iniciar imprime una única instrucción de descubrimiento local (socket Unix con permiso `0600`, solo lectura) para consultar el estado y esperar el resultado desde otra shell:
+
+```bash
+curl --unix-socket $SOCK http://localhost/status   # {"state":"running"}
+curl --unix-socket $SOCK http://localhost/wait     # bloquea hasta terminar
+curl -X DELETE --unix-socket $SOCK http://localhost/revoke  # retira el acceso
+```
+
+El resultado se conserva tras terminar el comando y distingue éxito, `exit_code` distinto de cero y `signal` de terminación. Revocar des-enlaza el socket (la referencia caduca) sin matar el comando. El primer plano sale con el código del comando (`128+señal` si muere por señal). Sin dependencias externas: solo `std` de Rust.
+
 ## Estado
 
-Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. Todavía no hay scaffold de código: esta es la primera parada.
+Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix) ya funciona; el resto está por construir.

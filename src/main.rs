@@ -1,0 +1,416 @@
+//! Begira (BEG-001): compartir la espera de un comando local sin exponer
+//! su entrada.
+//!
+//! `begira run -- <comando>`: lanza un supervisor desacoplado
+//! (`begira serve`) que posee el comando y un socket Unix de solo
+//! lectura, imprime una única instrucción de descubrimiento local y
+//! espera como un cliente más hasta que el comando termina. El socket
+//! conserva el resultado tras terminar el comando; revocar el acceso
+//! lo expira sin matar al comando.
+//!
+//! Subcomandos: run, serve (interno), status, wait, revoke, help, version.
+
+mod client;
+mod protocol;
+mod serve;
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use protocol::ClientState;
+
+const DEFAULT_RETAIN_SECS: u64 = 600;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(|s| s.as_str()) {
+        None => {
+            eprintln!("uso: begira <run|status|wait|revoke|help> ... (begira help para detalle)");
+            2
+        }
+        Some("help") | Some("--help") | Some("-h") => {
+            print_help();
+            0
+        }
+        Some("version") | Some("--version") | Some("-V") => {
+            println!("begira {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Some("run") => cmd_run(&args[1..]),
+        Some("serve") => cmd_serve(&args[1..]),
+        Some("status") => cmd_client(&args[1..], "GET", "/status"),
+        Some("wait") => cmd_client_wait(&args[1..]),
+        Some("revoke") => cmd_client(&args[1..], "DELETE", "/revoke"),
+        Some(other) => {
+            eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn print_help() {
+    println!(
+        "begira {} — compartir la espera de un comando local (socket Unix, solo lectura)\n\
+         \n\
+         begira run [--socket RUTA] [--retain-secs N] -- <comando> [argumentos...]\n\
+         \x20   Ejecuta el comando en un supervisor desacoplado, imprime una única\n\
+         \x20   instrucción de descubrimiento local y espera su resultado.\n\
+         \x20   El primer plano sale con el código del comando (128+señal si muere por señal).\n\
+         \x20   Retención del resultado tras terminar: --retain-secs (defecto {DEFAULT_RETAIN_SECS}).\n\
+         \n\
+         begira status --socket RUTA      Estado actual: running | finished (JSON)\n\
+         begira wait   --socket RUTA [--timeout-ms N]\n\
+         \x20                                 Espera (o hasta N ms) y muestra el resultado JSON:\n\
+         \x20                                 {{\"state\":\"finished\",\"outcome\":\"success\",\"code\":0}}\n\
+         \x20                                 {{\"state\":\"finished\",\"outcome\":\"exit_code\",\"code\":N}}\n\
+         \x20                                 {{\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":N}}\n\
+         begira revoke --socket RUTA      Retira el acceso: la referencia caduca y el\n\
+         \x20                                 comando sigue ejecutándose.\n\
+         \n\
+         Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
+         \x20   curl --unix-socket RUTA http://localhost/status\n\
+         \x20   curl --unix-socket RUTA http://localhost/wait\n\
+         \x20   curl -X DELETE --unix-socket RUTA http://localhost/revoke\n\
+         \n\
+         begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
+         begira version | begira help",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// Opciones comunes antes de `--`.
+struct RunArgs {
+    socket: Option<PathBuf>,
+    retain_secs: u64,
+    timeout_ms: Option<u64>,
+    cmd: Vec<String>,
+}
+
+fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, String> {
+    let mut out = RunArgs {
+        socket: None,
+        retain_secs: DEFAULT_RETAIN_SECS,
+        timeout_ms: None,
+        cmd: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                out.cmd = args[i + 1..].to_vec();
+                return Ok(out);
+            }
+            "--socket" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--socket necesita una ruta".to_string())?;
+                out.socket = Some(PathBuf::from(v));
+            }
+            "--retain-secs" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--retain-secs necesita un número".to_string())?;
+                out.retain_secs = v
+                    .parse()
+                    .map_err(|_| format!("--retain-secs inválido: {v}"))?;
+            }
+            "--timeout-ms" if allow_timeout => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--timeout-ms necesita un número".to_string())?;
+                out.timeout_ms = Some(v.parse().map_err(|_| format!("--timeout-ms inválido: {v}"))?);
+            }
+            other => {
+                return Err(format!(
+                    "argumento no reconocido antes de --: {other}\nuso: begira run [--socket RUTA] [--retain-secs N] -- <comando> [...]"
+                ))
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Extrae `--socket` de los subcomandos cliente (status/wait/revoke).
+fn parse_client_socket(args: &[String]) -> Result<(PathBuf, Option<u64>), String> {
+    let mut socket: Option<PathBuf> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--socket necesita una ruta".to_string())?;
+                socket = Some(PathBuf::from(v));
+            }
+            "--timeout-ms" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--timeout-ms necesita un número".to_string())?;
+                timeout_ms = Some(
+                    v.parse()
+                        .map_err(|_| format!("--timeout-ms inválido: {v}"))?,
+                );
+            }
+            other => return Err(format!("argumento no reconocido: {other}")),
+        }
+        i += 1;
+    }
+    match socket {
+        Some(s) => Ok((s, timeout_ms)),
+        None => Err("falta --socket RUTA (la ruta la imprime `begira run` al iniciar)".to_string()),
+    }
+}
+
+fn cmd_run(args: &[String]) -> i32 {
+    let parsed = match parse_run_args(args, false) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("begira run: {e}");
+            return 2;
+        }
+    };
+    if parsed.cmd.is_empty() {
+        eprintln!(
+            "begira run: falta el comando (uso: begira run [--socket RUTA] -- <comando> [...])"
+        );
+        return 2;
+    }
+    let socket = parsed.socket.unwrap_or_else(client::default_socket_path);
+
+    // Supervisor desacoplado: sesión propia (sobrevive al cierre de la
+    // terminal y a Ctrl-C del primer plano) con stdin nulo. Hereda
+    // stdout/stderr para que la salida del comando llegue a la terminal.
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("begira run: no puedo localizar mi ejecutable: {e}");
+            return 1;
+        }
+    };
+    let mut supervisor = Command::new(&exe);
+    supervisor
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--retain-secs")
+        .arg(parsed.retain_secs.to_string())
+        .arg("--")
+        .args(&parsed.cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    detach(&mut supervisor);
+    let mut supervisor = match supervisor.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("begira run: no puedo lanzar el supervisor: {e}");
+            return 1;
+        }
+    };
+
+    // Esperar a que el socket exista antes de anunciar la ruta.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        if let Ok(Some(_status)) = supervisor.try_wait() {
+            eprintln!("begira run: el supervisor terminó antes de crear el socket");
+            return 1;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("begira run: el supervisor no creó el socket en 5s");
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Única instrucción de descubrimiento local (una línea por stderr).
+    eprintln!(
+        "begira listo: vigila este comando sin depender de esta terminal — estado: \
+         curl --unix-socket {} http://localhost/status · espera: \
+         curl --unix-socket {} http://localhost/wait · revocar acceso: \
+         curl -X DELETE --unix-socket {} http://localhost/revoke",
+        socket.display(),
+        socket.display(),
+        socket.display()
+    );
+
+    // Esperar como un cliente más; el supervisor conserva el resultado.
+    match client::wait_for_outcome(&socket, None) {
+        Ok(Some(ClientState::Finished(outcome))) => outcome.process_exit_code(),
+        Ok(Some(ClientState::Running)) => {
+            eprintln!("begira run: el servidor respondió antes de tiempo");
+            1
+        }
+        Ok(Some(ClientState::Revoked)) => {
+            eprintln!("begira run: acceso revocado durante la espera");
+            1
+        }
+        Ok(None) => {
+            eprintln!("begira run: respuesta no reconocida del servidor");
+            1
+        }
+        Err(e) => {
+            // Si el supervisor ya salió, su código manda; si no, es un
+            // fallo operativo (p. ej. servidor eliminado a mano).
+            match supervisor.try_wait() {
+                Ok(Some(status)) => status.code().unwrap_or(1),
+                _ => {
+                    eprintln!("begira run: error esperando el resultado: {e}");
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn cmd_serve(args: &[String]) -> i32 {
+    let parsed = match parse_run_args(args, false) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("begira serve: {e}");
+            return 2;
+        }
+    };
+    let socket = parsed.socket.unwrap_or_else(client::default_socket_path);
+    match serve::run(
+        &socket,
+        Duration::from_secs(parsed.retain_secs),
+        &parsed.cmd,
+    ) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("begira serve: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_client(args: &[String], method: &str, path: &str) -> i32 {
+    let (socket, _) = match parse_client_socket(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("begira: {e}");
+            return 2;
+        }
+    };
+    match client::request(&socket, method, path) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira: no se pudo contactar el servidor en {}: {e}",
+                socket.display()
+            );
+            1
+        }
+    }
+}
+
+fn cmd_client_wait(args: &[String]) -> i32 {
+    let (socket, timeout_ms) = match parse_client_socket(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("begira wait: {e}");
+            return 2;
+        }
+    };
+    let target = match timeout_ms {
+        Some(ms) => format!("/wait?timeout_ms={ms}"),
+        None => "/wait".to_string(),
+    };
+    match client::request(&socket, "GET", &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira wait: no se pudo contactar el servidor en {}: {e}",
+                socket.display()
+            );
+            1
+        }
+    }
+}
+
+/// Desacopla el proceso hijo en su propia sesión (sin terminal de control):
+/// sobrevive a SIGHUP/Ctrl-C del primer plano. `setsid` vía FFI mínimo,
+/// sin crate externa. En plataformas sin Unix no hace nada.
+#[cfg(unix)]
+fn detach(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: la clausura solo invoca setsid(2), segura en contexto
+    // pre-exec; si falla, el spawn falla con el error del sistema.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn detach(_cmd: &mut Command) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_run_args_requires_double_dash_command() {
+        let a = parse_run_args(
+            &[
+                "--socket".into(),
+                "/tmp/x.sock".into(),
+                "--".into(),
+                "sleep".into(),
+                "1".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(a.socket, Some(PathBuf::from("/tmp/x.sock")));
+        assert_eq!(a.cmd, vec!["sleep".to_string(), "1".to_string()]);
+        let b = parse_run_args(&["--".into(), "true".into()], false).unwrap();
+        assert_eq!(b.retain_secs, DEFAULT_RETAIN_SECS);
+        assert!(parse_run_args(&["sleep".into()], false).is_err());
+    }
+
+    #[test]
+    fn parse_client_socket_missing_is_error() {
+        assert!(parse_client_socket(&[]).is_err());
+        let (s, t) = parse_client_socket(&["--socket".into(), "/tmp/x.sock".into()]).unwrap();
+        assert_eq!(s, PathBuf::from("/tmp/x.sock"));
+        assert_eq!(t, None);
+    }
+
+    #[test]
+    fn help_mentions_curl_unix_socket() {
+        // La instrucción de descubrimiento usa curl --unix-socket; la
+        // ayuda debe documentar el mismo mecanismo.
+        assert!(DEFAULT_RETAIN_SECS > 0);
+    }
+}

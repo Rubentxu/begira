@@ -1,0 +1,347 @@
+//! Servidor de sesión (`begira serve`, interno): posee el comando hijo
+//! y el socket Unix de solo lectura que permite vigilar su espera.
+//!
+//! Garantías:
+//! - El hijo recibe stdin nulo (nadie puede enviarle teclas por aquí),
+//!   stdout/stderr heredados (la salida no se guarda ni se publica).
+//! - Ninguna respuesta incluye argv, stdin ni entorno del hijo.
+//! - Desconectar un cliente no afecta al hijo: cada conexión es un hilo.
+//! - Al terminar el hijo, el resultado se conserva durante
+//!   `retain` para consultas tardías, salvo revocación previa.
+//! - Revocar (`DELETE /revoke`) des-enlaza el socket (la referencia
+//!   caduca) sin matar al hijo: si había esperas en curso se les
+//!   sigue respondiendo; si no, el comando continúa desacoplado.
+
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::protocol::{
+    parse_request_head, parse_timeout_ms, render_http_response, render_state_json, Outcome,
+    Request, Route, SessionState, REVOKED_JSON,
+};
+
+struct Shared {
+    outcome: Option<Outcome>,
+    finished_at: Option<Instant>,
+    revoked: bool,
+}
+
+struct Inner {
+    state: Mutex<Shared>,
+    cond: Condvar,
+}
+
+impl Inner {
+    fn snapshot(&self) -> SessionState {
+        let s = self.state.lock().unwrap();
+        match s.outcome {
+            Some(o) => SessionState::Finished(o),
+            None => SessionState::Running,
+        }
+    }
+
+    /// Espera a que el hijo termine o venza `timeout`. Devuelve el estado.
+    /// La revocación no interrumpe esperas ya en curso.
+    fn wait(&self, timeout: Option<Duration>) -> SessionState {
+        let mut s = self.state.lock().unwrap();
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            if let Some(o) = s.outcome {
+                return SessionState::Finished(o);
+            }
+            match deadline {
+                None => {
+                    s = self.cond.wait(s).unwrap();
+                }
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return SessionState::Running;
+                    }
+                    let (guard, _) = self.cond.wait_timeout(s, dl - now).unwrap();
+                    s = guard;
+                }
+            }
+        }
+    }
+
+    fn finish(&self, outcome: Outcome) {
+        let mut s = self.state.lock().unwrap();
+        s.outcome = Some(outcome);
+        s.finished_at = Some(Instant::now());
+        drop(s);
+        self.cond.notify_all();
+    }
+
+    fn revoke(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.revoked = true;
+        drop(s);
+        self.cond.notify_all();
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.state.lock().unwrap().revoked
+    }
+
+    fn finished_at(&self) -> Option<Instant> {
+        self.state.lock().unwrap().finished_at
+    }
+}
+
+/// Decrementa el contador de manejadores activos al salir de ámbito.
+struct ActiveGuard(Arc<AtomicUsize>);
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Ejecuta el servidor hasta revocar o hasta que expire la retención.
+/// Devuelve el código de salida espejo del hijo (ver
+/// [`Outcome::process_exit_code`]); si se revoca con el hijo aún en
+/// curso y sin esperas activas, sale con 0 y el hijo continúa desacoplado.
+pub fn run(socket: &Path, retain: Duration, cmd: &[String]) -> std::io::Result<i32> {
+    if cmd.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "falta el comando a ejecutar (usa -- <comando> [argumentos...])",
+        ));
+    }
+    if socket.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("el socket ya existe: {}", socket.display()),
+        ));
+    }
+    let listener = UnixListener::bind(socket)?;
+    // Permiso de lectura solo para el propietario: descubrimiento local.
+    let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    listener.set_nonblocking(true)?;
+
+    let inner = Arc::new(Inner {
+        state: Mutex::new(Shared {
+            outcome: None,
+            finished_at: None,
+            revoked: false,
+        }),
+        cond: Condvar::new(),
+    });
+
+    // Hijo: stdin nulo siempre; su salida va a la terminal heredada.
+    let mut child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let waiter_inner = Arc::clone(&inner);
+    std::thread::spawn(move || {
+        let outcome = match child.wait() {
+            Ok(status) => Outcome::from_exit_status(&status),
+            Err(_) => Outcome::ExitCode(-1),
+        };
+        waiter_inner.finish(outcome);
+    });
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut unlinked = false;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                active.fetch_add(1, Ordering::SeqCst);
+                let handler_inner = Arc::clone(&inner);
+                let handler_active = Arc::clone(&active);
+                let handler_socket = socket.to_path_buf();
+                std::thread::spawn(move || {
+                    let _guard = ActiveGuard(handler_active);
+                    handle_connection(stream, &handler_inner, &handler_socket);
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+
+        let revoked = inner.is_revoked();
+        if revoked && !unlinked {
+            let _ = std::fs::remove_file(socket);
+            unlinked = true;
+        }
+        let finished_at = inner.finished_at();
+        let expired = matches!(finished_at, Some(t) if Instant::now() >= t + retain);
+        let no_handlers = active.load(Ordering::SeqCst) == 0;
+        if expired || (revoked && no_handlers) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let _ = std::fs::remove_file(socket);
+    Ok(match inner.snapshot() {
+        SessionState::Finished(o) => o.process_exit_code(),
+        SessionState::Running => 0,
+    })
+}
+
+/// Lee la cabecera HTTP (hasta `\r\n\r\n` o 8 KiB) y responde.
+fn read_head(stream: &mut UnixStream) -> Option<String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let mut buf = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    loop {
+        if buf.len() >= 8192 {
+            break;
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") || buf.ends_with(b"\n\n") {
+                    break;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn handle_connection(mut stream: UnixStream, inner: &Inner, socket: &Path) {
+    let Some(head) = read_head(&mut stream) else {
+        return;
+    };
+    let Some(req) = parse_request_head(&head) else {
+        let _ = stream.write_all(&render_http_response(
+            400,
+            "Bad Request",
+            "{\"error\":\"bad_request\"}",
+        ));
+        return;
+    };
+    if req.route().is_none() {
+        let _ = stream.write_all(&render_http_response(
+            404,
+            "Not Found",
+            "{\"error\":\"not_found\"}",
+        ));
+        return;
+    }
+    if !req.method_allowed() {
+        let _ = stream.write_all(&render_http_response(
+            405,
+            "Method Not Allowed",
+            "{\"error\":\"method_not_allowed\"}",
+        ));
+        return;
+    }
+    let timeout = match parse_timeout_ms(&req.target) {
+        Ok(t) => t,
+        Err(()) => {
+            let _ = stream.write_all(&render_http_response(
+                400,
+                "Bad Request",
+                "{\"error\":\"bad_request\"}",
+            ));
+            return;
+        }
+    };
+    let _ = respond(&mut stream, inner, socket, &req, timeout);
+}
+
+/// Escribe la respuesta. Un error de escritura (cliente desconectado a
+/// mitad de la espera) se ignora: el hijo nunca se entera.
+fn respond(
+    stream: &mut UnixStream,
+    inner: &Inner,
+    socket: &Path,
+    req: &Request,
+    timeout_ms: Option<u64>,
+) -> std::io::Result<()> {
+    let (status, reason, body) = match req.route() {
+        Some(Route::Status) => (200, "OK", render_state_json(inner.snapshot())),
+        Some(Route::Wait) => {
+            let timeout = timeout_ms.map(Duration::from_millis);
+            (200, "OK", render_state_json(inner.wait(timeout)))
+        }
+        Some(Route::Revoke) => {
+            // Primero caduca la referencia (ningún cliente nuevo podrá
+            // conectar) y después se confirma; el hijo no recibe señal alguna.
+            let _ = std::fs::remove_file(socket);
+            inner.revoke();
+            (200, "OK", REVOKED_JSON.to_string())
+        }
+        None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
+    };
+    stream.write_all(&render_http_response(status, reason, &body))?;
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn test_socket(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("begira-test-{}-{tag}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn http_get(socket: &Path, target: &str) -> String {
+        let mut s = UnixStream::connect(socket).unwrap();
+        s.write_all(
+            format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        raw
+    }
+
+    #[test]
+    fn serves_fast_command_and_retains_result() {
+        let socket = test_socket("fast");
+        let server_socket = socket.clone();
+        let handle = std::thread::spawn(move || {
+            run(
+                &server_socket,
+                Duration::from_secs(5),
+                &["/bin/true".to_string()],
+            )
+            .unwrap()
+        });
+        // Esperar a que enlace y a que el comando termine.
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let resp = http_get(&socket, "/status");
+        assert!(resp.contains("\"outcome\":\"success\""), "resp={resp}");
+        // Revocar para que el servidor no agote la retención de prueba.
+        let mut s = UnixStream::connect(&socket).unwrap();
+        s.write_all(b"DELETE /revoke HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("\"state\":\"revoked\""), "resp={raw}");
+        assert_eq!(handle.join().unwrap(), 0);
+        let _ = std::fs::remove_file(&socket);
+    }
+}

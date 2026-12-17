@@ -1,0 +1,13 @@
+[package]
+name = "begira"
+version = "0.1.0"
+edition = "2021"
+description = "Compartir la espera de un comando local por socket Unix de solo lectura (BEG-001)"
+license = "MIT"
+
+[[bin]]
+name = "begira"
+path = "src/main.rs"
+
+# Sin dependencias externas: solo std (socket Unix, hilos y HTTP mínimo).
+[dependencies]

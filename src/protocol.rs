@@ -1,0 +1,299 @@
+//! Protocolo sobre el socket Unix: HTTP/1.1 mínimo y JSON de estado.
+//!
+//! El servidor solo expone estado y espera (lectura). Nunca serializa
+//! argv, stdin ni entorno del comando hijo: el JSON se construye
+//! únicamente desde el enum [`Outcome`], sin cadenas de usuario.
+
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
+
+/// Resultado terminal de un comando, distinguible en tres casos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Terminó con código 0.
+    Success,
+    /// Terminó con código distinto de cero.
+    ExitCode(i32),
+    /// Terminó por una señal.
+    Signal(i32),
+}
+
+impl Outcome {
+    pub fn from_exit_status(status: &ExitStatus) -> Outcome {
+        if let Some(code) = status.code() {
+            if code == 0 {
+                Outcome::Success
+            } else {
+                Outcome::ExitCode(code)
+            }
+        } else if let Some(signal) = status.signal() {
+            Outcome::Signal(signal)
+        } else {
+            // Inalcanzable con `wait()` simple (sin WUNTRACED), pero el
+            // tipo exige un valor: se codifica como código -1.
+            Outcome::ExitCode(-1)
+        }
+    }
+
+    /// Código con el que el proceso `begira` debe salir para reflejar
+    /// el resultado: 0, el código del hijo, o 128+señal (convención shell).
+    pub fn process_exit_code(self) -> i32 {
+        match self {
+            Outcome::Success => 0,
+            Outcome::ExitCode(code) => code,
+            Outcome::Signal(signal) => 128 + signal,
+        }
+    }
+}
+
+/// Estado observable de la sesión compartida.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    Running,
+    Finished(Outcome),
+}
+
+/// JSON de `/status` y `/wait`. Éxito, código != 0 y señal quedan en
+/// campos separados (`outcome` + `code`/`signal`) para que un segundo
+/// cliente los distinga sin ambigüedad.
+pub fn render_state_json(state: SessionState) -> String {
+    match state {
+        SessionState::Running => "{\"state\":\"running\"}".to_string(),
+        SessionState::Finished(Outcome::Success) => {
+            "{\"state\":\"finished\",\"outcome\":\"success\",\"code\":0}".to_string()
+        }
+        SessionState::Finished(Outcome::ExitCode(code)) => {
+            format!("{{\"state\":\"finished\",\"outcome\":\"exit_code\",\"code\":{code}}}")
+        }
+        SessionState::Finished(Outcome::Signal(signal)) => {
+            format!("{{\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":{signal}}}")
+        }
+    }
+}
+
+/// JSON de confirmación de revocación (`DELETE /revoke`).
+pub const REVOKED_JSON: &str = "{\"state\":\"revoked\"}";
+
+/// Respuesta HTTP completa para un cuerpo JSON dado.
+pub fn render_http_response(status: u16, reason: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// Ruta reconocida por el servidor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Status,
+    Wait,
+    Revoke,
+}
+
+/// Cabecera HTTP ya parseada (solo la línea de petición importa).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub method: String,
+    pub target: String,
+    /// `?timeout_ms=N` de `/wait`; `None` = esperar sin límite.
+    pub timeout_ms: Option<u64>,
+}
+
+impl Request {
+    pub fn route(&self) -> Option<Route> {
+        let path = self.target.split('?').next().unwrap_or("");
+        match path {
+            "/status" => Some(Route::Status),
+            "/wait" => Some(Route::Wait),
+            "/revoke" => Some(Route::Revoke),
+            _ => None,
+        }
+    }
+
+    pub fn method_allowed(&self) -> bool {
+        match self.route() {
+            Some(Route::Status) | Some(Route::Wait) => self.method == "GET",
+            Some(Route::Revoke) => self.method == "DELETE" || self.method == "POST",
+            None => false,
+        }
+    }
+}
+
+/// Parsea la cabecera HTTP recibida. Devuelve `None` si la línea de
+/// petición no tiene el formato `MÉTODO destino HTTP/x`.
+/// `timeout_ms` mal formado se ignora salvo que esté presente y no sea
+/// un entero: en ese caso la petición es inválida (el servidor responde 400).
+pub fn parse_request_head(head: &str) -> Option<Request> {
+    let line = head.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let _version = parts.next()?;
+    Some(Request {
+        method,
+        target,
+        timeout_ms: None,
+    })
+}
+
+/// Extrae `timeout_ms` de la query. `Ok(None)` = sin parámetro,
+/// `Ok(Some(n))` = parámetro válido, `Err(())` = presente pero inválido.
+pub fn parse_timeout_ms(target: &str) -> Result<Option<u64>, ()> {
+    let Some(query) = target.split_once('?').map(|(_, q)| q) else {
+        return Ok(None);
+    };
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("timeout_ms=") {
+            return value.parse::<u64>().map(Some).map_err(|_| ());
+        }
+    }
+    Ok(None)
+}
+
+/// Estado tal como lo ve un cliente tras leer el cuerpo JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientState {
+    Running,
+    Finished(Outcome),
+    Revoked,
+}
+
+/// Interpreta el cuerpo JSON producido por [`render_state_json`] /
+/// [`REVOKED_JSON`]. Es un parser mínimo válido solo para este formato
+/// fijo (sin cadenas de usuario que escapar).
+pub fn parse_client_state(body: &str) -> Option<ClientState> {
+    if body.contains("\"state\":\"revoked\"") {
+        return Some(ClientState::Revoked);
+    }
+    if body.contains("\"state\":\"running\"") {
+        return Some(ClientState::Running);
+    }
+    if body.contains("\"outcome\":\"success\"") {
+        return Some(ClientState::Finished(Outcome::Success));
+    }
+    if body.contains("\"outcome\":\"exit_code\"") {
+        let code = extract_int(body, "\"code\":")?;
+        return Some(ClientState::Finished(Outcome::ExitCode(code)));
+    }
+    if body.contains("\"outcome\":\"signal\"") {
+        let signal = extract_int(body, "\"signal\":")?;
+        return Some(ClientState::Finished(Outcome::Signal(signal)));
+    }
+    None
+}
+
+fn extract_int(body: &str, key: &str) -> Option<i32> {
+    let start = body.find(key)? + key.len();
+    let rest = &body[start..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<i32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_running() {
+        assert_eq!(
+            render_state_json(SessionState::Running),
+            "{\"state\":\"running\"}"
+        );
+    }
+
+    #[test]
+    fn render_success() {
+        assert_eq!(
+            render_state_json(SessionState::Finished(Outcome::Success)),
+            "{\"state\":\"finished\",\"outcome\":\"success\",\"code\":0}"
+        );
+    }
+
+    #[test]
+    fn render_exit_code() {
+        assert_eq!(
+            render_state_json(SessionState::Finished(Outcome::ExitCode(17))),
+            "{\"state\":\"finished\",\"outcome\":\"exit_code\",\"code\":17}"
+        );
+    }
+
+    #[test]
+    fn render_signal() {
+        assert_eq!(
+            render_state_json(SessionState::Finished(Outcome::Signal(15))),
+            "{\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":15}"
+        );
+    }
+
+    #[test]
+    fn process_exit_codes() {
+        assert_eq!(Outcome::Success.process_exit_code(), 0);
+        assert_eq!(Outcome::ExitCode(3).process_exit_code(), 3);
+        assert_eq!(Outcome::Signal(15).process_exit_code(), 143);
+        assert_eq!(Outcome::Signal(9).process_exit_code(), 137);
+    }
+
+    #[test]
+    fn parse_request_line() {
+        let r = parse_request_head("GET /wait?timeout_ms=250 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        assert_eq!(r.method, "GET");
+        assert_eq!(r.route(), Some(Route::Wait));
+        assert!(r.method_allowed());
+        let r = parse_request_head("DELETE /revoke HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Revoke));
+        assert!(r.method_allowed());
+        let r = parse_request_head("POST /status HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Status));
+        assert!(!r.method_allowed());
+        assert!(parse_request_head("basura").is_none());
+    }
+
+    #[test]
+    fn timeout_ms_parsing() {
+        assert_eq!(parse_timeout_ms("/wait"), Ok(None));
+        assert_eq!(parse_timeout_ms("/wait?timeout_ms=0"), Ok(Some(0)));
+        assert_eq!(parse_timeout_ms("/wait?timeout_ms=60000"), Ok(Some(60000)));
+        assert_eq!(parse_timeout_ms("/wait?otro=1"), Ok(None));
+        assert_eq!(parse_timeout_ms("/wait?timeout_ms=abc"), Err(()));
+        assert_eq!(parse_timeout_ms("/wait?timeout_ms=-5"), Err(()));
+    }
+
+    #[test]
+    fn client_state_roundtrip() {
+        for state in [
+            SessionState::Running,
+            SessionState::Finished(Outcome::Success),
+            SessionState::Finished(Outcome::ExitCode(42)),
+            SessionState::Finished(Outcome::Signal(9)),
+        ] {
+            let body = render_state_json(state);
+            let parsed = parse_client_state(&body).unwrap();
+            let expected = match state {
+                SessionState::Running => ClientState::Running,
+                SessionState::Finished(o) => ClientState::Finished(o),
+            };
+            assert_eq!(parsed, expected, "body={body}");
+        }
+        assert_eq!(parse_client_state(REVOKED_JSON), Some(ClientState::Revoked));
+        assert_eq!(parse_client_state("{}"), None);
+    }
+
+    #[test]
+    fn http_response_has_length_and_close() {
+        let body = render_state_json(SessionState::Running);
+        let resp = String::from_utf8(render_http_response(200, "OK", &body)).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(resp.contains("Connection: close\r\n\r\n"));
+        assert!(resp.ends_with(&body));
+    }
+}
