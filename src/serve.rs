@@ -27,6 +27,14 @@
 //! entrega desde un cursor por `GET /events?since=N&timeout_ms=T`.
 //! Sin `--pty`, `/events` responde 409 igual que `/screen`; la
 //! salida del proceso sigue siendo ámbito de `/wait` (BEG-001).
+//!
+//! La guía local de un paso cada vez (BEG-004, `guide.rs`) también
+//! vive aquí, en el supervisor: su estado no depende de ningún
+//! cliente ni agente. `POST /guide/start` crea la máquina y
+//! `GET /guide` la evalúa contra la pantalla (BEG-002) y los avisos
+//! (BEG-003); pista/pausa/reanudar/abandono son acciones locales que
+//! nunca escriben en la PTY ni repiten órdenes dadas. Sin `--pty`,
+//! las rutas `/guide*` responden 409 como `/screen` y `/events`.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -40,10 +48,12 @@ use std::time::{Duration, Instant};
 use crate::evidence::{
     render_marks_json, Actor, EvidenceWindow, InstanceId, Source, SystemClock, WindowConfig,
 };
+use crate::guide::{percent_decode, Guide};
 use crate::notice::{EventKind, NoticeConfig, NoticeEvent, NoticeStore};
 use crate::protocol::{
     parse_cols_rows, parse_id_param, parse_request_head, parse_since, parse_timeout_ms,
-    render_http_response, render_state_json, Outcome, Request, Route, SessionState, REVOKED_JSON,
+    query_value, render_http_response, render_state_json, Outcome, Request, Route, SessionState,
+    REVOKED_JSON,
 };
 use crate::pty::PtyHandle;
 use crate::screen::{render_diff_json, render_snapshot_json, Screen};
@@ -60,6 +70,15 @@ enum ResizeError {
     Io,
 }
 
+/// Error de las rutas `/guide*` (BEG-004).
+enum GuideError {
+    NotPty,
+    NotStarted,
+    AlreadyActive,
+    Finished,
+    BadRequest(&'static str),
+}
+
 /// Bytes de replay interno retenidos (salida de la PTY, acotado).
 const REPLAY_CAP: usize = 256 * 1024;
 
@@ -74,6 +93,10 @@ struct Inner {
     /// Avisos de fin de comando (BEG-003); solo con PTY, como la
     /// pantalla. Retenido en memoria, nunca en disco.
     notice: Option<Arc<NoticeStore>>,
+    /// Guía local de un paso cada vez (BEG-004). Vive en el supervisor:
+    /// ningún cliente ni agente la posee, así que sobrevive a que el
+    /// proveedor de IA (o el cliente que la mira) desaparezca.
+    guide: Mutex<Option<Guide>>,
 }
 
 impl Inner {
@@ -226,6 +249,139 @@ impl Inner {
         handle.resize(cols, rows).map_err(|_| ResizeError::Io)?;
         Ok(gen)
     }
+
+    /// Líneas actuales de la pantalla (BEG-002) para evaluar la guía.
+    /// Vacío sin PTY; las rutas de guía ya rechazan ese caso antes.
+    fn guide_lines(&self) -> Vec<String> {
+        match &self.screen {
+            Some(screen) => screen.lock().unwrap().snapshot().lines,
+            None => Vec::new(),
+        }
+    }
+
+    /// Avisos nuevos desde el cursor de la guía (BEG-003). El cursor
+    /// es propio y nunca supera la cabeza; si aun así el registro
+    /// respondiera `cursor_ahead`, se reinicia a la cabeza declarada
+    /// sin eventos (nunca se inventa un fin).
+    fn guide_events(&self, cursor: u64) -> (Vec<NoticeEvent>, u64) {
+        match &self.notice {
+            Some(store) => match store.snapshot_since(cursor) {
+                Ok(batch) => (batch.events, batch.next_cursor),
+                Err(head) => (Vec::new(), head),
+            },
+            None => (Vec::new(), cursor),
+        }
+    }
+
+    /// Crea la guía en el supervisor y devuelve su primera vista
+    /// (ya evaluada contra pantalla y avisos). Una guía viva no se
+    /// reinicia por accidente: solo se sustituye en estado terminal.
+    fn guide_start(
+        &self,
+        journey: &str,
+        expected_dir: Option<String>,
+    ) -> Result<String, GuideError> {
+        if self.screen.is_none() {
+            return Err(GuideError::NotPty);
+        }
+        let machine =
+            Guide::new(journey, expected_dir).map_err(|e| GuideError::BadRequest(e.as_str()))?;
+        {
+            let mut slot = self.guide.lock().unwrap();
+            if let Some(existing) = slot.as_ref() {
+                if !existing.restartable() {
+                    return Err(GuideError::AlreadyActive);
+                }
+            }
+            *slot = Some(machine);
+        }
+        self.record_supervisor("guide_started", "journey=locate-project");
+        self.guide_get()
+    }
+
+    /// Evalúa la guía contra pantalla y avisos y devuelve la vista.
+    /// Evaluar es lo único que puede hacer avanzar un paso; nunca
+    /// escribe en la terminal.
+    fn guide_get(&self) -> Result<String, GuideError> {
+        if self.screen.is_none() {
+            return Err(GuideError::NotPty);
+        }
+        let mut slot = self.guide.lock().unwrap();
+        let Some(guide) = slot.as_mut() else {
+            return Err(GuideError::NotStarted);
+        };
+        let (events, next_cursor) = self.guide_events(guide.cursor());
+        let lines = self.guide_lines();
+        Ok(guide.evaluate(&lines, &events, next_cursor).to_json())
+    }
+
+    /// Pista del paso actual: no evalúa, no avanza, no repite órdenes.
+    fn guide_hint(&self) -> Result<String, GuideError> {
+        if self.screen.is_none() {
+            return Err(GuideError::NotPty);
+        }
+        let mut slot = self.guide.lock().unwrap();
+        let Some(guide) = slot.as_mut() else {
+            return Err(GuideError::NotStarted);
+        };
+        match guide.hint() {
+            Some(view) => Ok(view.to_json()),
+            None => Err(GuideError::Finished),
+        }
+    }
+
+    fn guide_pause(&self) -> Result<String, GuideError> {
+        if self.screen.is_none() {
+            return Err(GuideError::NotPty);
+        }
+        let mut slot = self.guide.lock().unwrap();
+        let Some(guide) = slot.as_mut() else {
+            return Err(GuideError::NotStarted);
+        };
+        if guide.pause() {
+            let body = guide.view_now("paused", "paused").to_json();
+            drop(slot);
+            self.record_supervisor("guide_paused", "state=paused");
+            Ok(body)
+        } else {
+            Err(GuideError::Finished)
+        }
+    }
+
+    fn guide_resume(&self) -> Result<String, GuideError> {
+        if self.screen.is_none() {
+            return Err(GuideError::NotPty);
+        }
+        {
+            let mut slot = self.guide.lock().unwrap();
+            let Some(guide) = slot.as_mut() else {
+                return Err(GuideError::NotStarted);
+            };
+            if !guide.resume() {
+                return Err(GuideError::Finished);
+            }
+        }
+        self.record_supervisor("guide_resumed", "state=active");
+        self.guide_get()
+    }
+
+    fn guide_abandon(&self) -> Result<String, GuideError> {
+        if self.screen.is_none() {
+            return Err(GuideError::NotPty);
+        }
+        let mut slot = self.guide.lock().unwrap();
+        let Some(guide) = slot.as_mut() else {
+            return Err(GuideError::NotStarted);
+        };
+        if guide.abandon() {
+            let body = guide.view_now("abandoned", "abandoned").to_json();
+            drop(slot);
+            self.record_supervisor("guide_abandoned", "state=abandoned");
+            Ok(body)
+        } else {
+            Err(GuideError::Finished)
+        }
+    }
 }
 
 /// Decrementa el contador de manejadores activos al salir de ámbito.
@@ -283,6 +439,7 @@ pub fn run(
         screen: screen_arc.clone(),
         pty: Mutex::new(None),
         notice: notice_arc.clone(),
+        guide: Mutex::new(None),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -577,10 +734,52 @@ fn respond(
                 ),
             }
         }
+        Some(Route::Guide) => guide_response(inner.guide_get()),
+        Some(Route::GuideStart) => {
+            let journey = query_value(&req.target, "journey").unwrap_or("");
+            let expected_dir = query_value(&req.target, "expected_dir").map(percent_decode);
+            guide_response(inner.guide_start(journey, expected_dir))
+        }
+        Some(Route::GuideHint) => guide_response(inner.guide_hint()),
+        Some(Route::GuidePause) => guide_response(inner.guide_pause()),
+        Some(Route::GuideResume) => guide_response(inner.guide_resume()),
+        Some(Route::GuideAbandon) => guide_response(inner.guide_abandon()),
         None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
     stream.write_all(&render_http_response(status, reason, &body))?;
     stream.flush()
+}
+
+/// Traduce el resultado de una ruta `/guide*` (BEG-004) a respuesta
+/// HTTP: los errores de estado son 409 declarados, nunca un JSON de
+/// guía vacío ni un 200 mudo.
+fn guide_response(result: Result<String, GuideError>) -> (u16, &'static str, String) {
+    match result {
+        Ok(json) => (200, "OK", json),
+        Err(GuideError::NotPty) => (
+            409,
+            "Conflict",
+            "{\"error\":\"pty_not_enabled\"}".to_string(),
+        ),
+        Err(GuideError::NotStarted) => (
+            409,
+            "Conflict",
+            "{\"error\":\"guide_not_started\"}".to_string(),
+        ),
+        Err(GuideError::AlreadyActive) => (
+            409,
+            "Conflict",
+            "{\"error\":\"guide_already_active\"}".to_string(),
+        ),
+        Err(GuideError::Finished) => (
+            409,
+            "Conflict",
+            "{\"error\":\"guide_finished\"}".to_string(),
+        ),
+        Err(GuideError::BadRequest(kind)) => {
+            (400, "Bad Request", format!("{{\"error\":\"{kind}\"}}"))
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,1019 @@
+//! Guía local de un paso cada vez (BEG-004): «aprender qué comprobar
+//! antes de ejecutar la siguiente orden, incluso si el proveedor de
+//! IA deja de responder».
+//!
+//! La guía es una máquina de pasos **local**: el estado vive en el
+//! supervisor (`serve`), como el resto de la sesión, no en el cliente
+//! ni en ningún agente. Si el agente/proveedor desaparece (o cambia
+//! la persona que mira), otro cliente puede seguir consultando la
+//! guía por el mismo socket y encontrará el mismo paso, el mismo
+//! historial y el mismo veredicto: nada de lo que la guía sabe
+//! depende de una conexión viva.
+//!
+//! **Una propuesta por paso (AC#1).** En cada paso la guía muestra
+//! exactamente una propuesta (el texto que la persona *puede*
+//! teclear ella misma), su efecto esperado y la condición observable
+//! que hay que acreditar para avanzar. Begira **nunca escribe en la
+//! terminal ni ejecuta la propuesta** (fuera de alcance explícito):
+//! no existe ningún camino de escritura hacia la PTY; la guía solo
+//! *observa* lo que ya pasó, por las dos vías ya entregadas —la
+//! pantalla (BEG-002, [`crate::screen`]) y los avisos de fin de
+//! comando con origen/certeza (BEG-003, [`crate::notice`])— y decide
+//! el avance a partir de esa observación.
+//!
+//! **El avance exige la condición, no la apariencia.** La condición
+//! se comprueba sobre líneas completas de la pantalla, nunca sobre
+//! subcadenas: que un error mencione `Cargo.toml` («ls: cannot access
+//! 'Cargo.toml': …») **no** acredita el manifiesto, porque ninguna
+//! línea es exactamente `Cargo.toml`. Una salida engañosa que
+//! «parece» funcionar pero no cumple la condición observable no hace
+//! avanzar; se declara como veredicto `not_satisfied` con su motivo.
+//!
+//! **Acción equivalente (AC#3).** La condición es un hecho sobre la
+//! pantalla, no una orden literal: cualquier acción de la persona
+//! que deje ese hecho acreditado (p. ej. `ls` a secas, que lista
+//! `Cargo.toml` en su propia línea, en vez de la propuesta
+//! `ls Cargo.toml`) hace avanzar igual. La máquina ni siquiera puede
+//! distinguir qué tecleó la persona —la entrada nunca entra en
+//! Begira—, así que el registro guarda `via:"condition_met"`: la
+//! condición se acreditó, vengan de donde vengan las líneas.
+//!
+//! **Pista, pausa y abandono sin repetir órdenes (AC#3).** Pedir una
+//! pista no avanza ni reinicia el paso (solo suma al contador de
+//! pistas del paso actual); pausar congela la evaluación (la
+//! condición puede cumplirse *durante* la pausa sin avanzar) y
+//! reanudar reevalúa el mismo paso; abandonar es terminal. Ninguna
+//! de las tres reemite la propuesta como orden nueva: el historial
+//! registra cada paso una sola vez, cuando se acredita.
+//!
+//! **Recorrido de referencia (AC#2): «localizar el proyecto»**
+//! ([`Guide::new`] con `journey=locate-project` y la carpeta esperada):
+//!
+//! 1. `confirm-folder` — propuesta `pwd`; avanzar exige una línea
+//!    que sea exactamente la carpeta del proyecto. Una sola ruta
+//!    distinta en pantalla es `path_mismatch` (carpeta incorrecta),
+//!    no un «aún no».
+//! 2. `confirm-manifest` — propuesta `ls Cargo.toml`; avanzar exige
+//!    una línea exactamente `Cargo.toml`. El error de acceso que lo
+//!    menciona es `missing_manifest` (manifiesto ausente).
+//! 3. `confirm-toolchain` — propuesta `cargo --version`; avanzar
+//!    exige una línea que empiece por `cargo `.
+//!
+//! En los tres pasos, «el comando aún no terminó» se distingue de
+//! «terminó sin acreditar la condición»: con un ciclo abierto según
+//! los avisos de BEG-003 (`command_started` sin su `command_finished`)
+//! el veredicto es `pending`/`command_running`; sin evidencia el
+//! veredicto es `pending`/`awaiting_command`; si un fin ya se
+//! consumió en este paso y la condición no se cumple ni hay marcador
+//! de contradicción, es `not_satisfied`/`finished_without_condition`.
+//! Un indicio de BEG-003 (certeza `indication`) cuenta como fin a
+//! estos efectos, pero el veredicto conserva la observación en
+//! `last_notice` (origen, certeza y código o `null`): la guía nunca
+//! presenta un indicio como éxito cierto.
+//!
+//! Cada evaluación avanza **como máximo un paso**: si la pantalla ya
+//! acredita también el paso siguiente (acciones hechas por adelantado),
+//! la siguiente consulta lo acredita; el avance paso a paso queda
+//! registrado en el historial en orden.
+
+use crate::notice::{Certainty, EventKind, NoticeEvent, Origin};
+use crate::screen::quoted;
+
+/// Recorrido de referencia de esta entrega.
+pub const JOURNEY_LOCATE_PROJECT: &str = "locate-project";
+
+/// Resumen de la última observación de BEG-003 consumida por la guía.
+/// Se expone tal cual (origen/certeza/código) para que un indicio
+/// nunca se disfrace de certeza.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoticeSummary {
+    pub seq: u64,
+    pub kind: EventKind,
+    pub command_id: u64,
+    pub certainty: Certainty,
+    pub origin: Origin,
+    pub code: Option<i32>,
+}
+
+impl NoticeSummary {
+    fn from_event(ev: &NoticeEvent) -> NoticeSummary {
+        NoticeSummary {
+            seq: ev.seq,
+            kind: ev.kind,
+            command_id: ev.command_id,
+            certainty: ev.certainty,
+            origin: ev.origin,
+            code: ev.code,
+        }
+    }
+
+    fn to_json(self) -> String {
+        let code = match self.code {
+            Some(c) => c.to_string(),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"seq\":{},\"kind\":{},\"command_id\":{},\"certainty\":{},\"origin\":{},\"code\":{}}}",
+            self.seq,
+            quoted(self.kind.as_str()),
+            self.command_id,
+            quoted(self.certainty.as_str()),
+            quoted(self.origin.as_str()),
+            code,
+        )
+    }
+}
+
+/// Condición observable de avance de un paso. Se evalúa sobre las
+/// líneas de pantalla ya recortadas (sin blancos extremos); la
+/// igualdad es de línea completa, nunca de subcadena.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// Alguna línea es exactamente este texto.
+    ScreenLineEquals(String),
+    /// Alguna línea empieza por este prefijo.
+    ScreenLineStartsWith(String),
+}
+
+impl Condition {
+    /// Descripción legible para la persona usuaria.
+    pub fn describe(&self) -> String {
+        match self {
+            Condition::ScreenLineEquals(text) => {
+                format!("una línea de la pantalla que sea exactamente «{text}»")
+            }
+            Condition::ScreenLineStartsWith(prefix) => {
+                format!("una línea de la pantalla que empiece por «{prefix}»")
+            }
+        }
+    }
+}
+
+/// Definición de un paso: una propuesta, su efecto esperado, la
+/// condición que acredita el avance y la pista para quien se pierda.
+#[derive(Clone, Debug)]
+pub struct StepDef {
+    pub id: &'static str,
+    /// Texto que la persona puede teclear ella misma. Begira nunca
+    /// lo escribe en la terminal ni lo ejecuta.
+    pub proposal: &'static str,
+    pub expected_effect: String,
+    pub condition: Condition,
+    /// Subcadenas que, presentes en pantalla sin acreditar la
+    /// condición, declaran el paso contradicho (p. ej. el error de
+    /// `ls` cuando el manifiesto no existe).
+    pub contradiction_markers: Vec<String>,
+    /// Motivo (`verdict_reason`) cuando aparece un marcador.
+    pub contradiction_reason: &'static str,
+    pub hint: String,
+}
+
+/// Avance registrado de un paso, una sola vez por paso (AC#3: ni la
+/// pista, ni la pausa, ni el abandono repiten órdenes ya dadas).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepRecord {
+    pub step_id: &'static str,
+    pub proposal: &'static str,
+    /// Siempre `advanced_condition_met`: el paso se cerró porque la
+    /// condición observable se acreditó en pantalla.
+    pub result: &'static str,
+    /// Siempre `condition_met`: la máquina no ve lo tecleado (la
+    /// entrada nunca entra en Begira), solo el resultado; una acción
+    /// equivalente que acredita la condición vale igual que ejecutar
+    /// la propuesta literal.
+    pub via: &'static str,
+}
+
+impl StepRecord {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"step_id\":{},\"proposal\":{},\"result\":{},\"via\":{}}}",
+            quoted(self.step_id),
+            quoted(self.proposal),
+            quoted(self.result),
+            quoted(self.via),
+        )
+    }
+}
+
+/// Estado de la guía en el supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuideStatus {
+    /// Evaluando el paso actual contra pantalla y avisos.
+    Active,
+    /// Congelada por la persona: no evalúa ni avanza.
+    Paused,
+    /// Abandonada por la persona: terminal, sin propuesta.
+    Abandoned,
+    /// Todos los pasos acreditados: terminal, sin propuesta.
+    Completed,
+}
+
+impl GuideStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuideStatus::Active => "active",
+            GuideStatus::Paused => "paused",
+            GuideStatus::Abandoned => "abandoned",
+            GuideStatus::Completed => "completed",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, GuideStatus::Abandoned | GuideStatus::Completed)
+    }
+}
+
+/// Vista de la guía en un instante: lo que un cliente muestra. Con
+/// `status` terminal, los campos del paso son `null` (sin propuesta).
+#[derive(Clone, Debug)]
+pub struct GuideView {
+    pub journey: String,
+    pub expected_dir: String,
+    pub status: &'static str,
+    pub verdict: &'static str,
+    pub verdict_reason: &'static str,
+    pub step_index: Option<usize>,
+    pub step_count: usize,
+    pub step_id: Option<&'static str>,
+    pub proposal: Option<&'static str>,
+    pub expected_effect: Option<String>,
+    pub condition: Option<String>,
+    /// Solo en la respuesta a pedir pista.
+    pub hint: Option<String>,
+    pub hints_on_current: u64,
+    /// Paso cerrado por esta misma evaluación, si lo hubo.
+    pub advanced_from: Option<&'static str>,
+    pub history: Vec<StepRecord>,
+    pub last_notice: Option<NoticeSummary>,
+}
+
+impl GuideView {
+    pub fn to_json(&self) -> String {
+        fn opt_str(v: &Option<String>) -> String {
+            match v {
+                Some(s) => quoted(s),
+                None => "null".to_string(),
+            }
+        }
+        fn opt_static(v: &Option<&'static str>) -> String {
+            match v {
+                Some(s) => quoted(s),
+                None => "null".to_string(),
+            }
+        }
+        let history = self
+            .history
+            .iter()
+            .map(|r| r.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
+        let last_notice = match &self.last_notice {
+            Some(n) => n.to_json(),
+            None => "null".to_string(),
+        };
+        let step_index = match self.step_index {
+            Some(i) => i.to_string(),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"journey\":{},\"expected_dir\":{},\"status\":{},\"verdict\":{},\
+             \"verdict_reason\":{},\"step_index\":{},\"step_count\":{},\"step_id\":{},\
+             \"proposal\":{},\"expected_effect\":{},\"condition\":{},\"hint\":{},\
+             \"hints_on_current\":{},\"advanced_from\":{},\"history\":[{}],\"last_notice\":{}}}",
+            quoted(&self.journey),
+            quoted(&self.expected_dir),
+            quoted(self.status),
+            quoted(self.verdict),
+            quoted(self.verdict_reason),
+            step_index,
+            self.step_count,
+            opt_static(&self.step_id),
+            opt_static(&self.proposal),
+            opt_str(&self.expected_effect),
+            opt_str(&self.condition),
+            opt_str(&self.hint),
+            self.hints_on_current,
+            opt_static(&self.advanced_from),
+            history,
+            last_notice,
+        )
+    }
+}
+
+/// Por qué no se pudo crear la guía (error declarado, nunca mudo).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuideStartError {
+    UnknownJourney,
+    ExpectedDirRequired,
+    InvalidExpectedDir,
+}
+
+impl GuideStartError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuideStartError::UnknownJourney => "unknown_journey",
+            GuideStartError::ExpectedDirRequired => "expected_dir_required",
+            GuideStartError::InvalidExpectedDir => "invalid_expected_dir",
+        }
+    }
+}
+
+/// La máquina de pasos local. Vive en el supervisor (lo guarda
+/// `serve`); ningún campo depende de un agente o de una conexión.
+#[derive(Debug)]
+pub struct Guide {
+    journey: String,
+    expected_dir: String,
+    steps: Vec<StepDef>,
+    current: usize,
+    status: GuideStatus,
+    history: Vec<StepRecord>,
+    hints_on_current: u64,
+    /// Cursor de avisos (BEG-003) ya consumido por esta guía.
+    cursor: u64,
+    /// `command_id` del ciclo cierto abierto (empezó y no acabó).
+    open_command: Option<u64>,
+    /// Un `command_finished` (cierto o indicio) consumido en el paso actual.
+    finished_on_current: bool,
+    last_notice: Option<NoticeSummary>,
+}
+
+fn valid_expected_dir(dir: &str) -> bool {
+    // `pwd` imprime rutas absolutas: la carpeta esperada debe ser una,
+    // sin controles ni sorpresas de longitud. Se recorta la barra final.
+    !dir.is_empty()
+        && dir.len() <= 512
+        && dir.starts_with('/')
+        && !dir.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7F)
+}
+
+fn normalize_dir(dir: &str) -> String {
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl Guide {
+    /// Crea la guía de un recorrido. Hoy solo existe
+    /// `locate-project` (AC#2); un recorrido desconocido o una
+    /// carpeta esperada ausente/inválida es un error declarado.
+    pub fn new(journey: &str, expected_dir: Option<String>) -> Result<Guide, GuideStartError> {
+        if journey != JOURNEY_LOCATE_PROJECT {
+            return Err(GuideStartError::UnknownJourney);
+        }
+        let raw = expected_dir.ok_or(GuideStartError::ExpectedDirRequired)?;
+        if !valid_expected_dir(&raw) {
+            return Err(GuideStartError::InvalidExpectedDir);
+        }
+        let expected = normalize_dir(&raw);
+        let steps = vec![
+            StepDef {
+                id: "confirm-folder",
+                proposal: "pwd",
+                expected_effect: format!(
+                    "La terminal imprime la ruta del directorio actual en su propia línea; debe ser exactamente {expected}, la carpeta del proyecto."
+                ),
+                condition: Condition::ScreenLineEquals(expected.clone()),
+                contradiction_markers: Vec::new(),
+                contradiction_reason: "path_mismatch",
+                hint: "Compara línea a línea: si la ruta es otra carpeta, esta guía no avanza. Navega hasta la carpeta del proyecto y vuelve a comprobar con la misma propuesta o con cualquier acción que muestre la ruta (p. ej. `realpath .`)."
+                    .to_string(),
+            },
+            StepDef {
+                id: "confirm-manifest",
+                proposal: "ls Cargo.toml",
+                expected_effect:
+                    "Si el manifiesto existe, la terminal lista `Cargo.toml` en su propia línea; si falta, muestra un error de acceso que lo menciona."
+                        .to_string(),
+                condition: Condition::ScreenLineEquals("Cargo.toml".to_string()),
+                // El error de `ls` se declara en el idioma del
+                // entorno (C y es_ES al menos): la condición exacta
+                // no depende del idioma, estos marcadores solo
+                // nombran la contradicción.
+                contradiction_markers: vec![
+                    "cannot access 'Cargo.toml'".to_string(),
+                    "no se puede acceder a 'Cargo.toml'".to_string(),
+                    "No such file or directory".to_string(),
+                    "No existe el fichero o el directorio".to_string(),
+                ],
+                contradiction_reason: "missing_manifest",
+                hint: "Busca una línea que sea solo `Cargo.toml`. Un error que lo menciona no cuenta: el manifiesto no está en esta carpeta. `ls` a secas también vale si deja esa línea en pantalla."
+                    .to_string(),
+            },
+            StepDef {
+                id: "confirm-toolchain",
+                proposal: "cargo --version",
+                expected_effect:
+                    "La terminal imprime la versión del toolchain en su propia línea (p. ej. `cargo 1.85.0 …`)."
+                        .to_string(),
+                condition: Condition::ScreenLineStartsWith("cargo ".to_string()),
+                contradiction_markers: vec!["command not found".to_string()],
+                contradiction_reason: "tool_not_found",
+                hint: "Si la pantalla dice `cargo: command not found`, el toolchain no está en el PATH: hace falta acreditar una línea de versión, no la ausencia del error."
+                    .to_string(),
+            },
+        ];
+        Ok(Guide {
+            journey: journey.to_string(),
+            expected_dir: expected,
+            steps,
+            current: 0,
+            status: GuideStatus::Active,
+            history: Vec::new(),
+            hints_on_current: 0,
+            cursor: 0,
+            open_command: None,
+            finished_on_current: false,
+            last_notice: None,
+        })
+    }
+
+    /// ¿Puede sustituirse por una guía nueva? Solo en estado terminal:
+    /// una guía viva no se reinicia por accidente (409 en `serve`).
+    pub fn restartable(&self) -> bool {
+        self.status.is_terminal()
+    }
+
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    fn current_step(&self) -> Option<&StepDef> {
+        if self.status.is_terminal() {
+            None
+        } else {
+            self.steps.get(self.current)
+        }
+    }
+
+    /// Consume avisos nuevos: mantiene el ciclo abierto y el último
+    /// aviso visto. Consumir no es avanzar: el avance solo se decide
+    /// en [`Guide::evaluate`] con la pantalla delante.
+    fn consume(&mut self, events: &[NoticeEvent], next_cursor: u64) {
+        for ev in events {
+            self.last_notice = Some(NoticeSummary::from_event(ev));
+            match ev.kind {
+                EventKind::CommandStarted => {
+                    self.open_command = Some(ev.command_id);
+                }
+                EventKind::CommandFinished => {
+                    if self.open_command == Some(ev.command_id) {
+                        self.open_command = None;
+                    }
+                    self.finished_on_current = true;
+                }
+            }
+        }
+        self.cursor = next_cursor;
+    }
+
+    /// Evalúa el paso actual contra las líneas de pantalla y los
+    /// avisos nuevos desde el cursor de la guía, y devuelve la vista.
+    /// Si la condición se acredita, registra el avance (una sola vez
+    /// por paso) y la vista ya muestra el paso siguiente. En pausa,
+    /// abandono o completada no avanza nunca.
+    pub fn evaluate(
+        &mut self,
+        lines: &[String],
+        events: &[NoticeEvent],
+        next_cursor: u64,
+    ) -> GuideView {
+        self.consume(events, next_cursor);
+        let mut advanced_from: Option<&'static str> = None;
+        let (verdict, reason) = match self.status {
+            GuideStatus::Paused => ("paused", "paused"),
+            GuideStatus::Abandoned => ("abandoned", "abandoned"),
+            GuideStatus::Completed => ("completed", "all_steps_accredited"),
+            GuideStatus::Active => {
+                let step = self
+                    .current_step()
+                    .expect("activa sin paso actual: invariante rota")
+                    .clone();
+                let trimmed: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
+                if condition_met(&step.condition, &trimmed) {
+                    // La condición se acreditó (propuesta literal o
+                    // acción equivalente: la máquina no distingue lo
+                    // tecleado, solo el resultado en pantalla).
+                    self.history.push(StepRecord {
+                        step_id: step.id,
+                        proposal: step.proposal,
+                        result: "advanced_condition_met",
+                        via: "condition_met",
+                    });
+                    advanced_from = Some(step.id);
+                    self.current += 1;
+                    self.finished_on_current = false;
+                    self.hints_on_current = 0;
+                    if self.current >= self.steps.len() {
+                        self.status = GuideStatus::Completed;
+                        ("completed", "condition_met")
+                    } else {
+                        ("satisfied", "condition_met")
+                    }
+                } else if self.open_command.is_some() {
+                    // Un ciclo cierto sigue abierto: el comando aún
+                    // no terminó. Ni éxito ni fracaso todavía.
+                    ("pending", "command_running")
+                } else if let Some(marker_reason) = contradiction(&step, &trimmed) {
+                    ("not_satisfied", marker_reason)
+                } else if self.finished_on_current {
+                    // Terminó (certeza o indicio) sin acreditar la
+                    // condición y sin marcador: no es «aún no», es
+                    // «eso no era». El aviso queda en `last_notice`.
+                    ("not_satisfied", "finished_without_condition")
+                } else {
+                    ("pending", "awaiting_command")
+                }
+            }
+        };
+        self.view(verdict, reason, advanced_from, None)
+    }
+
+    /// Pide una pista del paso actual: no evalúa, no avanza y no
+    /// repite la orden; solo suma al contador de pistas del paso.
+    /// Devuelve `None` si la guía está en estado terminal.
+    pub fn hint(&mut self) -> Option<GuideView> {
+        let step = self.current_step()?.clone();
+        self.hints_on_current += 1;
+        Some(self.view("hint", "hint_given", None, Some(step.hint.clone())))
+    }
+
+    /// Pausa la guía: la evaluación queda congelada aunque la
+    /// condición se cumpla mientras tanto. Pausar dos veces es
+    /// idempotente. Devuelve `false` en estado terminal.
+    pub fn pause(&mut self) -> bool {
+        if self.status.is_terminal() {
+            return false;
+        }
+        self.status = GuideStatus::Paused;
+        true
+    }
+
+    /// Reanuda la guía en el MISMO paso (la propuesta no se reemite:
+    /// el historial no cambia) y olvida los fines consumidos durante
+    /// la pausa, para no juzgar el paso con avisos de otro momento.
+    /// Reanudar sin estar en pausa es idempotente y no toca el paso.
+    pub fn resume(&mut self) -> bool {
+        if self.status.is_terminal() {
+            return false;
+        }
+        if self.status == GuideStatus::Paused {
+            self.status = GuideStatus::Active;
+            self.finished_on_current = false;
+        }
+        true
+    }
+
+    /// Abandona la guía: terminal, sin propuesta, sin repetir nada.
+    /// Abandonar dos veces es idempotente; sobre una guía completada
+    /// devuelve `false` (ya llegó al final, no hay nada que abandonar).
+    pub fn abandon(&mut self) -> bool {
+        match self.status {
+            GuideStatus::Completed => false,
+            GuideStatus::Abandoned => true,
+            _ => {
+                self.status = GuideStatus::Abandoned;
+                true
+            }
+        }
+    }
+
+    /// Vista sin evaluar (para respuestas de acciones que no evalúan).
+    pub fn view_now(&self, verdict: &'static str, reason: &'static str) -> GuideView {
+        self.view(verdict, reason, None, None)
+    }
+
+    fn view(
+        &self,
+        verdict: &'static str,
+        reason: &'static str,
+        advanced_from: Option<&'static str>,
+        hint: Option<String>,
+    ) -> GuideView {
+        let step = self.current_step();
+        GuideView {
+            journey: self.journey.clone(),
+            expected_dir: self.expected_dir.clone(),
+            status: self.status.as_str(),
+            verdict,
+            verdict_reason: reason,
+            step_index: step.map(|_| self.current),
+            step_count: self.steps.len(),
+            step_id: step.map(|s| s.id),
+            proposal: step.map(|s| s.proposal),
+            expected_effect: step.map(|s| s.expected_effect.clone()),
+            condition: step.map(|s| s.condition.describe()),
+            hint,
+            hints_on_current: self.hints_on_current,
+            advanced_from,
+            history: self.history.clone(),
+            last_notice: self.last_notice,
+        }
+    }
+}
+
+fn condition_met(condition: &Condition, lines: &[&str]) -> bool {
+    match condition {
+        // Línea completa: una mención dentro de un error no cuenta.
+        Condition::ScreenLineEquals(text) => lines.contains(&text.as_str()),
+        Condition::ScreenLineStartsWith(prefix) => {
+            lines.iter().any(|l| l.starts_with(prefix.as_str()))
+        }
+    }
+}
+
+/// Motivo de contradicción si la pantalla la declara, o `None`.
+/// Primero los marcadores literales del paso; después, solo para
+/// condiciones de igualdad, una línea que es otra ruta absoluta
+/// (la salida de un `pwd` en la carpeta equivocada).
+fn contradiction(step: &StepDef, lines: &[&str]) -> Option<&'static str> {
+    for marker in &step.contradiction_markers {
+        if lines.iter().any(|l| l.contains(marker.as_str())) {
+            return Some(step.contradiction_reason);
+        }
+    }
+    if let Condition::ScreenLineEquals(expected) = &step.condition {
+        let other_path = lines.iter().any(|l| {
+            l.starts_with('/') && !l.contains(' ') && !l.contains('\t') && *l != expected.as_str()
+        });
+        if other_path {
+            return Some("path_mismatch");
+        }
+    }
+    None
+}
+
+/// Decodifica `%XX` de un valor de query (solo lo que el cliente
+/// percent-codifica: la carpeta esperada viaja en la URL de
+/// `POST /guide/start`). Un `%` sin dos hex esperan se copia tal cual.
+pub fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(n) = u8::from_str_radix(hex, 16) {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-codifica para query todo byte fuera de `[A-Za-z0-9/._-]`.
+pub fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notice::{Certainty, EventKind, NoticeEvent, Origin};
+
+    const PROJ: &str = "/tmp/begira-guide-test/proyecto";
+
+    fn guide() -> Guide {
+        Guide::new(JOURNEY_LOCATE_PROJECT, Some(PROJ.to_string())).unwrap()
+    }
+
+    fn started(seq: u64, command_id: u64) -> NoticeEvent {
+        NoticeEvent {
+            seq,
+            kind: EventKind::CommandStarted,
+            command_id,
+            started_seq: None,
+            certainty: Certainty::Certain,
+            origin: Origin::Osc133C,
+            code: None,
+            silence_ms: None,
+        }
+    }
+
+    fn finished(seq: u64, command_id: u64, code: Option<i32>) -> NoticeEvent {
+        NoticeEvent {
+            seq,
+            kind: EventKind::CommandFinished,
+            command_id,
+            started_seq: Some(seq - 1),
+            certainty: Certainty::Certain,
+            origin: Origin::Osc133D,
+            code,
+            silence_ms: None,
+        }
+    }
+
+    fn indication(seq: u64, command_id: u64) -> NoticeEvent {
+        NoticeEvent {
+            seq,
+            kind: EventKind::CommandFinished,
+            command_id,
+            started_seq: None,
+            certainty: Certainty::Indication,
+            origin: Origin::Silence,
+            code: None,
+            silence_ms: Some(5_000),
+        }
+    }
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn fresh_guide_shows_one_proposal_with_effect_and_condition() {
+        let mut g = guide();
+        let v = g.evaluate(&lines(&[]), &[], 0);
+        assert_eq!(v.status, "active");
+        assert_eq!(v.verdict, "pending");
+        assert_eq!(v.verdict_reason, "awaiting_command");
+        assert_eq!(v.step_id, Some("confirm-folder"));
+        assert_eq!(v.proposal, Some("pwd"), "una sola propuesta");
+        assert_eq!(v.step_count, 3);
+        assert!(
+            v.expected_effect.as_deref().unwrap().contains(PROJ),
+            "el efecto nombra la carpeta esperada: {:?}",
+            v.expected_effect
+        );
+        assert!(
+            v.condition.as_deref().unwrap().contains(PROJ),
+            "la condición observable es explícita: {:?}",
+            v.condition
+        );
+        assert!(v.history.is_empty());
+        let json = v.to_json();
+        assert!(json.contains("\"proposal\":\"pwd\""), "{json}");
+        assert!(json.contains("\"verdict\":\"pending\""), "{json}");
+    }
+
+    #[test]
+    fn wrong_folder_is_path_mismatch_not_pending() {
+        let mut g = guide();
+        let v = g.evaluate(
+            &lines(&["$", "/tmp/otro-sitio", "$"]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        assert_eq!(v.verdict, "not_satisfied");
+        assert_eq!(v.verdict_reason, "path_mismatch");
+        assert_eq!(v.step_id, Some("confirm-folder"), "no avanzó");
+        assert!(v.history.is_empty());
+        // La certeza/origen del fin queda declarada, no inventada.
+        let n = v.last_notice.expect("aviso consumido");
+        assert_eq!(n.origin, Origin::Osc133D);
+        assert_eq!(n.certainty, Certainty::Certain);
+        assert_eq!(n.code, Some(0));
+    }
+
+    #[test]
+    fn command_still_running_is_pending_command_running() {
+        let mut g = guide();
+        // pwd en la carpeta equivocada dejó su línea, pero el ciclo
+        // cierto sigue abierto: todavía no se puede juzgar el paso.
+        let v = g.evaluate(&lines(&["/tmp/otro-sitio"]), &[started(1, 1)], 1);
+        assert_eq!(v.verdict, "pending");
+        assert_eq!(v.verdict_reason, "command_running");
+        assert_eq!(v.step_id, Some("confirm-folder"));
+    }
+
+    #[test]
+    fn finished_without_accrediting_is_not_satisfied() {
+        let mut g = guide();
+        // El comando terminó (indicio de silencio) sin dejar la ruta.
+        let v = g.evaluate(&lines(&["$"]), &[indication(1, 1)], 1);
+        assert_eq!(v.verdict, "not_satisfied");
+        assert_eq!(v.verdict_reason, "finished_without_condition");
+        // Un indicio no se presenta como éxito cierto.
+        let n = v.last_notice.expect("indicio consumido");
+        assert_eq!(n.certainty, Certainty::Indication);
+        assert_eq!(n.code, None);
+        let json = v.to_json();
+        assert!(json.contains("\"certainty\":\"indication\""), "{json}");
+        assert!(json.contains("\"code\":null"), "{json}");
+    }
+
+    #[test]
+    fn misleading_manifest_error_does_not_advance() {
+        let mut g = guide();
+        // Paso 1 acreditado con la ruta correcta.
+        let v = g.evaluate(
+            &lines(&[PROJ]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        assert_eq!(v.step_id, Some("confirm-manifest"));
+        // Salida engañosa: el error menciona Cargo.toml, pero ninguna
+        // línea ES Cargo.toml. La apariencia no hace avanzar.
+        let v = g.evaluate(
+            &lines(&[
+                PROJ,
+                "ls: cannot access 'Cargo.toml': No such file or directory",
+            ]),
+            &[started(3, 2), finished(4, 2, Some(2))],
+            4,
+        );
+        assert_eq!(v.verdict, "not_satisfied");
+        assert_eq!(v.verdict_reason, "missing_manifest", "{v:?}");
+        assert_eq!(
+            v.step_id,
+            Some("confirm-manifest"),
+            "sigue en el manifiesto"
+        );
+        assert_eq!(v.history.len(), 1, "solo el paso 1 quedó registrado");
+    }
+
+    #[test]
+    fn equivalent_action_accredits_the_condition() {
+        let mut g = guide();
+        let v = g.evaluate(&lines(&[PROJ]), &[], 0);
+        assert_eq!(v.advanced_from, Some("confirm-folder"));
+        // La persona no ejecutó `ls Cargo.toml` literal: hizo `ls` a
+        // secas y la pantalla acredita la condición. Avanza igual.
+        let v = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml"]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        assert_eq!(v.verdict, "satisfied");
+        assert_eq!(v.verdict_reason, "condition_met");
+        assert_eq!(v.advanced_from, Some("confirm-manifest"));
+        assert_eq!(v.step_id, Some("confirm-toolchain"));
+        assert_eq!(v.history.len(), 2);
+        assert!(v.history.iter().all(|r| r.via == "condition_met"));
+    }
+
+    #[test]
+    fn full_journey_completes_at_toolchain() {
+        let mut g = guide();
+        let _ = g.evaluate(&lines(&[PROJ]), &[], 0);
+        let _ = g.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[], 0);
+        let v = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml", "cargo 1.85.0 (abc123)"]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        assert_eq!(v.status, "completed");
+        assert_eq!(v.verdict, "completed");
+        assert_eq!(v.step_id, None, "completada: sin propuesta");
+        assert_eq!(v.proposal, None);
+        assert_eq!(v.history.len(), 3);
+        assert_eq!(v.history[2].step_id, "confirm-toolchain");
+        // Evaluar otra vez no repite ni registra nada nuevo.
+        let v = g.evaluate(&lines(&[]), &[], 2);
+        assert_eq!(v.status, "completed");
+        assert_eq!(v.history.len(), 3);
+    }
+
+    #[test]
+    fn missing_toolchain_is_tool_not_found() {
+        let mut g = guide();
+        let _ = g.evaluate(&lines(&[PROJ]), &[], 0);
+        let _ = g.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[], 0);
+        let v = g.evaluate(
+            &lines(&["bash: cargo: command not found"]),
+            &[indication(5, 3)],
+            5,
+        );
+        assert_eq!(v.verdict, "not_satisfied");
+        assert_eq!(v.verdict_reason, "tool_not_found");
+        assert_eq!(v.step_id, Some("confirm-toolchain"));
+    }
+
+    #[test]
+    fn hint_does_not_advance_or_repeat_orders() {
+        let mut g = guide();
+        // Ni con la condición ya cumplida en pantalla avanza la pista.
+        let v = g.hint().expect("guía activa");
+        assert_eq!(v.verdict, "hint");
+        assert!(v.hint.as_deref().unwrap().contains("realpath"), "{v:?}");
+        assert_eq!(v.hints_on_current, 1);
+        assert!(v.history.is_empty(), "la pista no registra avance");
+        let v = g.hint().expect("guía activa");
+        assert_eq!(v.hints_on_current, 2);
+        assert!(v.history.is_empty());
+        // La siguiente evaluación acredita el paso, una sola vez.
+        let v = g.evaluate(&lines(&[PROJ]), &[], 0);
+        assert_eq!(v.advanced_from, Some("confirm-folder"));
+        assert_eq!(v.history.len(), 1);
+        assert_eq!(v.hints_on_current, 0, "el contador es del paso actual");
+    }
+
+    #[test]
+    fn pause_freezes_and_resume_reevaluates_same_step() {
+        let mut g = guide();
+        assert!(g.pause());
+        assert!(g.pause(), "pausar dos veces: idempotente");
+        // La condición se cumple DURANTE la pausa: no avanza.
+        let v = g.evaluate(
+            &lines(&[PROJ]),
+            &[started(1, 1), finished(2, 1, Some(0))],
+            2,
+        );
+        assert_eq!(v.status, "paused");
+        assert_eq!(v.verdict, "paused");
+        assert_eq!(v.step_id, Some("confirm-folder"));
+        assert!(v.history.is_empty());
+        // Reanudar: mismo paso, sin repetir la orden en el historial.
+        assert!(g.resume());
+        let v = g.evaluate(&lines(&[PROJ]), &[], 2);
+        assert_eq!(v.advanced_from, Some("confirm-folder"));
+        assert_eq!(v.history.len(), 1);
+    }
+
+    #[test]
+    fn abandon_is_terminal_and_hintless() {
+        let mut g = guide();
+        let _ = g.evaluate(&lines(&[PROJ]), &[], 0);
+        assert_eq!(g.view_now("pending", "awaiting_command").history.len(), 1);
+        assert!(g.abandon());
+        let v = g.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[], 0);
+        assert_eq!(v.status, "abandoned");
+        assert_eq!(v.proposal, None, "abandonada: sin propuesta");
+        assert_eq!(v.history.len(), 1, "abandonar no repite órdenes");
+        assert!(g.hint().is_none(), "sin pista tras abandonar");
+        assert!(!g.pause(), "pausar una abandonada: no");
+        assert!(!g.resume(), "reanudar una abandonada: no");
+        assert!(g.restartable());
+    }
+
+    #[test]
+    fn completed_guide_cannot_be_abandoned_or_hinted() {
+        let mut g = guide();
+        let _ = g.evaluate(&lines(&[PROJ]), &[], 0);
+        let _ = g.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[], 0);
+        let _ = g.evaluate(&lines(&["cargo 1.85.0"]), &[], 0);
+        assert_eq!(
+            g.view_now("completed", "condition_met").status,
+            GuideStatus::Completed.as_str()
+        );
+        assert!(!g.abandon());
+        assert!(!g.pause());
+        assert!(g.hint().is_none());
+        assert!(g.restartable());
+    }
+
+    #[test]
+    fn start_validation_is_declared() {
+        assert_eq!(
+            Guide::new("otro-recorrido", Some(PROJ.into())).unwrap_err(),
+            GuideStartError::UnknownJourney
+        );
+        assert_eq!(
+            Guide::new(JOURNEY_LOCATE_PROJECT, None).unwrap_err(),
+            GuideStartError::ExpectedDirRequired
+        );
+        assert_eq!(
+            Guide::new(JOURNEY_LOCATE_PROJECT, Some("relativa".into())).unwrap_err(),
+            GuideStartError::InvalidExpectedDir
+        );
+        assert_eq!(
+            Guide::new(JOURNEY_LOCATE_PROJECT, Some(String::new())).unwrap_err(),
+            GuideStartError::InvalidExpectedDir
+        );
+        // La barra final no cambia la carpeta; la raíz se conserva.
+        let g = Guide::new(JOURNEY_LOCATE_PROJECT, Some(format!("{PROJ}/"))).unwrap();
+        assert_eq!(g.expected_dir, PROJ);
+        let g = Guide::new(JOURNEY_LOCATE_PROJECT, Some("/".into())).unwrap();
+        assert_eq!(g.expected_dir, "/");
+    }
+
+    #[test]
+    fn percent_roundtrip_for_expected_dir() {
+        for raw in ["/tmp/con espacio/proy", "/tmp/ñandú-%-x", "/tmp/a+b"] {
+            assert_eq!(percent_decode(&percent_encode(raw)), raw);
+        }
+        assert_eq!(percent_decode("/tmp/%41"), "/tmp/A");
+        assert_eq!(percent_decode("/tmp/%zz"), "/tmp/%zz");
+        assert_eq!(percent_decode("/tmp/%"), "/tmp/%");
+    }
+
+    #[test]
+    fn view_json_escapes_user_supplied_dir() {
+        let mut g = Guide::new(
+            JOURNEY_LOCATE_PROJECT,
+            Some("/tmp/con \"comillas\"".to_string()),
+        )
+        .unwrap();
+        let v = g.evaluate(&lines(&[]), &[], 0);
+        let json = v.to_json();
+        assert!(json.contains("con \\\"comillas\\\""), "{json}");
+        assert!(!json.contains("con \"comillas\""), "{json}");
+    }
+}

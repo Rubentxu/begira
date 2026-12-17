@@ -9,11 +9,12 @@
 //! lo expira sin matar al comando.
 //!
 //! Subcomandos: run, serve (interno), status, wait, revoke, mark,
-//! evidence, discard, screen, resize, events, shoulder, tab-host (BEG-007,
+//! evidence, discard, screen, resize, events, guide, shoulder, tab-host (BEG-007,
 //! anfitrión Native Messaging), help, version.
 
 mod client;
 mod evidence;
+mod guide;
 mod notice;
 mod protocol;
 mod pty;
@@ -34,7 +35,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|shoulder|tab-host|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|shoulder|tab-host|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -54,6 +55,7 @@ fn main() {
         Some("evidence") => cmd_client(&args[1..], "GET", "/evidence"),
         Some("discard") => cmd_discard(&args[1..]),
         Some("events") => cmd_events(&args[1..]),
+        Some("guide") => cmd_guide(&args[1..]),
         Some("screen") => cmd_screen(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
@@ -107,6 +109,15 @@ fn print_help() {
          \x20                                 hasta que llegue alguno o venza el plazo.\n\
          \x20                                 Certeza (OSC 133) o indicio (patrón/silencio/\n\
          \x20                                 prompt), siempre con origen y código o null.\n\
+         begira guide --socket RUTA [--start --expected-dir DIR [--journey locate-project]]\n\
+         \x20                                 Guía local de un paso cada vez (--pty): una sola\n\
+         \x20                                 propuesta con su efecto y su condición observable;\n\
+         \x20                                 Begira nunca la ejecuta ni escribe en la terminal.\n\
+         \x20                                 Sin --start evalúa el paso actual; --hint pide una\n\
+         \x20                                 pista sin avanzar, --pause/--resume congelan y\n\
+         \x20                                 reanudan (mismo paso), --abandon termina la guía.\n\
+         \x20                                 El estado vive en el supervisor: sigue funcionando\n\
+         \x20                                 aunque el agente o proveedor de IA desaparezca.\n\
          \n\
          begira shoulder discover --url http://127.0.0.1:PUERTO/TOKEN [--state FICHERO]\n\
          \x20                                 Descubre la guía de una sesión de Shoulder ya\n\
@@ -140,6 +151,8 @@ fn print_help() {
          \x20   curl -X DELETE --unix-socket 'RUTA' 'http://localhost/mark?id=1'\n\
          \x20   curl --unix-socket RUTA http://localhost/screen?since=N\n\
          \x20   curl --unix-socket RUTA 'http://localhost/events?since=N&timeout_ms=T'\n\
+         \x20   curl -X POST --unix-socket RUTA 'http://localhost/guide/start?journey=locate-project&expected_dir=DIR'\n\
+         \x20   curl --unix-socket RUTA http://localhost/guide\n\
          \n\
          begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
@@ -473,7 +486,9 @@ fn cmd_run(args: &[String]) -> i32 {
         format!(
             " · pantalla: curl --unix-socket {} http://localhost/screen \
              · avisos de fin de comando: curl --unix-socket {} \
-             http://localhost/events",
+             http://localhost/events · guía local de un paso: \
+             begira guide --socket {} --start --expected-dir DIRECTORIO",
+            socket.display(),
             socket.display(),
             socket.display()
         )
@@ -717,6 +732,106 @@ fn cmd_screen(args: &[String]) -> i32 {
             eprintln!(
                 "begira screen: no se pudo contactar el servidor en {}: {e}",
                 parsed.socket.display()
+            );
+            1
+        }
+    }
+}
+
+/// Guía local de un paso cada vez (BEG-004): cliente mínimo de las
+/// rutas `/guide*`. Sin acción evalúa el paso actual; `--start`
+/// crea la guía en el supervisor; `--hint`/`--pause`/`--resume`/
+/// `--abandon` son acciones locales que no repiten órdenes dadas.
+/// La propuesta nunca se ejecuta desde aquí: solo se muestra.
+fn cmd_guide(args: &[String]) -> i32 {
+    let mut socket: Option<PathBuf> = None;
+    let mut start = false;
+    let mut expected_dir: Option<String> = None;
+    let mut journey: Option<String> = None;
+    let mut action: Option<(&'static str, &'static str)> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].clone();
+        let take = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{flag} necesita un valor"))
+        };
+        match flag.as_str() {
+            "--socket" => match take(&mut i) {
+                Ok(v) => socket = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("begira guide: {e}");
+                    return 2;
+                }
+            },
+            "--expected-dir" => match take(&mut i) {
+                Ok(v) => expected_dir = Some(v),
+                Err(e) => {
+                    eprintln!("begira guide: {e}");
+                    return 2;
+                }
+            },
+            "--journey" => match take(&mut i) {
+                Ok(v) => journey = Some(v),
+                Err(e) => {
+                    eprintln!("begira guide: {e}");
+                    return 2;
+                }
+            },
+            "--start" => start = true,
+            "--hint" => action = Some(("POST", "/guide/hint")),
+            "--pause" => action = Some(("POST", "/guide/pause")),
+            "--resume" => action = Some(("POST", "/guide/resume")),
+            "--abandon" => action = Some(("POST", "/guide/abandon")),
+            other => {
+                eprintln!("begira guide: argumento no reconocido: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(socket) = socket else {
+        eprintln!("begira guide: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)");
+        return 2;
+    };
+    if start && action.is_some() {
+        eprintln!("begira guide: --start no se combina con --hint/--pause/--resume/--abandon");
+        return 2;
+    }
+    let (method, target) = if start {
+        let Some(dir) = expected_dir else {
+            eprintln!("begira guide: --start necesita --expected-dir DIRECTORIO");
+            return 2;
+        };
+        let journey = journey.unwrap_or_else(|| guide::JOURNEY_LOCATE_PROJECT.to_string());
+        (
+            "POST",
+            format!(
+                "/guide/start?journey={}&expected_dir={}",
+                guide::percent_encode(&journey),
+                guide::percent_encode(&dir)
+            ),
+        )
+    } else if let Some((method, path)) = action {
+        (method, path.to_string())
+    } else {
+        ("GET", "/guide".to_string())
+    };
+    match client::request(&socket, method, &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira guide: no se pudo contactar el servidor en {}: {e}",
+                socket.display()
             );
             1
         }

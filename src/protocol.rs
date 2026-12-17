@@ -110,6 +110,21 @@ pub enum Route {
     /// un cursor, `?since=N&timeout_ms=T` (sin `timeout_ms`, lote
     /// inmediato). Solo en sesiones PTY.
     Events,
+    /// Guía local de un paso cada vez (BEG-004): `GET /guide` evalúa
+    /// la condición observable del paso actual contra pantalla y
+    /// avisos, y devuelve propuesta, efecto y veredicto. Solo PTY.
+    Guide,
+    /// `POST /guide/start?journey=N&expected_dir=RUTA` crea la guía
+    /// en el supervisor (estado local: sobrevive al agente).
+    GuideStart,
+    /// `POST /guide/hint`: pista del paso actual, sin avanzar.
+    GuideHint,
+    /// `POST /guide/pause`: congela la evaluación de la guía.
+    GuidePause,
+    /// `POST /guide/resume`: reanuda en el mismo paso y reevalúa.
+    GuideResume,
+    /// `POST /guide/abandon`: abandona la guía (terminal).
+    GuideAbandon,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -134,6 +149,12 @@ impl Request {
             "/screen" => Some(Route::Screen),
             "/resize" => Some(Route::Resize),
             "/events" => Some(Route::Events),
+            "/guide" => Some(Route::Guide),
+            "/guide/start" => Some(Route::GuideStart),
+            "/guide/hint" => Some(Route::GuideHint),
+            "/guide/pause" => Some(Route::GuidePause),
+            "/guide/resume" => Some(Route::GuideResume),
+            "/guide/abandon" => Some(Route::GuideAbandon),
             _ => None,
         }
     }
@@ -147,6 +168,12 @@ impl Request {
             Some(Route::Mark) => self.method == "POST" || self.method == "DELETE",
             Some(Route::Marks) | Some(Route::Evidence) => self.method == "GET",
             Some(Route::Resize) => self.method == "POST",
+            Some(Route::Guide) => self.method == "GET",
+            Some(Route::GuideStart)
+            | Some(Route::GuideHint)
+            | Some(Route::GuidePause)
+            | Some(Route::GuideResume)
+            | Some(Route::GuideAbandon) => self.method == "POST",
             None => false,
         }
     }
@@ -423,6 +450,36 @@ mod tests {
         let r = parse_request_head("POST /events HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(r.route(), Some(Route::Events));
         assert!(!r.method_allowed());
+    }
+
+    #[test]
+    fn guide_routes_and_methods() {
+        for (target, route) in [
+            ("/guide", Route::Guide),
+            (
+                "/guide/start?journey=locate-project&expected_dir=/tmp/x",
+                Route::GuideStart,
+            ),
+            ("/guide/hint", Route::GuideHint),
+            ("/guide/pause", Route::GuidePause),
+            ("/guide/resume", Route::GuideResume),
+            ("/guide/abandon", Route::GuideAbandon),
+        ] {
+            let method = if route == Route::Guide { "GET" } else { "POST" };
+            let r = parse_request_head(&format!("{method} {target} HTTP/1.1\r\n\r\n")).unwrap();
+            assert_eq!(r.route(), Some(route), "{target}");
+            assert!(r.method_allowed(), "{target}");
+            let wrong = if method == "GET" { "POST" } else { "GET" };
+            let r = parse_request_head(&format!("{wrong} {target} HTTP/1.1\r\n\r\n")).unwrap();
+            assert!(!r.method_allowed(), "{wrong} {target}");
+        }
+        assert_eq!(
+            query_value(
+                "/guide/start?journey=locate-project&expected_dir=/tmp/x",
+                "journey"
+            ),
+            Some("locate-project")
+        );
     }
 
     #[test]
