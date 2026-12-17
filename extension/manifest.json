@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Begira — compartir pestaña elegida",
+  "short_name": "Begira",
+  "version": "0.1.0",
+  "description": "Comparte en lectura solo la pestaña que eliges tras un gesto explícito: ruta, foco y control. Sin valores de formulario ni cuerpos de red.",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Begira: compartir esta pestaña"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": ["activeTab", "scripting", "nativeMessaging", "tabs"],
+  "minimum_chrome_version": "116"
+}

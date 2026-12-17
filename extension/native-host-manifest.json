@@ -1,0 +1,7 @@
+{
+  "name": "com.begira.tab",
+  "description": "Begira: compartir en lectura solo la pestaña elegida (Native Messaging). Lo instala install-host.sh; no editar a mano.",
+  "path": "__BEGIRA_BIN__",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://__EXTENSION_ID__/"]
+}

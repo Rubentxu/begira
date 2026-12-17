@@ -122,6 +122,19 @@ Cada aviso relaciona comienzo y fin cuando hay marca `133;C` (`started_seq` + `c
 
 Límites declarados: sin marcas ni patrón de prompt, el comienzo de un ciclo se infiere de la primera salida visible y el silencio solo cierra ciclos abiertos — son indicios, nunca éxito. Un comando totalmente silencioso sin marcas solo se delata si el prompt (o el patrón) vuelve a aparecer.
 
+## Compartir solo la pestaña elegida en el navegador (BEG-007)
+
+Prueba la aplicación abierta en tu perfil habitual sin exponer otras pestañas ni arrancar un navegador paralelo: extensión MV3 (`extension/`) más anfitrión Native Messaging en lectura (`begira tab-host`, frames LE+JSON por stdio). Detalle completo en [extension/README.md](extension/README.md).
+
+```bash
+cargo build --release
+extension/install-host.sh --extension-id <ID_DE_LA_EXTENSION>   # ver extension/README.md
+```
+
+Tras un gesto explícito en el panel («Compartir esta pestaña»), la sesión recibe solo cambios de **ruta, foco y control** de esa pestaña, ese origen y ese documento. Otra pestaña, un iframe no autorizado, un cambio de origen o cualquier navegación invalidan el permiso al instante (sin gesto no hay observación; el anfitrión rechaza además cualquier clave fuera de la lista cerrada). El panel muestra origen, documento y capacidades observadas, y «Dejar de compartir» revoca de inmediato. Nunca cruzan valores de formulario ni cuerpos de red: el observador ni siquiera escucha `input`/`change`.
+
+El contraste automatizado (arnés Node con `chrome.*` simulado contra el anfitrión real, más integración Rust por stdio) cubre los casos adversos; el paso manual en Chrome real con dos orígenes queda pendiente de sesión gráfica — comando exacto en [extension/README.md](extension/README.md).
+
 ## Estado
 
-Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix), la ventana de evidencia en memoria y el consumo en lectura de una sesión de Shoulder ya compartida ya funcionan; el resto está por construir.
+Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix), la ventana de evidencia en memoria, el consumo en lectura de una sesión de Shoulder ya compartida y compartir solo la pestaña elegida del navegador ya funcionan (con el contraste en Chrome real de esta última pendiente de sesión gráfica); el resto está por construir.

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Begira — pestaña elegida</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 12px; width: 320px; color: #111; }
+    h1 { font-size: 15px; margin: 0 0 8px; }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; font-size: 12.5px; }
+    dt { font-weight: 600; }
+    dd { margin: 0; word-break: break-all; }
+    .actions { display: flex; gap: 8px; margin-top: 10px; }
+    button { padding: 6px 10px; cursor: pointer; }
+    .note { font-size: 11.5px; color: #444; margin-top: 8px; }
+    .error { color: #a00; font-size: 12px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <h1>Begira · pestaña elegida</h1>
+  <dl>
+    <dt>Estado</dt><dd id="estado">…</dd>
+    <dt>Origen</dt><dd id="origen">—</dd>
+    <dt>Documento</dt><dd id="documento">—</dd>
+    <dt>Capacidades</dt><dd id="capacidades">—</dd>
+    <dt>Cobertura</dt><dd id="cobertura">—</dd>
+    <dt>Anfitrión</dt><dd id="anfitrion">—</dd>
+  </dl>
+  <div class="actions">
+    <button id="btn-compartir" type="button">Compartir esta pestaña</button>
+    <button id="btn-parar" type="button">Dejar de compartir</button>
+  </div>
+  <div id="error" class="error" role="alert"></div>
+  <p class="note">Solo se comparte el marco principal de esta pestaña:
+    ruta, foco y control. Nunca valores de formulario ni cuerpos de red.
+    Al navegar, cerrar o cambiar de origen se deja de compartir.</p>
+  <script src="popup.js"></script>
+</body>
+</html>

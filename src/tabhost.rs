@@ -1,0 +1,852 @@
+//! BEG-007 — Anfitrión local de lectura para la pestaña elegida.
+//!
+//! Habla el protocolo Native Messaging de Chromium por stdio: cada
+//! mensaje es un prefijo de longitud little-endian de 4 bytes seguido
+//! de JSON UTF-8. Es la segunda capa del límite de permisos (la
+//! primera es la extensión): aunque la extensión se equivocara, este
+//! anfitrión solo acepta
+//!
+//! - una única concesión activa, nacida de un gesto explícito
+//!   (`gesture:true`) y ligada a `(tabId, origin, documentId)`;
+//! - cambios de una lista cerrada — ruta, foco de documento y foco de
+//!   control — con claves cerradas por tipo. Cualquier clave extra
+//!   (`value`, `body`, `text`, `frameId`, …), otro `tabId`, otro
+//!   origen u otro documento se rechaza y se cuenta;
+//! - revocación inmediata. Tras revocar, ningún cambio se acepta.
+//!
+//! El anfitrión es de lectura estricta: nunca pide inyectar acciones;
+//! solo responde `granted` / `accepted` / `revoked` / `status` /
+//! `rejected`. Sin dependencias externas: JSON mínimo propio y framed
+//! I/O con `std`.
+//!
+//! Mensajes de la extensión:
+//! - `{"type":"grant","tabId":N,"origin":"https://…","documentId":"…",
+//!    "pathname":"/…","capabilities":["route","focus","control"],
+//!    "gesture":true}`
+//! - `{"type":"change","tabId":N,"origin":"…","documentId":"…",
+//!    "event":{"kind":"route","pathname":"/…","queryKeys":["id"]}}`
+//! - `{"type":"revoke","tabId":N,"reason":"user"}`
+//! - `{"type":"status"}`
+
+use std::io::{Read, Write};
+
+/// Tamaño máximo de un mensaje Native Messaging aceptado (1 MiB es el
+/// límite del protocolo; aquí acotamos mucho antes).
+pub const MAX_MESSAGE_BYTES: u32 = 1_048_576;
+/// Capacidades observables cerradas de esta entrega.
+pub const ALLOWED_CAPABILITIES: [&str; 3] = ["route", "focus", "control"];
+const MAX_PATHNAME_LEN: usize = 512;
+const MAX_QUERY_KEYS: usize = 32;
+const MAX_KEY_LEN: usize = 64;
+const MAX_HASH_ROUTE_LEN: usize = 256;
+const MAX_TAG_LEN: usize = 16;
+const MAX_ROLE_LEN: usize = 32;
+const MAX_DOCUMENT_ID_LEN: usize = 128;
+const MAX_REASON_LEN: usize = 128;
+
+/// Concesión activa: exactamente una pestaña, un origen y un documento.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grant {
+    pub tab_id: i64,
+    pub origin: String,
+    pub document_id: String,
+    pub pathname: String,
+    pub capabilities: Vec<String>,
+}
+
+/// Estado del anfitrión en memoria (una concesión como máximo).
+#[derive(Debug, Default)]
+pub struct TabHostState {
+    grant: Option<Grant>,
+    seq: u64,
+    accepted: u64,
+    rejected: u64,
+}
+
+impl TabHostState {
+    // Accesores para los tests unitarios del módulo; el bucle stdio
+    // no los necesita (responde por JSON).
+    #[allow(dead_code)]
+    pub fn grant(&self) -> Option<&Grant> {
+        self.grant.as_ref()
+    }
+    #[allow(dead_code)]
+    pub fn accepted(&self) -> u64 {
+        self.accepted
+    }
+    #[allow(dead_code)]
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// Procesa un mensaje JSON y devuelve el JSON de respuesta.
+    pub fn handle_message(&mut self, text: &str) -> String {
+        let parsed = match parse_json(text) {
+            Ok(v) => v,
+            Err(_) => return self.reject("invalid-json"),
+        };
+        let obj = match parsed.as_object() {
+            Some(o) => o,
+            None => return self.reject("not-an-object"),
+        };
+        let msg_type = match obj_get_str(obj, "type") {
+            Some(t) => t.to_string(),
+            None => return self.reject("missing-type"),
+        };
+        match msg_type.as_str() {
+            "grant" => self.handle_grant(obj),
+            "change" => self.handle_change(obj),
+            "revoke" => self.handle_revoke(obj),
+            "status" => {
+                if !keys_subset(obj, &["type"]) {
+                    return self.reject("unexpected-keys");
+                }
+                self.status_reply()
+            }
+            _ => self.reject("unknown-type"),
+        }
+    }
+
+    fn handle_grant(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(
+            obj,
+            &[
+                "type",
+                "tabId",
+                "origin",
+                "documentId",
+                "pathname",
+                "capabilities",
+                "gesture",
+            ],
+        ) {
+            return self.reject("unexpected-keys");
+        }
+        // Sin gesto explícito no hay concesión: es la raíz del permiso.
+        if obj_get_bool(obj, "gesture") != Some(true) {
+            return self.reject("gesture-required");
+        }
+        let tab_id = match obj_get_int(obj, "tabId") {
+            Some(n) if n >= 0 => n,
+            _ => return self.reject("invalid-tab-id"),
+        };
+        let origin = match obj_get_str(obj, "origin") {
+            Some(s) if origin_valid(s) => s.to_string(),
+            _ => return self.reject("invalid-origin"),
+        };
+        let document_id = match obj_get_str(obj, "documentId") {
+            Some(s) if valid_token(s, MAX_DOCUMENT_ID_LEN) => s.to_string(),
+            _ => return self.reject("invalid-document"),
+        };
+        let pathname = match obj_get_str(obj, "pathname") {
+            Some(s) if valid_pathname(s) => s.to_string(),
+            _ => return self.reject("invalid-pathname"),
+        };
+        let capabilities = match obj_get_str_array(obj, "capabilities") {
+            Some(caps) if valid_capabilities(&caps) => caps,
+            _ => return self.reject("invalid-capabilities"),
+        };
+        // Exclusividad: un segundo marco no hereda ni sustituye en
+        // silencio; hay que revocar antes con un gesto nuevo.
+        if self.grant.is_some() {
+            return self.reject("already-sharing");
+        }
+        self.grant = Some(Grant {
+            tab_id,
+            origin: origin.clone(),
+            document_id: document_id.clone(),
+            pathname,
+            capabilities,
+        });
+        format!(
+            "{{\"type\":\"granted\",\"tabId\":{},\"origin\":{},\"documentId\":{}}}",
+            tab_id,
+            json_string(&origin),
+            json_string(&document_id)
+        )
+    }
+
+    fn handle_change(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "tabId", "origin", "documentId", "event"]) {
+            // p. ej. un `frameId` de un iframe no autorizado: fuera.
+            return self.reject("unexpected-keys");
+        }
+        let grant = match self.grant.as_ref() {
+            Some(g) => g.clone(),
+            None => return self.reject("no-active-grant"),
+        };
+        // La identidad completa debe coincidir: otra pestaña, otro
+        // origen u otro documento no heredan el permiso.
+        let tab_id = obj_get_int(obj, "tabId");
+        let origin = obj_get_str(obj, "origin");
+        let document_id = obj_get_str(obj, "documentId");
+        if tab_id != Some(grant.tab_id)
+            || origin != Some(grant.origin.as_str())
+            || document_id != Some(grant.document_id.as_str())
+        {
+            return self.reject("binding-mismatch");
+        }
+        let event = match obj_get(obj, "event") {
+            Some(e) => e,
+            None => return self.reject("missing-event"),
+        };
+        if let Err(reason) = validate_event(event) {
+            return self.reject(reason);
+        }
+        self.seq += 1;
+        self.accepted += 1;
+        format!("{{\"type\":\"accepted\",\"seq\":{}}}", self.seq)
+    }
+
+    fn handle_revoke(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "tabId", "reason"]) {
+            return self.reject("unexpected-keys");
+        }
+        let tab_id = match obj_get_int(obj, "tabId") {
+            Some(n) if n >= 0 => n,
+            _ => return self.reject("invalid-tab-id"),
+        };
+        if let Some(reason) = obj_get_str(obj, "reason") {
+            if reason.chars().count() > MAX_REASON_LEN || !printable(reason) {
+                return self.reject("invalid-reason");
+            }
+        }
+        match self.grant.as_ref() {
+            Some(g) if g.tab_id == tab_id => {
+                self.grant = None;
+                "{\"type\":\"revoked\"}".to_string()
+            }
+            // Revocar sin concesión (o de otra pestaña) es idempotente
+            // y no toca la concesión activa.
+            _ => "{\"type\":\"revoked\"}".to_string(),
+        }
+    }
+
+    fn status_reply(&self) -> String {
+        match self.grant.as_ref() {
+            Some(g) => format!(
+                "{{\"type\":\"status\",\"sharing\":true,\"tabId\":{},\"origin\":{},\
+                 \"documentId\":{},\"pathname\":{},\"capabilities\":{},\
+                 \"seq\":{},\"accepted\":{},\"rejected\":{}}}",
+                g.tab_id,
+                json_string(&g.origin),
+                json_string(&g.document_id),
+                json_string(&g.pathname),
+                json_string_array(&g.capabilities),
+                self.seq,
+                self.accepted,
+                self.rejected
+            ),
+            None => format!(
+                "{{\"type\":\"status\",\"sharing\":false,\"tabId\":null,\"origin\":null,\
+                 \"documentId\":null,\"pathname\":null,\"capabilities\":[],\
+                 \"seq\":{},\"accepted\":{},\"rejected\":{}}}",
+                self.seq, self.accepted, self.rejected
+            ),
+        }
+    }
+
+    fn reject(&mut self, reason: &str) -> String {
+        self.rejected += 1;
+        format!(
+            "{{\"type\":\"rejected\",\"reason\":{}}}",
+            json_string(reason)
+        )
+    }
+}
+
+/// Valida un evento de la lista cerrada. Devuelve el motivo de rechazo.
+fn validate_event(event: &Json) -> Result<(), &'static str> {
+    let obj = event.as_object().ok_or("event-not-object")?;
+    let kind = obj_get_str(obj, "kind").ok_or("missing-kind")?;
+    match kind {
+        "route" => {
+            if !keys_subset(obj, &["kind", "pathname", "queryKeys", "hashRoute"]) {
+                return Err("unexpected-event-keys");
+            }
+            let pathname = obj_get_str(obj, "pathname").ok_or("invalid-pathname")?;
+            if !valid_pathname(pathname) {
+                return Err("invalid-pathname");
+            }
+            let keys = obj_get_str_array(obj, "queryKeys").ok_or("invalid-query-keys")?;
+            if keys.len() > MAX_QUERY_KEYS || keys.iter().any(|k| !valid_query_key(k)) {
+                return Err("invalid-query-keys");
+            }
+            if let Some(hash) = obj_get_str(obj, "hashRoute") {
+                if hash.chars().count() > MAX_HASH_ROUTE_LEN || !printable(hash) {
+                    return Err("invalid-hash-route");
+                }
+            }
+            Ok(())
+        }
+        "focus" => {
+            if !keys_subset(obj, &["kind", "focused", "visibility"]) {
+                return Err("unexpected-event-keys");
+            }
+            if obj_get_bool(obj, "focused").is_none() {
+                return Err("invalid-focused");
+            }
+            match obj_get_str(obj, "visibility") {
+                Some("visible") | Some("hidden") => Ok(()),
+                _ => Err("invalid-visibility"),
+            }
+        }
+        "control" => {
+            if !keys_subset(obj, &["kind", "phase", "tag", "role"]) {
+                return Err("unexpected-event-keys");
+            }
+            match obj_get_str(obj, "phase") {
+                Some("focus") | Some("blur") => {}
+                _ => return Err("invalid-phase"),
+            }
+            let tag = obj_get_str(obj, "tag").ok_or("invalid-tag")?;
+            if tag.is_empty()
+                || tag.chars().count() > MAX_TAG_LEN
+                || !tag
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            {
+                return Err("invalid-tag");
+            }
+            let role = obj_get_str(obj, "role").ok_or("invalid-role")?;
+            if role.chars().count() > MAX_ROLE_LEN
+                || !role.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            {
+                return Err("invalid-role");
+            }
+            Ok(())
+        }
+        _ => Err("unknown-event-kind"),
+    }
+}
+
+/// Origen estricto `http(s)://host[:puerto]`: sin ruta, sin query, sin
+/// fragmento, sin userinfo, sin espacios.
+fn origin_valid(origin: &str) -> bool {
+    let rest = match origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    !rest.is_empty()
+        && !rest.contains('/')
+        && !rest.contains('?')
+        && !rest.contains('#')
+        && !rest.contains('@')
+        && printable(rest)
+}
+
+fn valid_pathname(path: &str) -> bool {
+    path.starts_with('/')
+        && path.chars().count() <= MAX_PATHNAME_LEN
+        && printable(path)
+        && !path.contains('#')
+}
+
+fn valid_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.chars().count() <= max_len && printable(s) && !s.contains(' ')
+}
+
+/// Nombre de parámetro de query: nunca `nombre=valor`.
+fn valid_query_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= MAX_KEY_LEN
+        && printable(s)
+        && !s.contains([' ', '=', '&', '#', '?'])
+}
+
+fn valid_capabilities(caps: &[String]) -> bool {
+    !caps.is_empty()
+        && caps.len() <= ALLOWED_CAPABILITIES.len()
+        && caps
+            .iter()
+            .all(|c| ALLOWED_CAPABILITIES.contains(&c.as_str()))
+        && {
+            let mut seen = std::collections::HashSet::new();
+            caps.iter().all(|c| seen.insert(c.clone()))
+        }
+}
+
+fn printable(s: &str) -> bool {
+    s.chars().all(|c| !c.is_control())
+}
+
+/// Bucle Native Messaging: lee frames de stdin y escribe un frame de
+/// respuesta por mensaje en stdout. EOF limpio en un borde de frame
+/// termina con 0; un frame imposible termina con 2 (Chromium reinicia
+/// el anfitrión en la próxima conexión, y la extensión reenvía la
+/// concesión solo si el gesto sigue vigente).
+pub fn run_stdio() -> i32 {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    let mut state = TabHostState::default();
+    loop {
+        let mut header = [0u8; 4];
+        match input.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return 0,
+            Err(_) => return 1,
+        }
+        let len = u32::from_le_bytes(header);
+        if len == 0 || len > MAX_MESSAGE_BYTES {
+            let reply = "{\"type\":\"rejected\",\"reason\":\"invalid-length\"}";
+            if write_frame(&mut output, reply.as_bytes()).is_err() {
+                return 1;
+            }
+            return 2;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if input.read_exact(&mut buf).is_err() {
+            return 1;
+        }
+        let text = match std::str::from_utf8(&buf) {
+            Ok(t) => t,
+            Err(_) => {
+                let reply = state.handle_message("\u{fffd}");
+                if write_frame(&mut output, reply.as_bytes()).is_err() {
+                    return 1;
+                }
+                continue;
+            }
+        };
+        let reply = state.handle_message(text);
+        if write_frame(&mut output, reply.as_bytes()).is_err() {
+            return 1;
+        }
+        if output.flush().is_err() {
+            return 1;
+        }
+    }
+}
+
+fn write_frame<W: Write>(out: &mut W, payload: &[u8]) -> std::io::Result<()> {
+    out.write_all(&(payload.len() as u32).to_le_bytes())?;
+    out.write_all(payload)
+}
+
+/// Lee un frame completo (utilidad simétrica de `write_frame`).
+#[allow(dead_code)]
+pub fn read_frame<R: Read>(input: &mut R) -> std::io::Result<Option<String>> {
+    let mut header = [0u8; 4];
+    match input.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(header) as usize;
+    let mut buf = vec![0u8; len];
+    input.read_exact(&mut buf)?;
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+// ── JSON mínimo (objetos, arrays, strings, números, bool, null) ──
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn as_object(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(o) => Some(o),
+            _ => None,
+        }
+    }
+}
+
+fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn obj_get_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
+    match obj_get(obj, key) {
+        Some(Json::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn obj_get_bool(obj: &[(String, Json)], key: &str) -> Option<bool> {
+    match obj_get(obj, key) {
+        Some(Json::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn obj_get_int(obj: &[(String, Json)], key: &str) -> Option<i64> {
+    match obj_get(obj, key) {
+        Some(Json::Num(n))
+            if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 =>
+        {
+            Some(*n as i64)
+        }
+        _ => None,
+    }
+}
+
+fn obj_get_str_array(obj: &[(String, Json)], key: &str) -> Option<Vec<String>> {
+    match obj_get(obj, key) {
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Str(s) => out.push(s.clone()),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn keys_subset(obj: &[(String, Json)], allowed: &[&str]) -> bool {
+    obj.iter().all(|(k, _)| allowed.contains(&k.as_str()))
+}
+
+pub fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_string_array(items: &[String]) -> String {
+    let parts: Vec<String> = items.iter().map(|s| json_string(s)).collect();
+    format!("[{}]", parts.join(","))
+}
+
+pub fn parse_json(text: &str) -> Result<Json, ()> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let value = parse_value(bytes, &mut pos, 0)?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err(());
+    }
+    Ok(value)
+}
+
+fn skip_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+        *pos += 1;
+    }
+}
+
+fn parse_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<Json, ()> {
+    if depth > 32 {
+        return Err(());
+    }
+    skip_ws(b, pos);
+    match b.get(*pos) {
+        Some(b'{') => {
+            *pos += 1;
+            let mut obj = Vec::new();
+            skip_ws(b, pos);
+            if b.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Ok(Json::Obj(obj));
+            }
+            loop {
+                skip_ws(b, pos);
+                let key = parse_string(b, pos)?;
+                skip_ws(b, pos);
+                if b.get(*pos) != Some(&b':') {
+                    return Err(());
+                }
+                *pos += 1;
+                let value = parse_value(b, pos, depth + 1)?;
+                obj.push((key, value));
+                skip_ws(b, pos);
+                match b.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b'}') => {
+                        *pos += 1;
+                        break;
+                    }
+                    _ => return Err(()),
+                }
+            }
+            Ok(Json::Obj(obj))
+        }
+        Some(b'[') => {
+            *pos += 1;
+            let mut arr = Vec::new();
+            skip_ws(b, pos);
+            if b.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Ok(Json::Arr(arr));
+            }
+            loop {
+                arr.push(parse_value(b, pos, depth + 1)?);
+                skip_ws(b, pos);
+                match b.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b']') => {
+                        *pos += 1;
+                        break;
+                    }
+                    _ => return Err(()),
+                }
+            }
+            Ok(Json::Arr(arr))
+        }
+        Some(b'"') => Ok(Json::Str(parse_string(b, pos)?)),
+        Some(b't') => parse_lit(b, pos, "true", Json::Bool(true)),
+        Some(b'f') => parse_lit(b, pos, "false", Json::Bool(false)),
+        Some(b'n') => parse_lit(b, pos, "null", Json::Null),
+        Some(c) if *c == b'-' || c.is_ascii_digit() => parse_number(b, pos),
+        _ => Err(()),
+    }
+}
+
+fn parse_lit(b: &[u8], pos: &mut usize, lit: &str, value: Json) -> Result<Json, ()> {
+    if b[*pos..].starts_with(lit.as_bytes()) {
+        *pos += lit.len();
+        Ok(value)
+    } else {
+        Err(())
+    }
+}
+
+fn parse_number(b: &[u8], pos: &mut usize) -> Result<Json, ()> {
+    let start = *pos;
+    if b.get(*pos) == Some(&b'-') {
+        *pos += 1;
+    }
+    while *pos < b.len() && b[*pos].is_ascii_digit() {
+        *pos += 1;
+    }
+    if b.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        while *pos < b.len() && b[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+    }
+    if matches!(b.get(*pos), Some(b'e') | Some(b'E')) {
+        *pos += 1;
+        if matches!(b.get(*pos), Some(b'+') | Some(b'-')) {
+            *pos += 1;
+        }
+        while *pos < b.len() && b[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+    }
+    let text = std::str::from_utf8(&b[start..*pos]).map_err(|_| ())?;
+    text.parse::<f64>().map(Json::Num).map_err(|_| ())
+}
+
+fn parse_string(b: &[u8], pos: &mut usize) -> Result<String, ()> {
+    if b.get(*pos) != Some(&b'"') {
+        return Err(());
+    }
+    *pos += 1;
+    let mut out = String::new();
+    loop {
+        let c = *b.get(*pos).ok_or(())?;
+        match c {
+            b'"' => {
+                *pos += 1;
+                return Ok(out);
+            }
+            b'\\' => {
+                *pos += 1;
+                let esc = *b.get(*pos).ok_or(())?;
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let mut code = 0u32;
+                        for _ in 0..4 {
+                            let h = *b.get(*pos).ok_or(())?;
+                            *pos += 1;
+                            let digit = (h as char).to_digit(16).ok_or(())?;
+                            code = code * 16 + digit;
+                        }
+                        // Los surrogates aislados no se aceptan: el
+                        // protocolo solo necesita ASCII y rutas.
+                        if (0xd800..0xe000).contains(&code) {
+                            return Err(());
+                        }
+                        out.push(char::from_u32(code).ok_or(())?);
+                    }
+                    _ => return Err(()),
+                }
+            }
+            0x00..=0x1f => return Err(()),
+            _ => {
+                // Copia un carácter UTF-8 completo.
+                let rest = std::str::from_utf8(&b[*pos..]).map_err(|_| ())?;
+                let ch = rest.chars().next().ok_or(())?;
+                out.push(ch);
+                *pos += ch.len_utf8();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRANT_OK: &str = "{\"type\":\"grant\",\"tabId\":7,\"origin\":\"https://app.example\",\"documentId\":\"doc-1\",\"pathname\":\"/work\",\"capabilities\":[\"route\",\"focus\",\"control\"],\"gesture\":true}";
+
+    fn granted() -> TabHostState {
+        let mut s = TabHostState::default();
+        let reply = s.handle_message(GRANT_OK);
+        assert!(reply.contains("\"granted\""), "reply={reply}");
+        s
+    }
+
+    #[test]
+    fn grant_requires_gesture() {
+        let mut s = TabHostState::default();
+        let no_gesture = GRANT_OK.replace("\"gesture\":true", "\"gesture\":false");
+        let reply = s.handle_message(&no_gesture);
+        assert!(reply.contains("gesture-required"), "reply={reply}");
+        assert!(s.grant().is_none());
+        let missing = GRANT_OK.replace(",\"gesture\":true", "");
+        let reply = s.handle_message(&missing);
+        assert!(reply.contains("gesture-required"), "reply={reply}");
+    }
+
+    #[test]
+    fn grant_rejects_path_in_origin_and_bad_caps() {
+        let mut s = TabHostState::default();
+        let with_path = GRANT_OK.replace("https://app.example", "https://app.example/work");
+        assert!(s.handle_message(&with_path).contains("invalid-origin"));
+        let bad_caps = GRANT_OK.replace(
+            "[\"route\",\"focus\",\"control\"]",
+            "[\"route\",\"network\"]",
+        );
+        assert!(s.handle_message(&bad_caps).contains("invalid-capabilities"));
+        let dup_caps =
+            GRANT_OK.replace("[\"route\",\"focus\",\"control\"]", "[\"route\",\"route\"]");
+        assert!(s.handle_message(&dup_caps).contains("invalid-capabilities"));
+        assert!(s.grant().is_none());
+    }
+
+    #[test]
+    fn second_grant_rejected_while_sharing() {
+        let mut s = granted();
+        let reply = s.handle_message(&GRANT_OK.replace("\"tabId\":7", "\"tabId\":8"));
+        assert!(reply.contains("already-sharing"), "reply={reply}");
+        assert_eq!(s.grant().unwrap().tab_id, 7);
+    }
+
+    #[test]
+    fn change_requires_exact_binding() {
+        let mut s = granted();
+        let ok = "{\"type\":\"change\",\"tabId\":7,\"origin\":\"https://app.example\",\"documentId\":\"doc-1\",\"event\":{\"kind\":\"route\",\"pathname\":\"/next\",\"queryKeys\":[\"id\"]}}";
+        assert!(s.handle_message(ok).contains("\"accepted\""));
+        let other_tab = ok.replace("\"tabId\":7", "\"tabId\":9");
+        assert!(s.handle_message(&other_tab).contains("binding-mismatch"));
+        let other_origin = ok.replace("app.example", "evil.example");
+        assert!(s.handle_message(&other_origin).contains("binding-mismatch"));
+        let other_doc = ok.replace("doc-1", "doc-2");
+        assert!(s.handle_message(&other_doc).contains("binding-mismatch"));
+        assert_eq!(s.accepted(), 1);
+        assert_eq!(s.rejected(), 3);
+    }
+
+    #[test]
+    fn change_rejects_forbidden_keys_and_iframe_frame_id() {
+        let mut s = granted();
+        let with_value = "{\"type\":\"change\",\"tabId\":7,\"origin\":\"https://app.example\",\"documentId\":\"doc-1\",\"event\":{\"kind\":\"control\",\"phase\":\"focus\",\"tag\":\"INPUT\",\"role\":\"\",\"value\":\"SECRET\"}}";
+        assert!(s
+            .handle_message(with_value)
+            .contains("unexpected-event-keys"));
+        let with_body = "{\"type\":\"change\",\"tabId\":7,\"origin\":\"https://app.example\",\"documentId\":\"doc-1\",\"event\":{\"kind\":\"route\",\"pathname\":\"/x\",\"queryKeys\":[],\"body\":\"SECRET\"}}";
+        assert!(s
+            .handle_message(with_body)
+            .contains("unexpected-event-keys"));
+        let iframe = "{\"type\":\"change\",\"tabId\":7,\"origin\":\"https://app.example\",\"documentId\":\"doc-1\",\"frameId\":2,\"event\":{\"kind\":\"focus\",\"focused\":true,\"visibility\":\"visible\"}}";
+        assert!(s.handle_message(iframe).contains("unexpected-keys"));
+        assert_eq!(s.accepted(), 0);
+    }
+
+    #[test]
+    fn query_values_never_accepted_only_keys() {
+        let mut s = granted();
+        let ok = "{\"type\":\"change\",\"tabId\":7,\"origin\":\"https://app.example\",\"documentId\":\"doc-1\",\"event\":{\"kind\":\"route\",\"pathname\":\"/x\",\"queryKeys\":[\"token\"]}}";
+        assert!(s.handle_message(ok).contains("\"accepted\""));
+        // Un supuesto "nombre" con `=valor` no es un nombre: fuera.
+        let with_value = "{\"type\":\"change\",\"tabId\":7,\"origin\":\"https://app.example\",\"documentId\":\"doc-1\",\"event\":{\"kind\":\"route\",\"pathname\":\"/x\",\"queryKeys\":[\"token=SECRET\"]}}";
+        assert!(s.handle_message(with_value).contains("invalid-query-keys"));
+        assert_eq!(s.accepted(), 1);
+    }
+
+    #[test]
+    fn revoke_stops_accepting_changes() {
+        let mut s = granted();
+        let revoke = "{\"type\":\"revoke\",\"tabId\":7,\"reason\":\"user\"}";
+        assert!(s.handle_message(revoke).contains("\"revoked\""));
+        assert!(s.grant().is_none());
+        let change = "{\"type\":\"change\",\"tabId\":7,\"origin\":\"https://app.example\",\"documentId\":\"doc-1\",\"event\":{\"kind\":\"focus\",\"focused\":true,\"visibility\":\"visible\"}}";
+        assert!(s.handle_message(change).contains("no-active-grant"));
+    }
+
+    #[test]
+    fn revoke_from_other_tab_does_not_drop_grant() {
+        let mut s = granted();
+        let revoke = "{\"type\":\"revoke\",\"tabId\":99,\"reason\":\"user\"}";
+        assert!(s.handle_message(revoke).contains("\"revoked\""));
+        assert!(s.grant().is_some());
+    }
+
+    #[test]
+    fn status_without_grant_is_not_sharing() {
+        let mut s = TabHostState::default();
+        let reply = s.handle_message("{\"type\":\"status\"}");
+        assert!(reply.contains("\"sharing\":false"), "reply={reply}");
+    }
+
+    #[test]
+    fn unknown_and_malformed_rejected() {
+        let mut s = TabHostState::default();
+        assert!(s
+            .handle_message("{\"type\":\"explode\"}")
+            .contains("unknown-type"));
+        assert!(s.handle_message("no-json").contains("invalid-json"));
+        assert!(s.handle_message("[1,2]").contains("not-an-object"));
+        assert_eq!(s.rejected(), 3);
+    }
+
+    #[test]
+    fn origin_validation_closed() {
+        assert!(origin_valid("http://127.0.0.1:8080"));
+        assert!(origin_valid("https://app.example"));
+        assert!(!origin_valid("https://app.example/x"));
+        assert!(!origin_valid("https://user@app.example"));
+        assert!(!origin_valid("chrome://extensions"));
+        assert!(!origin_valid("file:///tmp/x"));
+        assert!(!origin_valid("https://"));
+    }
+}
