@@ -39,6 +39,7 @@ mod process;
 mod protocol;
 mod pty;
 mod remote;
+mod repetition;
 mod screen;
 mod serve;
 mod shoulder;
