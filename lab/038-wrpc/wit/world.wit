@@ -1,0 +1,18 @@
+// BEG-038 — Mundos envolventes del laboratorio.
+//
+// Mismo patrón que los ejemplos oficiales de wRPC
+// (`examples/rust/hello-tcp-*`): el contrato vive en el paquete
+// `begira-lab:analyzer` (wit/analyzer/) y estos mundos lo incluyen
+// para que la macro `wrpc::generate!` produzca rutas de módulo
+// estables (`begira_lab::analyzer::types`, `::rules`) en cliente y
+// servidor.
+
+package begira-lab:lab038;
+
+world client {
+    include begira-lab:analyzer/client@0.1.0;
+}
+
+world server {
+    include begira-lab:analyzer/server@0.1.0;
+}
