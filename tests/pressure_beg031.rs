@@ -226,3 +226,30 @@ fn reposo_corto_cero_modelo_cero_entregas_y_tick_en_silencio() {
     assert_eq!(json_u64(&antes, "delivered_bytes").unwrap_or(99), 0);
     stop(&socket, &mut serve);
 }
+
+#[test]
+fn lectura_limpia_declara_actualizada_y_sin_vuelo() {
+    // BEG-047 (lectura limpia de comparación): sin barrera ni
+    // pérdida, la vista servida coincide con la salida y la marca
+    // la declara actualizada, sin nada en vuelo ni continuidad rota.
+    let socket = test_socket("limpia047");
+    let mut serve = spawn_serve_pty(&socket, "echo MARCA-LIMPIA-047; sleep 20");
+    wait_socket(&socket);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut vista = String::new();
+    while Instant::now() < deadline {
+        let (_, pantalla) = http(&socket, "GET", "/screen");
+        if pantalla.contains("MARCA-LIMPIA-047") && pantalla.contains("\"up_to_date\":true") {
+            vista = pantalla;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(vista.contains("MARCA-LIMPIA-047"), "vista limpia: {vista}");
+    assert!(vista.contains("\"up_to_date\":true"), "actualizada: {vista}");
+    assert!(vista.contains("\"continuity_broken\":false"), "sin pérdida: {vista}");
+    assert!(vista.contains("\"pending_apply\":0"), "nada por aplicar: {vista}");
+    let (_, resumen) = http(&socket, "GET", "/pressure");
+    assert!(resumen.contains("\"in_flight\":0"), "sin vuelo: {resumen}");
+    stop(&socket, &mut serve);
+}
