@@ -1,0 +1,32 @@
+Sonda BEG-019: exportación real de NextDraw NO obtenible en este
+entorno (2026-12-17). Sin binario de Chrome/Chromium no se puede
+conducir la app ni rasterizar un SVG real; el doble de las
+muestras SVG/PNG se construye solo desde la forma pública del
+contrato de exportación y va etiquetado como doble en código y en
+corrida-export-doble.txt. Nunca se presenta como exportación real.
+
+Ausencia probada:
+google-chrome: SIN BINARIO
+google-chrome-stable: SIN BINARIO
+chromium: SIN BINARIO
+chromium-browser: SIN BINARIO
+playwright chromium exe: /home/rubentxu/.cache/ms-playwright/chromium-1259/chrome-linux64/chrome existe: False
+sin cache de playwright
+
+Forma pública del contrato de exportación encontrada en NextDraw
+(solo lectura, client/export.mjs):
+- svgTextFor(session, options) (línea 59): pide a la sesión
+  exportSvg(penJson, ids, background, asksJson) una vez; las
+  opciones/export asks (ids, background, padding, scale,
+  darkFilter, embedScene) viajan en ese único cruce.
+- svgSizeOf(svg) (línea 121): el tamaño intrínseco se lee de los
+  atributos width/height de la raíz <svg> del documento acabado.
+- rasterOf (línea 309): el PNG rasteriza ese mismo SVG (Image +
+  canvas); con ids el tamaño es el declarado por el SVG y sin ids
+  es el lienzo por la resolución elegida ∈ {1,2,3} (línea 319);
+  las fuentes se incrustan antes si pueden leerse (embedFonts).
+
+El doble de corrida-export-doble.txt ejecuta ese export.mjs real
+con la sesión-kernel sustituida: verifica el cruce único
+(pen+ids+asks), svgSizeOf y la derivación del tamaño del canvas
+PNG. El kernel y el Blob PNG siguen siendo dobles etiquetados.

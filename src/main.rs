@@ -39,6 +39,7 @@ mod otlp;
 mod pipelinek;
 mod process;
 mod protocol;
+mod representation;
 mod pty;
 mod remote;
 mod screen;
@@ -379,6 +380,20 @@ fn print_help() {
          \x20                                coincida y marca revisiones caducadas.\n\
          \x20                                Sin puente: diagnose declara qué falta\n\
          \x20                                y el recorrido humano sigue disponible.\n\
+         \x20                                `compare` (BEG-019): coteja el\n\
+         \x20                                mismo texto vinculado entre\n\
+         \x20                                pantalla, SVG y PNG desde\n\
+         \x20                                muestras ya disponibles (JSON\n\
+         \x20                                por stdin o --file) y acota la\n\
+         \x20                                etapa del recorte sin adivinar:\n\
+         \x20                                estilo-sin-aplicar,\n\
+         \x20                                desviacion-de-pantalla,\n\
+         \x20                                recorte-exclusivo-png o\n\
+         \x20                                comparacion-invalida (pide una\n\
+         \x20                                muestra equivalente). Nunca\n\
+         \x20                                exporta: la muestra exportada\n\
+         \x20                                solo vale desde una copia\n\
+         \x20                                autorizada.\n\
          \n\
          begira acp --prompt TEXTO [--cwd DIR] [--socket RUTA]\n\
          \x20                                [--with-mcp-context]\n\
@@ -806,7 +821,8 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
     use std::io::Read as _;
     let usage = "uso: begira nextdraw resolve --container ID --instance I --document D \
                  --source S --revision R --view V  (lecturas JSONL por stdin)\n\
-                 uso: begira nextdraw diagnose";
+                 uso: begira nextdraw diagnose\n\
+                 uso: begira nextdraw compare [--file FICHERO]  (muestras JSON por stdin o fichero, BEG-019)";
     let mut container: Option<String> = None;
     let mut instance_raw: Option<String> = None;
     let mut document: Option<String> = None;
@@ -814,11 +830,22 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
     let mut revision: Option<String> = None;
     let mut view: Option<String> = None;
     let mut diagnose = false;
+    let mut compare = false;
+    let mut compare_file: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "resolve" => {}
             "diagnose" => diagnose = true,
+            "compare" => compare = true,
+            "--file" if compare => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("begira nextdraw: --file necesita un valor\n{usage}");
+                    return 2;
+                };
+                compare_file = Some(v.clone());
+            }
             "--container" | "--instance" | "--document" | "--source" | "--revision"
             | "--view" => {
                 let flag = args[i].clone();
@@ -842,6 +869,45 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
             }
         }
         i += 1;
+    }
+    if compare {
+        // BEG-019: solo consume muestras ya disponibles (stdin o
+        // --file). No abre el puente ni exporta nada: la comparación
+        // es pura y las exportaciones adicionales, si existen, las
+        // hizo la copia autorizada antes de entregar la muestra.
+        let input = match &compare_file {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(_) => {
+                    eprintln!("begira nextdraw: no se pudo leer el fichero de muestras");
+                    return 2;
+                }
+            },
+            None => {
+                let mut t = String::new();
+                if std::io::stdin().read_to_string(&mut t).is_err() {
+                    eprintln!("begira nextdraw: no se pudo leer las muestras de stdin");
+                    return 2;
+                }
+                t
+            }
+        };
+        return match representation::parse_input(&input) {
+            Ok((request, samples, dropped)) => {
+                let mut report = representation::compare(&request, &samples);
+                report.dropped_fields = dropped;
+                let clean = report.is_clean_equivalence();
+                println!("{}", report.render_json());
+                if clean { 0 } else { 1 }
+            }
+            Err(reason) => {
+                println!(
+                    "{{\"state\":\"error\",\"kind\":\"invalid_input\",\"reason\":{}}}",
+                    crate::tabhost::json_string(&reason)
+                );
+                1
+            }
+        };
     }
     if diagnose {
         let outcome = nextdraw::Resolution::NoBridge {

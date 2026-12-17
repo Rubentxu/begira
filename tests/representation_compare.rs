@@ -1,0 +1,376 @@
+//! Integración BEG-019: `begira nextdraw compare` acota en qué
+//! etapa (pantalla, SVG, PNG) se corta el texto vinculado sin
+//! adivinar la causa, cotejando estilo, medida y caja con fuente,
+//! zoom, escala, revisión y destino equivalentes.
+//!
+//! La exportación real de NextDraw no es obtenible en este entorno
+//! (sin binario de Chrome disponible para conducir la app; sonda en
+//! `tests/fixtures/beg-019/sonda-exportacion.txt`): las muestras
+//! SVG/PNG de estos tests son un doble fiel construido desde la
+//! forma pública del contrato de exportación (`svgTextFor` pide
+//! `session.exportSvg(penJson, ids, background, asks)` y el PNG
+//! rasteriza ese SVG a un tamaño derivado de `svgSizeOf`/resolución
+//! en `client/export.mjs`), etiquetado como doble en la sonda y en
+//! la corrida del exportador. Nunca se presenta como exportación
+//! real. La comparación, además, no exporta: consume muestras ya
+//! disponibles y las exportadas solo valen desde una copia
+//! autorizada (AC#3).
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_begira"))
+}
+
+const STAMP: &str = r#"{"instance":"inst-a","document":"doc-a","source":"webmcp-doc-a","revision":"7","view":"100%"}"#;
+const STAMP_REV8: &str = r#"{"instance":"inst-a","document":"doc-a","source":"webmcp-doc-a","revision":"8","view":"100%"}"#;
+const STYLE: &str = r#"{"font_family":"Excalifont","font_size_milli":20000,"font_weight":400}"#;
+const STYLE_SMALL: &str =
+    r#"{"font_family":"Excalifont","font_size_milli":16000,"font_weight":400}"#;
+
+#[allow(clippy::too_many_arguments)]
+fn sample(
+    stage: &str,
+    origin: &str,
+    font: &str,
+    scale: u32,
+    measured_w: u64,
+    box_w: u64,
+    applied_size_small: bool,
+    stamp: &str,
+) -> String {
+    let applied = if applied_size_small {
+        STYLE_SMALL
+    } else {
+        STYLE
+    };
+    format!(
+        "{{\"stage\":\"{stage}\",\"stamp\":{stamp},\"container_id\":\"box-1\",\"text_id\":\"txt-1\",\"font_family\":\"{font}\",\"zoom_permille\":1000,\"scale_permille\":{scale},\"destination\":\"copia-beg-019\",\"declared_style\":{STYLE},\"applied_style\":{applied},\"measured\":{{\"width_milli\":{measured_w},\"units\":\"px\",\"scale_permille\":{scale}}},\"box\":{{\"width_milli\":{box_w},\"units\":\"px\",\"scale_permille\":{scale}}},\"origin\":{origin}}}"
+    )
+}
+
+fn doc(samples: &[String]) -> String {
+    format!(
+        "{{\"request\":{{\"container_id\":\"box-1\",\"text_id\":\"txt-1\",\"declared_style\":{STYLE},\"stamp\":{STAMP},\"font_family\":\"Excalifont\",\"zoom_permille\":1000,\"scale_permille\":1000,\"destination\":\"copia-beg-019\"}},\"samples\":[{}]}}",
+        samples.join(",")
+    )
+}
+
+const AVAILABLE: &str = r#""already-available""#;
+const COPY: &str = r#"{"authorized-copy":"copia-beg-019"}"#;
+const LIVE: &str = r#""live-document-export""#;
+
+/// Escena base sana: medida 90000 < caja 120000 en las tres etapas.
+fn base() -> Vec<String> {
+    vec![
+        sample(
+            "screen",
+            AVAILABLE,
+            "Excalifont",
+            1000,
+            90000,
+            120000,
+            false,
+            STAMP,
+        ),
+        sample("svg", COPY, "Excalifont", 1000, 90000, 120000, false, STAMP),
+        sample("png", COPY, "Excalifont", 1000, 90000, 120000, false, STAMP),
+    ]
+}
+
+fn compare(input: &str) -> Output {
+    let mut child = Command::new(bin())
+        .args(["nextdraw", "compare"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("lanzar begira nextdraw compare");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("escribir muestras");
+    child.wait_with_output().expect("esperar salida")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn equivalentes_en_las_tres_etapas_sin_recorte() {
+    let out = compare(&doc(&base()));
+    let text = stdout(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains(r#""verdict":"equivalente-sin-recorte""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""new_exports":0"#), "{text}");
+    assert!(text.contains(r#""font":true"#), "{text}");
+    assert!(text.contains(r#""revision":true"#), "{text}");
+    // Medidas cotejadas citadas por etapa (estilo, medida y caja).
+    assert!(text.contains(r#""stage":"svg""#), "{text}");
+    assert!(text.contains(r#""width_milli":90000"#), "{text}");
+    assert!(text.contains(r#""width_milli":120000"#), "{text}");
+    assert!(text.contains(r#""clipped":false"#), "{text}");
+}
+
+#[test]
+fn escala_incompatible_invalida_sin_acotar_causa() {
+    let mut s = base();
+    s[2] = sample("png", COPY, "Excalifont", 2000, 90000, 120000, false, STAMP);
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(r#""verdict":"comparacion-invalida""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""causa_acotada":false"#), "{text}");
+    assert!(text.contains(r#""stage":null"#), "{text}");
+    assert!(text.contains("scale_incompatible:png"), "{text}");
+    assert!(text.contains(r#""scale":false"#), "{text}");
+    assert!(text.contains("muestra equivalente"), "{text}");
+}
+
+#[test]
+fn fuente_distinta_invalida_sin_acotar_causa() {
+    let mut s = base();
+    s[1] = sample("svg", COPY, "Virgil", 1000, 90000, 120000, false, STAMP);
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(r#""verdict":"comparacion-invalida""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""causa_acotada":false"#), "{text}");
+    assert!(text.contains("font_mismatch:svg"), "{text}");
+    assert!(text.contains(r#""font":false"#), "{text}");
+}
+
+#[test]
+fn revision_distinta_invalida_la_comparacion() {
+    let mut s = base();
+    s[2] = sample(
+        "png",
+        COPY,
+        "Excalifont",
+        1000,
+        90000,
+        120000,
+        false,
+        STAMP_REV8,
+    );
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(r#""verdict":"comparacion-invalida""#),
+        "{text}"
+    );
+    assert!(text.contains("revision_mismatch:png"), "{text}");
+    assert!(text.contains(r#""revision":false"#), "{text}");
+}
+
+#[test]
+fn zoom_distinto_invalida_la_comparacion() {
+    let full = doc(&base());
+    let at = full.find(r#""stage":"png""#).expect("etapa png");
+    let input = format!(
+        "{}{}",
+        &full[..at],
+        full[at..].replacen(r#""zoom_permille":1000"#, r#""zoom_permille":1500"#, 1)
+    );
+    let out = compare(&input);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""verdict":"comparacion-invalida""#), "{text}");
+    assert!(text.contains("zoom_mismatch:png"), "{text}");
+    assert!(text.contains(r#""zoom":false"#), "{text}");
+}
+
+#[test]
+fn bien_en_svg_y_cortado_solo_en_png_es_recorte_exclusivo_png() {
+    // Control de recorte de la escena mínima: caja PNG de 60000
+    // frente a medida 90000, con pantalla y SVG sanos e iguales.
+    let mut s = base();
+    s[2] = sample("png", COPY, "Excalifont", 1000, 90000, 60000, false, STAMP);
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(r#""verdict":"recorte-exclusivo-png""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""stage":"png""#), "{text}");
+    assert!(text.contains(r#""width_milli":60000"#), "{text}");
+    assert!(text.contains(r#""clipped":true"#), "{text}");
+    assert!(text.contains(r#""clipped":false"#), "{text}");
+}
+
+#[test]
+fn estilo_declarado_no_aplicado_en_pantalla_es_estilo_sin_aplicar() {
+    let mut s = base();
+    s[0] = sample(
+        "screen",
+        AVAILABLE,
+        "Excalifont",
+        1000,
+        90000,
+        120000,
+        true,
+        STAMP,
+    );
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""verdict":"estilo-sin-aplicar""#), "{text}");
+    assert!(text.contains(r#""stage":"screen""#), "{text}");
+    assert!(text.contains(r#""style_matches_declared":false"#), "{text}");
+    assert!(text.contains(r#""font_size_milli":16000"#), "{text}");
+}
+
+#[test]
+fn desviacion_solo_en_pantalla_es_desviacion_de_pantalla() {
+    // Estilos correctos en las tres etapas; la medida en pantalla
+    // ya difiere de la de referencia (SVG) antes de exportar.
+    let mut s = base();
+    s[0] = sample(
+        "screen",
+        AVAILABLE,
+        "Excalifont",
+        1000,
+        60000,
+        120000,
+        false,
+        STAMP,
+    );
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(r#""verdict":"desviacion-de-pantalla""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""stage":"screen""#), "{text}");
+    assert!(text.contains(r#""width_milli":60000"#), "{text}");
+}
+
+#[test]
+fn comparar_sobre_la_sesion_viva_no_dispara_exportaciones() {
+    // Todas las muestras ya disponibles en sesión: la comparación
+    // las consume y declara new_exports=0 en cada corrida.
+    let live = vec![
+        sample(
+            "screen",
+            AVAILABLE,
+            "Excalifont",
+            1000,
+            90000,
+            120000,
+            false,
+            STAMP,
+        ),
+        sample(
+            "svg",
+            AVAILABLE,
+            "Excalifont",
+            1000,
+            90000,
+            120000,
+            false,
+            STAMP,
+        ),
+        sample(
+            "png",
+            AVAILABLE,
+            "Excalifont",
+            1000,
+            90000,
+            120000,
+            false,
+            STAMP,
+        ),
+    ];
+    for _ in 0..2 {
+        let out = compare(&doc(&live));
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(
+            text.contains(r#""verdict":"equivalente-sin-recorte""#),
+            "{text}"
+        );
+        assert!(text.contains(r#""new_exports":0"#), "{text}");
+    }
+    // Una muestra exportada desde el documento vivo no vale: se
+    // invalida y se pide la equivalente desde la copia autorizada.
+    let mut s = base();
+    s[2] = sample("png", LIVE, "Excalifont", 1000, 90000, 120000, false, STAMP);
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(r#""verdict":"comparacion-invalida""#),
+        "{text}"
+    );
+    assert!(text.contains("export_from_live_document:png"), "{text}");
+    assert!(text.contains("copia autorizada"), "{text}");
+}
+
+#[test]
+fn falta_una_etapa_pide_muestra_equivalente() {
+    let mut s = base();
+    s.pop();
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(r#""verdict":"comparacion-invalida""#),
+        "{text}"
+    );
+    assert!(text.contains("missing_stage:png"), "{text}");
+    assert!(text.contains("muestra equivalente"), "{text}");
+}
+
+#[test]
+fn entrada_ilegible_es_error_declarado() {
+    let out = compare("{not json");
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""kind":"invalid_input""#), "{text}");
+}
+
+#[test]
+fn la_escena_minima_y_las_muestras_equivalentes_son_consumibles() {
+    // La escena versionada nombra contenedor, texto vinculado y
+    // controles; el fichero de muestras se consume con --file.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let scene = std::fs::read_to_string(root.join("tests/fixtures/beg-019/escena-minima.json"))
+        .expect("leer escena mínima");
+    assert!(scene.contains("\"boundText\": \"txt-1\""), "{scene}");
+    assert!(scene.contains("\"centrado\""), "{scene}");
+    assert!(scene.contains("\"recorte\""), "{scene}");
+    let samples_path = root.join("tests/fixtures/beg-019/muestras-equivalentes.json");
+    let out = Command::new(bin())
+        .args(["nextdraw", "compare", "--file"])
+        .arg(&samples_path)
+        .output()
+        .expect("lanzar compare --file");
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(r#""verdict":"equivalente-sin-recorte""#),
+        "{text}"
+    );
+}

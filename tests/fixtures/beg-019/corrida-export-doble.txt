@@ -1,0 +1,8 @@
+DOBLE FIEL BEG-019: kernel sustituido, export.mjs real de NextDraw
+asks al kernel: {"scale":1} ids: ["box-1","txt-1"]
+pen keys: lineWidth,hatchSpacing,hatchSlant,dashSolid,dashDashed,dashDotted
+svg: <svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 10 120 80"><text x="10" y="40" font-family="Excalifont" font-size="20">Hola, texto vinculado</text></svg>
+svgSizeOf: {"width":120,"height":80}
+canvas PNG (caso ids, tamaño del SVG): [120,80]
+canvas PNG (caso escena completa x2): [1600,1200]
+NOTA: el PNG aquí es un Blob doble; no hay rasterización real ni exportación real de NextDraw.

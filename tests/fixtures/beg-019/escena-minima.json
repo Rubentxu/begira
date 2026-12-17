@@ -1,0 +1,51 @@
+{
+  "scene_id": "beg019-escena-minima",
+  "description": "Escena mínima versionada de BEG-019: un contenedor con su texto vinculado y los controles que permiten provocar cada clase de veredicto sin tocar el documento vivo de nadie. Las muestras de comparación se consumen ya disponibles; las exportaciones de las muestras SVG/PNG proceden de la copia autorizada copia-beg-019 (doble fiel etiquetado: ver sonda-exportacion.txt), nunca de una exportación disparada por la comparación.",
+  "container": {
+    "id": "box-1",
+    "kind": "rectangle",
+    "bounds": {"x": 10, "y": 20, "width_milli_px": 120000, "height_milli_px": 80000},
+    "bindings": {"boundText": "txt-1"}
+  },
+  "bound_text": {
+    "id": "txt-1",
+    "kind": "text",
+    "container": "box-1",
+    "label": {"text": "Hola, texto vinculado", "source": "text"},
+    "declared_style": {"font_family": "Excalifont", "font_size_milli": 20000, "font_weight": 400},
+    "measured": {"width_milli": 90000, "units": "px", "scale_permille": 1000}
+  },
+  "controls": {
+    "centrado": {
+      "campo": "text_align",
+      "valores": ["left", "center", "right"],
+      "efecto": "Control de centrado del texto dentro de la caja. En la escena mínima queda fijado en center; moverlo cambia la caja ocupada y es una de las palancas para provocar una desviación solo en pantalla."
+    },
+    "recorte": {
+      "campo": "box_width_milli + overflow",
+      "valores": {"box_width_milli": [60000, 90000, 120000], "overflow": ["visible", "hidden"]},
+      "efecto": "Control de recorte: ancho de caja disponible y si el desborde se recorta. Con 120000 y overflow hidden el texto de 90000 cabe (equivalente-sin-recorte); con una caja menor que la medida en una sola etapa se provoca el recorte de esa etapa."
+    },
+    "escala": {
+      "campo": "scale_permille",
+      "valores": [1000, 2000],
+      "efecto": "Escala incompatible: declarar 2000 en PNG frente a 1000 en el resto invalida la comparación y pide una muestra equivalente, sin acotar causa."
+    },
+    "fuente": {
+      "campo": "font_family",
+      "efecto": "Fuente distinta en una etapa invalida la comparación igual que la escala."
+    },
+    "estilo_aplicado": {
+      "campo": "applied_style",
+      "efecto": "Declarar un estilo y aplicar otro en una etapa (p. ej. tamaño 16000 en pantalla frente a 20000 declarados) se clasifica estilo-sin-aplicar en esa etapa."
+    }
+  },
+  "cases": {
+    "equivalente": "Las tres etapas con estilo declarado=aplicado, medida 90000 y caja 120000 (px, escala 1000), misma fuente/zoom/escala/revisión/destino: veredicto equivalente-sin-recorte (muestras-equivalentes.json).",
+    "escala_incompatible": "scale_permille 2000 solo en PNG: comparacion-invalida, sin causa acotada.",
+    "fuente_distinta": "font_family distinta solo en SVG: comparacion-invalida, sin causa acotada.",
+    "recorte_exclusivo_png": "Pantalla y SVG con caja 120000 (sin recorte) y PNG con caja 60000 frente a medida 90000: recorte-exclusivo-png.",
+    "estilo_sin_aplicar": "applied_style 16000 en pantalla frente a 20000 declarados: estilo-sin-aplicar en screen.",
+    "desviacion_de_pantalla": "Estilos aplicados correctos, pero la medida en pantalla (60000) ya difiere de la de SVG (90000): desviacion-de-pantalla."
+  }
+}
