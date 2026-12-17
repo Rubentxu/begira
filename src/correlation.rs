@@ -55,10 +55,15 @@
 //!
 //! Límites declarados: la correlación vive en memoria mientras viva
 //! el supervisor (como la ventana de evidencia; nada toca disco) y
-//! retiene todos los hechos (no rota: conservar sin atribuir es el
-//! contrato). Los identificadores viajan en la query sin
-//! percent-decoding, como el resto del protocolo: no deben contener
-//! `&` (el productor de prueba los restringe a `[A-Za-z0-9._-]`).
+//! retiene con cotas (`MAX_*` abajo); los descartes se cuentan en
+//! `dropped_*`. El detalle por operación rota al llenar su cota,
+//! pero la rotación nunca expulsa el último hecho retenido de una
+//! clase ya vista (BEG-040): el conjunto de clases retenido es
+//! siempre el conjunto recibido, así que el veredicto y sus
+//! razones no dependen de cuántos hechos hayan rotado. Los
+//! identificadores viajan en la query sin percent-decoding, como
+//! el resto del protocolo: no deben contener `&` (el productor de
+//! prueba los restringe a `[A-Za-z0-9._-]`).
 
 // La superficie completa (productor y correlador) la ejercitan
 // `serve`, el subcomando `ext-producer` y los tests; parte de ella
@@ -255,7 +260,9 @@ pub struct DomainFactRecord {
     pub arrival: u64,
 }
 
-/// Vista de una operación con su estado derivado y todos sus hechos.
+/// Vista de una operación con su estado derivado y sus hechos
+/// retenidos (acotados por `MAX_FACTS_PER_OPERATION`; ver la nota
+/// de rotación en el módulo: el veredicto no rota con el detalle).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationView {
     pub instance: InstanceId,
@@ -639,10 +646,20 @@ impl Correlator {
         }
         let facts = self.operations.entry(key).or_default();
         facts.push(DomainFactRecord { kind, arrival });
-        if facts.len() > MAX_FACTS_PER_OPERATION {
-            let excess = facts.len() - MAX_FACTS_PER_OPERATION;
-            facts.drain(..excess);
-            self.dropped_facts += excess as u64;
+        // Rotación del detalle sin perder el veredicto (BEG-040):
+        // al exceder la cota se expulsa el hecho más antiguo que
+        // tenga un duplicado de su clase entre los retenidos, y
+        // nunca el último representante de una clase ya vista.
+        // Así el conjunto de clases retenido (del que deriva el
+        // estado) es siempre el recibido: una confirmación antigua
+        // no desaparece por acumulación de rechazos ni viceversa.
+        // Con tres clases y la cota llena siempre hay duplicado;
+        // el `unwrap_or(0)` es solo defensa ante una futura clase.
+        while facts.len() > MAX_FACTS_PER_OPERATION {
+            let count_of = |kind: DomainKind| facts.iter().filter(|f| f.kind == kind).count();
+            let victim = facts.iter().position(|f| count_of(f.kind) > 1).unwrap_or(0);
+            facts.remove(victim);
+            self.dropped_facts += 1;
         }
         self.view_of(&instance, &operation)
             .expect("la operación acaba de registrarse")
@@ -1425,5 +1442,174 @@ mod tests {
         let json = c.render_snapshot_json();
         assert!(json.contains("\"dropped_operations\":3976"), "json={json}");
         assert!(json.contains("\"dropped_unattributed\":1976"), "json={json}");
+    }
+
+    fn feed_many(c: &mut Correlator, i: &str, o: &str, kind: DomainKind, n: usize) {
+        for _ in 0..n {
+            feed(c, i, o, kind);
+        }
+    }
+
+    #[test]
+    fn rotation_keeps_old_confirmation_conflicting_at_65() {
+        // AC#1 (BEG-040): confirmación antigua + 64 rechazos = 65
+        // hechos. La rotación del detalle no puede borrar la
+        // contradicción ya establecida.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        feed_many(&mut c, "ext-1", "op-1", DomainKind::Rejected, 64);
+        let view = c.operation(&inst("ext-1"), &op("op-1")).unwrap();
+        assert_eq!(view.state, OperationState::Conflict);
+        assert_eq!(view.conflict_reasons, vec!["confirmation_and_rejection"]);
+        assert!(view.has_confirmation() && view.has_rejection());
+        assert!(view.facts.len() <= MAX_FACTS_PER_OPERATION);
+        assert_eq!(c.dropped_counts().1, 1);
+        // Muy por encima de la cota el invariante se mantiene: el
+        // detalle sigue acotado y el conflicto no rota.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        feed_many(&mut c, "ext-1", "op-1", DomainKind::Rejected, 199);
+        let view = c.operation(&inst("ext-1"), &op("op-1")).unwrap();
+        assert_eq!(view.state, OperationState::Conflict);
+        assert_eq!(view.conflict_reasons, vec!["confirmation_and_rejection"]);
+        assert_eq!(view.facts.len(), MAX_FACTS_PER_OPERATION);
+        assert_eq!(c.dropped_counts().1, 136);
+    }
+
+    #[test]
+    fn rotation_verdict_is_order_invariant_at_63_64_65() {
+        // AC#2 + DoD: permutar 63/64/65 y la posición de la
+        // confirmación no cambia el veredicto ni las razones; el
+        // contador de descartes refleja la rotación.
+        for total in [63usize, 64, 65] {
+            let expected_dropped = total.saturating_sub(MAX_FACTS_PER_OPERATION) as u64;
+            for conf_at in [0usize, total / 2, total - 1] {
+                let mut c = Correlator::new();
+                for idx in 0..total {
+                    let kind = if idx == conf_at {
+                        DomainKind::Confirmed
+                    } else {
+                        DomainKind::Rejected
+                    };
+                    feed(&mut c, "ext-1", "op-1", kind);
+                }
+                let view = c.operation(&inst("ext-1"), &op("op-1")).unwrap();
+                assert_eq!(
+                    view.state,
+                    OperationState::Conflict,
+                    "total={total} conf_at={conf_at}"
+                );
+                assert_eq!(
+                    view.conflict_reasons,
+                    vec!["confirmation_and_rejection"],
+                    "total={total} conf_at={conf_at}"
+                );
+                assert!(view.has_confirmation() && view.has_rejection());
+                assert_eq!(
+                    view.facts.len(),
+                    total.min(MAX_FACTS_PER_OPERATION),
+                    "total={total} conf_at={conf_at}"
+                );
+                assert_eq!(c.dropped_counts().1, expected_dropped, "total={total}");
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_with_acceptance_and_both_reasons_at_65() {
+        // DoD caso aceptado: aceptación antigua + 64 rechazos sigue
+        // siendo visible_acceptance_and_rejection.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-acc", DomainKind::Accepted);
+        feed_many(&mut c, "ext-1", "op-acc", DomainKind::Rejected, 64);
+        let view = c.operation(&inst("ext-1"), &op("op-acc")).unwrap();
+        assert_eq!(view.state, OperationState::Conflict);
+        assert_eq!(
+            view.conflict_reasons,
+            vec!["visible_acceptance_and_rejection"]
+        );
+        assert!(view.has_acceptance() && view.has_rejection());
+        assert_eq!(view.facts.len(), MAX_FACTS_PER_OPERATION);
+        // Las dos razones juntas sobreviven en cualquier orden.
+        for order in [
+            vec![DomainKind::Accepted, DomainKind::Confirmed],
+            vec![DomainKind::Confirmed, DomainKind::Accepted],
+            vec![
+                DomainKind::Rejected,
+                DomainKind::Confirmed,
+                DomainKind::Accepted,
+            ],
+        ] {
+            let mut c = Correlator::new();
+            let head = order.len();
+            for kind in &order {
+                feed(&mut c, "ext-1", "op-both", *kind);
+            }
+            // Rellena con rechazos hasta 65 hechos en total: sin
+            // rechazo no hay contradicción que conservar.
+            let filler = DomainKind::Rejected;
+            feed_many(&mut c, "ext-1", "op-both", filler, 65 - head);
+            let view = c.operation(&inst("ext-1"), &op("op-both")).unwrap();
+            assert_eq!(view.state, OperationState::Conflict, "order={order:?}");
+            assert_eq!(
+                view.conflict_reasons,
+                vec![
+                    "confirmation_and_rejection",
+                    "visible_acceptance_and_rejection"
+                ],
+                "order={order:?}"
+            );
+            assert_eq!(view.facts.len(), MAX_FACTS_PER_OPERATION);
+            assert_eq!(c.dropped_counts().1, 1);
+        }
+    }
+
+    #[test]
+    fn rotation_without_contradiction_makes_no_false_conflict() {
+        // DoD control sin contradicción: 65 hechos de una sola
+        // clase conservan su veredicto simple, sin conflicto.
+        for (kind, expected) in [
+            (DomainKind::Rejected, OperationState::Rejected),
+            (DomainKind::Confirmed, OperationState::Confirmed),
+            (DomainKind::Accepted, OperationState::Pending),
+        ] {
+            let mut c = Correlator::new();
+            feed_many(&mut c, "ext-1", "op-ctl", kind, 65);
+            let view = c.operation(&inst("ext-1"), &op("op-ctl")).unwrap();
+            assert_eq!(view.state, expected, "kind={kind:?}");
+            assert!(view.conflict_reasons.is_empty(), "kind={kind:?}");
+            assert_eq!(view.facts.len(), MAX_FACTS_PER_OPERATION);
+            assert_eq!(c.dropped_counts().1, 1);
+        }
+        // Confirmado sin rechazo tras rotar: sigue confirmado.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-ok", DomainKind::Accepted);
+        feed_many(&mut c, "ext-1", "op-ok", DomainKind::Confirmed, 64);
+        let view = c.operation(&inst("ext-1"), &op("op-ok")).unwrap();
+        assert_eq!(view.state, OperationState::Confirmed);
+        assert!(view.conflict_reasons.is_empty());
+    }
+
+    #[test]
+    fn rotation_keeps_homonym_other_instance_independent() {
+        // AC#3: el detalle conserva su límite y el mismo ID de
+        // operación en otra instancia sigue independiente.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        feed_many(&mut c, "ext-1", "op-1", DomainKind::Rejected, 64);
+        let other = feed(&mut c, "ext-2", "op-1", DomainKind::Rejected);
+        assert_eq!(other.state, OperationState::Rejected);
+        assert!(other.conflict_reasons.is_empty());
+        assert_eq!(other.facts.len(), 1);
+        let view = c.operation(&inst("ext-1"), &op("op-1")).unwrap();
+        assert_eq!(view.state, OperationState::Conflict);
+        assert_eq!(view.facts.len(), MAX_FACTS_PER_OPERATION);
+        let other = c.operation(&inst("ext-2"), &op("op-1")).unwrap();
+        assert_eq!(other.state, OperationState::Rejected);
+        assert_eq!(c.dropped_counts().1, 1);
+        // La instantánea declara el descarte y el conflicto.
+        let json = c.render_snapshot_json();
+        assert!(json.contains("\"dropped_facts\":1"), "json={json}");
+        assert!(json.contains("\"state\":\"conflict\""), "json={json}");
     }
 }
