@@ -53,12 +53,23 @@
 //! última edición. Sin recibo coincidente el resultado queda
 //! **sin confirmar**: no hay concepto de éxito por espera agotada.
 //!
+//! Revisión del productor (BEG-044): la que acredita un recibo
+//! guardado es la conservada al confirmarse —en `onDelta` o en el
+//! momento del argumento confirmado de `onChange`—, jamás la que
+//! la pantalla muestra al empaquetar el recibo después. Un recibo
+//! del productor en la revisión 1 con la pantalla ya en la 2 solo
+//! confirma la 1 y declara la 2 pendiente (`confirmada_parcial`);
+//! sin ese sello de revisión el veredicto es falta de evidencia
+//! (`sin_sello`), nunca guardado, aunque el sello empaquetado
+//! coincida con la esperada. El informe conserva siempre la
+//! revisión del productor confirmada y la pendiente.
+//!
 //! Procedencia de cada recibo, como en BEG-035: la escucha
 //! autorizada del anfitrión que consintió el canal, o el doble
 //! fiel de las pruebas construido desde la forma pública real
 //! (`onChange` tras escribir), etiquetado como tal.
 
-use crate::nextdraw::Stamp;
+use crate::nextdraw::{valid_revision, Stamp};
 use crate::representation;
 use crate::tabhost::{json_string, parse_json, Json};
 
@@ -116,18 +127,35 @@ fn classify(raw: Option<&str>) -> ReceiptKind {
 
 /// Un recibo ya escuchado por el anfitrión, sellado con la
 /// identidad de la sesión que lo sirvió. Sin texto del autor: solo
-/// identidad, clase y procedencia.
+/// identidad, clase y procedencia. `producer_revision` es la
+/// revisión del productor conservada al confirmarse el guardado
+/// (en `onDelta` o en el argumento confirmado de `onChange`); es
+/// la única que puede acreditar, y su ausencia en un guardado es
+/// falta de evidencia (`sin_sello`), nunca un guardado.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Receipt {
     pub stamp: Stamp,
     pub kind: ReceiptKind,
     pub provenance: String,
+    pub producer_revision: Option<String>,
 }
 
 impl Receipt {
     pub fn validate(&self) -> bool {
-        self.stamp.validate() && valid_provenance(&self.provenance)
+        self.stamp.validate()
+            && valid_provenance(&self.provenance)
+            && self
+                .producer_revision
+                .as_deref()
+                .map(valid_revision)
+                .unwrap_or(true)
     }
+}
+
+/// Orden numérico entre revisiones (dígitos ya validados, máx. 20:
+/// caben en `u128`). `None` si alguna no parsea.
+fn revision_ord(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(a.parse::<u128>().ok()?.cmp(&b.parse::<u128>().ok()?))
 }
 
 /// Un recibo tal como llegó a la escucha: válido y clasificable, o
@@ -146,8 +174,8 @@ pub enum ParsedReceipt {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WatchReport {
     pub confirmed: bool,
-    /// `confirmado`, `sin_recibo`, `sin_recibo_guardado` o
-    /// `recibos_no_coincidentes`.
+    /// `confirmado`, `confirmada_parcial`, `sin_sello`, `sin_recibo`,
+    /// `sin_recibo_guardado` o `recibos_no_coincidentes`.
     pub reason: &'static str,
     pub saved_receipts: usize,
     pub painted_receipts: usize,
@@ -156,6 +184,13 @@ pub struct WatchReport {
     pub discarded_receipts: usize,
     pub discard_reasons: Vec<String>,
     pub confirming_stamp: Option<Stamp>,
+    /// Última revisión del productor confirmada por un recibo
+    /// guardado del mismo documento (BEG-044); acompaña siempre al
+    /// veredicto, también en la confirmación parcial.
+    pub producer_revision: Option<String>,
+    /// Revisión esperada/en pantalla aún sin confirmar; `None` solo
+    /// cuando la esperada quedó confirmada.
+    pub pending_revision: Option<String>,
     pub write_calls: usize,
     pub when_idle_calls: usize,
     pub dropped_fields: Vec<String>,
@@ -184,11 +219,15 @@ pub fn watch(expected: &Stamp, receipts: &[ParsedReceipt]) -> WatchReport {
         discarded_receipts: 0,
         discard_reasons: Vec::new(),
         confirming_stamp: None,
+        producer_revision: None,
+        pending_revision: None,
         write_calls: 0,
         when_idle_calls: 0,
         dropped_fields: Vec::new(),
     };
     let mut saw_saved_mismatch = false;
+    let mut saw_partial = false;
+    let mut saw_sin_sello = false;
     for parsed in receipts {
         let receipt = match parsed {
             ParsedReceipt::Discarded(reason) => {
@@ -211,7 +250,10 @@ pub fn watch(expected: &Stamp, receipts: &[ParsedReceipt]) -> WatchReport {
                 report.saved_receipts += 1;
                 // Identidad BEG-017: ajeno manda sobre caducado (sin
                 // mismo documento, la revisión no es comparable); la
-                // vista nunca decide.
+                // vista nunca decide. La revisión que compara es la
+                // del productor al confirmarse (BEG-044), no la del
+                // sello empaquetado: sin sello del productor no hay
+                // evidencia y jamás se acredita.
                 if receipt.stamp.instance != expected.instance
                     || receipt.stamp.document != expected.document
                     || receipt.stamp.source != expected.source
@@ -219,21 +261,66 @@ pub fn watch(expected: &Stamp, receipts: &[ParsedReceipt]) -> WatchReport {
                     report.discarded_receipts += 1;
                     push_reason(&mut report.discard_reasons, "foreign_discarded");
                     saw_saved_mismatch = true;
-                } else if receipt.stamp.revision != expected.revision {
-                    report.discarded_receipts += 1;
-                    push_reason(&mut report.discard_reasons, "stale_revision");
-                    saw_saved_mismatch = true;
-                } else if !report.confirmed {
-                    report.confirmed = true;
-                    report.confirming_stamp = Some(receipt.stamp.clone());
+                } else {
+                    match receipt.producer_revision.as_deref() {
+                        None => {
+                            report.discarded_receipts += 1;
+                            push_reason(&mut report.discard_reasons, "sin_sello");
+                            saw_sin_sello = true;
+                        }
+                        Some(producer) => {
+                            let is_latest = match &report.producer_revision {
+                                None => true,
+                                Some(current) => {
+                                    revision_ord(producer, current)
+                                        == Some(std::cmp::Ordering::Greater)
+                                }
+                            };
+                            if is_latest {
+                                report.producer_revision = Some(producer.to_string());
+                            }
+                            if producer == expected.revision {
+                                if !report.confirmed {
+                                    report.confirmed = true;
+                                    let mut confirming = receipt.stamp.clone();
+                                    confirming.revision = producer.to_string();
+                                    report.confirming_stamp = Some(confirming);
+                                }
+                            } else if revision_ord(producer, &expected.revision)
+                                == Some(std::cmp::Ordering::Less)
+                            {
+                                // Confirma su revisión, no la esperada:
+                                // parcial, no descarte (BEG-044).
+                                saw_partial = true;
+                            } else {
+                                report.discarded_receipts += 1;
+                                push_reason(&mut report.discard_reasons, "stale_revision");
+                                saw_saved_mismatch = true;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    report.pending_revision = if report.confirmed {
+        None
+    } else {
+        Some(expected.revision.clone())
+    };
     report.reason = if report.confirmed {
         "confirmado"
     } else if receipts.is_empty() {
         "sin_recibo"
+    } else if saw_partial {
+        "confirmada_parcial"
+    } else if saw_sin_sello
+        || report
+            .discard_reasons
+            .iter()
+            .any(|r| r == "sin_sello" || r == "invalid_stamp")
+    {
+        "sin_sello"
     } else if saw_saved_mismatch {
         "recibos_no_coincidentes"
     } else {
@@ -263,18 +350,14 @@ impl WatchReport {
             .iter()
             .map(|r| json_string(r))
             .collect();
-        let dropped: Vec<String> = self
-            .dropped_fields
-            .iter()
-            .map(|f| json_string(f))
-            .collect();
+        let dropped: Vec<String> = self.dropped_fields.iter().map(|f| json_string(f)).collect();
         format!(
             "{{\"state\":\"ok\",\"task\":\"BEG-018\",\"revision\":{},\"receipt_channel\":{},\
              \"version_note\":{},\"confirmed\":{},\"reason\":{},\"saved_receipts\":{},\
              \"painted_receipts\":{},\"export_receipts\":{},\"unclassified_receipts\":{},\
              \"discarded_receipts\":{},\"discard_reasons\":[{}],\"confirming_stamp\":{},\
-             \"expected_stamp\":{},\"write_calls\":{},\"when_idle_calls\":{},\
-             \"dropped_fields\":[{}]}}",
+             \"expected_stamp\":{},\"producer_revision\":{},\"pending_revision\":{},\
+             \"write_calls\":{},\"when_idle_calls\":{},\"dropped_fields\":[{}]}}",
             json_string(WATCH_REVISION),
             json_string(RECEIPT_CHANNEL),
             json_string(VERSION_NOTE),
@@ -291,6 +374,14 @@ impl WatchReport {
                 .map(stamp_json)
                 .unwrap_or_else(|| "null".to_string()),
             stamp_json(expected),
+            self.producer_revision
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_string()),
+            self.pending_revision
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_string()),
             self.write_calls,
             self.when_idle_calls,
             dropped.join(",")
@@ -315,20 +406,34 @@ fn parse_receipt(value: &Json, dropped: &mut Vec<String>) -> ParsedReceipt {
     let Some(obj) = value.as_object() else {
         return ParsedReceipt::Discarded("invalid_receipt");
     };
-    representation::note_dropped(dropped, obj, &["kind", "provenance", "stamp"], "receipts.");
+    representation::note_dropped(
+        dropped,
+        obj,
+        &["kind", "provenance", "stamp", "producer_revision"],
+        "receipts.",
+    );
     // Precedencia de descarte: primero el sello, después la
-    // procedencia; la clase nunca descarta (lo desconocido se
-    // clasifica sin-clasificar y no acredita).
+    // procedencia y el sello del productor; la clase nunca descarta
+    // (lo desconocido se clasifica sin-clasificar y no acredita).
+    // Sin sello en absoluto: falta de evidencia (`sin_sello`); con
+    // sello presente pero inválido: `invalid_stamp`.
     let stamp = match representation::obj_get(obj, "stamp") {
         Some(v) => match representation::parse_stamp(v, dropped) {
             Ok(s) if s.validate() => s,
             _ => return ParsedReceipt::Discarded("invalid_stamp"),
         },
-        None => return ParsedReceipt::Discarded("invalid_stamp"),
+        None => return ParsedReceipt::Discarded("sin_sello"),
     };
     let provenance = match representation::str_field(obj, "provenance") {
         Ok(p) if valid_provenance(&p) => p,
         _ => return ParsedReceipt::Discarded("invalid_provenance"),
+    };
+    // BEG-044: la revisión del productor conservada al confirmarse.
+    // Presente pero no es un sello de revisión válido: sin evidencia.
+    let producer_revision = match representation::obj_get(obj, "producer_revision") {
+        None | Some(Json::Null) => None,
+        Some(Json::Str(s)) if valid_revision(s) => Some(s.clone()),
+        _ => return ParsedReceipt::Discarded("sin_sello"),
     };
     let kind = match representation::obj_get(obj, "kind") {
         Some(Json::Str(s)) => classify(Some(s.as_str())),
@@ -338,6 +443,7 @@ fn parse_receipt(value: &Json, dropped: &mut Vec<String>) -> ParsedReceipt {
         stamp,
         kind,
         provenance,
+        producer_revision,
     })
 }
 
@@ -393,10 +499,21 @@ mod tests {
     }
 
     fn receipt(stamp: Stamp, kind: ReceiptKind) -> ParsedReceipt {
+        let producer_revision = Some(stamp.revision.clone());
         ParsedReceipt::Valid(Receipt {
             stamp,
             kind,
             provenance: "autorizada".to_string(),
+            producer_revision,
+        })
+    }
+
+    fn receipt_producer(stamp: Stamp, producer_revision: Option<&str>) -> ParsedReceipt {
+        ParsedReceipt::Valid(Receipt {
+            stamp,
+            kind: ReceiptKind::Saved,
+            provenance: "autorizada".to_string(),
+            producer_revision: producer_revision.map(str::to_string),
         })
     }
 
@@ -432,16 +549,20 @@ mod tests {
     }
 
     #[test]
-    fn confirmacion_tardia_de_revision_anterior_no_acredita_la_ultima() {
+    fn confirmacion_de_revision_anterior_solo_confirma_esa_revision() {
+        // BEG-044: confirma la 7 del productor; la 9 en pantalla
+        // queda pendiente y no se acredita.
         let r = watch(
             &expected(),
             &[receipt(stamp("7", "100%"), ReceiptKind::Saved)],
         );
         assert!(!r.confirmed, "{r:?}");
-        assert_eq!(r.reason, "recibos_no_coincidentes", "{r:?}");
-        assert!(r.discard_reasons.contains(&"stale_revision".to_string()), "{r:?}");
+        assert_eq!(r.reason, "confirmada_parcial", "{r:?}");
+        assert_eq!(r.producer_revision, Some("7".to_string()), "{r:?}");
+        assert_eq!(r.pending_revision, Some("9".to_string()), "{r:?}");
+        assert_eq!(r.discarded_receipts, 0, "{r:?}");
         assert_zero_counters(&r);
-        // La tardía no basta, pero si después llega la esperada, acredita.
+        // La anterior no basta, pero si después llega la esperada, acredita.
         let r = watch(
             &expected(),
             &[
@@ -450,7 +571,61 @@ mod tests {
             ],
         );
         assert!(r.confirmed, "{r:?}");
-        assert!(r.discard_reasons.contains(&"stale_revision".to_string()), "{r:?}");
+        assert_eq!(r.producer_revision, Some("9".to_string()), "{r:?}");
+        assert_eq!(r.pending_revision, None, "{r:?}");
+        assert_zero_counters(&r);
+    }
+
+    #[test]
+    fn productor_1_con_pantalla_2_solo_confirma_la_1() {
+        // El sello empaquetado trae la revisión de pantalla (2); la
+        // del productor al confirmarse fue la 1. Solo confirma la 1.
+        let r = watch(
+            &stamp("2", "100%"),
+            &[receipt_producer(stamp("2", "100%"), Some("1"))],
+        );
+        assert!(!r.confirmed, "{r:?}");
+        assert_eq!(r.reason, "confirmada_parcial", "{r:?}");
+        assert_eq!(r.producer_revision, Some("1".to_string()), "{r:?}");
+        assert_eq!(r.pending_revision, Some("2".to_string()), "{r:?}");
+        assert_eq!(r.confirming_stamp, None, "{r:?}");
+        assert_eq!(r.discarded_receipts, 0, "{r:?}");
+        assert_zero_counters(&r);
+    }
+
+    #[test]
+    fn guardado_sin_sello_del_productor_es_falta_de_evidencia() {
+        let r = watch(&expected(), &[receipt_producer(stamp("9", "100%"), None)]);
+        assert!(!r.confirmed, "{r:?}");
+        assert_eq!(r.reason, "sin_sello", "{r:?}");
+        assert_eq!(r.producer_revision, None, "{r:?}");
+        assert_eq!(r.pending_revision, Some("9".to_string()), "{r:?}");
+        assert!(
+            r.discard_reasons.contains(&"sin_sello".to_string()),
+            "{r:?}"
+        );
+        assert_zero_counters(&r);
+    }
+
+    #[test]
+    fn dos_documentos_no_mezclan_sus_recibos() {
+        let mut foreign = stamp("2", "100%");
+        foreign.document = "doc-b".to_string();
+        let r = watch(
+            &stamp("2", "100%"),
+            &[
+                receipt_producer(stamp("1", "100%"), Some("1")),
+                receipt_producer(foreign, Some("2")),
+            ],
+        );
+        assert!(!r.confirmed, "{r:?}");
+        assert_eq!(r.reason, "confirmada_parcial", "{r:?}");
+        assert_eq!(r.producer_revision, Some("1".to_string()), "{r:?}");
+        assert_eq!(r.pending_revision, Some("2".to_string()), "{r:?}");
+        assert!(
+            r.discard_reasons.contains(&"foreign_discarded".to_string()),
+            "{r:?}"
+        );
         assert_zero_counters(&r);
     }
 
@@ -461,7 +636,10 @@ mod tests {
         let r = watch(&expected(), &[receipt(foreign, ReceiptKind::Saved)]);
         assert!(!r.confirmed, "{r:?}");
         assert_eq!(r.reason, "recibos_no_coincidentes", "{r:?}");
-        assert!(r.discard_reasons.contains(&"foreign_discarded".to_string()), "{r:?}");
+        assert!(
+            r.discard_reasons.contains(&"foreign_discarded".to_string()),
+            "{r:?}"
+        );
         assert_zero_counters(&r);
     }
 
@@ -494,13 +672,13 @@ mod tests {
         assert!(r.confirmed, "{r:?}");
         assert_zero_counters(&r);
         // Recibo descartado en entrada: no acredita aunque «fuera» el esperado.
-        let r = watch(
-            &expected(),
-            &[ParsedReceipt::Discarded("invalid_stamp")],
-        );
+        let r = watch(&expected(), &[ParsedReceipt::Discarded("invalid_stamp")]);
         assert!(!r.confirmed, "{r:?}");
         assert_eq!(r.discarded_receipts, 1, "{r:?}");
-        assert!(r.discard_reasons.contains(&"invalid_stamp".to_string()), "{r:?}");
+        assert!(
+            r.discard_reasons.contains(&"invalid_stamp".to_string()),
+            "{r:?}"
+        );
         assert_zero_counters(&r);
     }
 }

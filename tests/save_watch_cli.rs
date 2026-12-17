@@ -17,6 +17,10 @@
 //! recibo esperado, interrumpido sin confirmar, tardía de otra
 //! revisión y de otro documento descartadas, pintado/exportación
 //! sin confundir con guardado, y contadores a cero en todo caso.
+//! BEG-044: la revisión que acredita es la del productor conservada
+//! al confirmarse —sin sello, falta de evidencia; anterior a la de
+//! pantalla, confirmada parcial con la de pantalla pendiente— y
+//! dos documentos no mezclan sus recibos.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -50,7 +54,23 @@ fn input(receipts: &str) -> String {
 }
 
 fn receipt(stamp: &str, kind: &str) -> String {
-    format!(r#"{{"kind":"{kind}","provenance":"autorizada","stamp":{stamp}}}"#)
+    // BEG-044: el sello que acredita es la revisión del productor
+    // conservada al confirmarse (onDelta/onChange); en estos dobles
+    // coincide con la del sello empaquetado.
+    let producer = stamp
+        .split("\"revision\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap_or("");
+    format!(
+        r#"{{"kind":"{kind}","provenance":"autorizada","producer_revision":"{producer}","stamp":{stamp}}}"#
+    )
+}
+
+fn receipt_with_producer(stamp: &str, producer_revision: &str) -> String {
+    format!(
+        r#"{{"kind":"saved","provenance":"autorizada","producer_revision":"{producer_revision}","stamp":{stamp}}}"#
+    )
 }
 
 fn stamp(revision: &str) -> String {
@@ -73,10 +93,18 @@ fn autoguardado_normal_acredita_solo_con_el_recibo_esperado() {
     ));
     let out = watch(&body);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(stdout.contains(r#""confirmed":true"#), "{stdout}");
     assert!(stdout.contains(r#""reason":"confirmado""#), "{stdout}");
-    assert!(stdout.contains(r#""receipt_channel":"onChange""#), "{stdout}");
+    assert!(
+        stdout.contains(r#""receipt_channel":"onChange""#),
+        "{stdout}"
+    );
     assert!(stdout.contains(r#""saved_receipts":1"#), "{stdout}");
     assert!(stdout.contains(r#""painted_receipts":1"#), "{stdout}");
     assert_zero_counters(&stdout);
@@ -93,12 +121,90 @@ fn autoguardado_interrumpido_sin_recibo_queda_sin_confirmar() {
 }
 
 #[test]
-fn confirmacion_tardia_no_acredita_la_ultima_edicion() {
+fn confirmacion_anterior_solo_confirma_su_revision() {
+    // BEG-044: la revisión 7 quedó confirmada por el productor; la
+    // esperada (9, en pantalla) sigue pendiente, sin acreditarse.
     let out = watch(&input(&receipt(&stamp("7"), "saved")));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains(r#""confirmed":false"#), "{stdout}");
-    assert!(stdout.contains(r#""discard_reasons":["stale_revision"]"#), "{stdout}");
+    assert!(
+        stdout.contains(r#""reason":"confirmada_parcial""#),
+        "{stdout}"
+    );
+    assert!(stdout.contains(r#""producer_revision":"7""#), "{stdout}");
+    assert!(stdout.contains(r#""pending_revision":"9""#), "{stdout}");
+    assert!(stdout.contains(r#""discard_reasons":[]"#), "{stdout}");
+    assert_zero_counters(&stdout);
+}
+
+#[test]
+fn recibo_del_productor_1_con_pantalla_2_solo_confirma_la_1() {
+    // Supuesto del hallazgo BEG-044: el recibo empaquetado trae la
+    // revisión de pantalla (2) pero la del productor al confirmarse
+    // fue la 1. Solo puede acreditarse la 1; la 2 queda pendiente.
+    let expected2 = r#"{"instance":"inst-a","document":"doc-a","source":"onChange-embed","revision":"2","view":"100%"}"#;
+    let body = format!(
+        r#"{{"expected":{expected2},"receipts":[{}]}}"#,
+        receipt_with_producer(&stamp("2"), "1")
+    );
+    let out = watch(&body);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains(r#""confirmed":false"#), "{stdout}");
+    assert!(
+        stdout.contains(r#""reason":"confirmada_parcial""#),
+        "{stdout}"
+    );
+    assert!(stdout.contains(r#""producer_revision":"1""#), "{stdout}");
+    assert!(stdout.contains(r#""pending_revision":"2""#), "{stdout}");
+    assert!(stdout.contains(r#""confirming_stamp":null"#), "{stdout}");
+    assert_zero_counters(&stdout);
+}
+
+#[test]
+fn guardado_sin_sello_del_productor_es_falta_de_evidencia() {
+    // Sin revisión del productor no hay sello que acredite, aunque
+    // el sello empaquetado coincida con la esperada: nunca guardado.
+    let sin_sello = format!(
+        r#"{{"kind":"saved","provenance":"autorizada","stamp":{}}}"#,
+        stamp("9")
+    );
+    let out = watch(&input(&sin_sello));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains(r#""confirmed":false"#), "{stdout}");
+    assert!(stdout.contains(r#""reason":"sin_sello""#), "{stdout}");
+    assert!(stdout.contains(r#""producer_revision":null"#), "{stdout}");
+    assert!(stdout.contains(r#""pending_revision":"9""#), "{stdout}");
+    assert_zero_counters(&stdout);
+}
+
+#[test]
+fn dos_documentos_no_mezclan_sus_recibos() {
+    // El recibo del documento B con la revisión esperada no acredita
+    // al A: manda la identidad; solo confirma la 1 del documento A.
+    let expected2 = r#"{"instance":"inst-a","document":"doc-a","source":"onChange-embed","revision":"2","view":"100%"}"#;
+    let foreign = r#"{"instance":"inst-a","document":"doc-b","source":"onChange-embed","revision":"2","view":"100%"}"#;
+    let body = format!(
+        r#"{{"expected":{expected2},"receipts":[{},{}]}}"#,
+        receipt_with_producer(&stamp("1"), "1"),
+        receipt_with_producer(foreign, "2")
+    );
+    let out = watch(&body);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains(r#""confirmed":false"#), "{stdout}");
+    assert!(
+        stdout.contains(r#""reason":"confirmada_parcial""#),
+        "{stdout}"
+    );
+    assert!(stdout.contains(r#""producer_revision":"1""#), "{stdout}");
+    assert!(stdout.contains(r#""pending_revision":"2""#), "{stdout}");
+    assert!(
+        stdout.contains(r#""discard_reasons":["foreign_discarded"]"#),
+        "{stdout}"
+    );
     assert_zero_counters(&stdout);
 }
 
@@ -108,17 +214,17 @@ fn confirmacion_de_otro_documento_se_descarta() {
     let out = watch(&input(&receipt(foreign, "saved")));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{stdout}");
-    assert!(stdout.contains(r#""discard_reasons":["foreign_discarded"]"#), "{stdout}");
+    assert!(
+        stdout.contains(r#""discard_reasons":["foreign_discarded"]"#),
+        "{stdout}"
+    );
     assert_zero_counters(&stdout);
 }
 
 #[test]
 fn pintado_exportacion_y_desconocido_no_se_confunden_con_guardado() {
     // Clase desconocida y clase ausente: sin-clasificar declarado.
-    let sin_clase = format!(
-        r#"{{"provenance":"autorizada","stamp":{}}}"#,
-        stamp("9")
-    );
+    let sin_clase = format!(r#"{{"provenance":"autorizada","stamp":{}}}"#, stamp("9"));
     let body = input(&format!(
         "{},{},{},{}",
         receipt(&stamp("9"), "painted"),
@@ -130,7 +236,10 @@ fn pintado_exportacion_y_desconocido_no_se_confunden_con_guardado() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains(r#""confirmed":false"#), "{stdout}");
-    assert!(stdout.contains(r#""reason":"sin_recibo_guardado""#), "{stdout}");
+    assert!(
+        stdout.contains(r#""reason":"sin_recibo_guardado""#),
+        "{stdout}"
+    );
     assert!(stdout.contains(r#""painted_receipts":1"#), "{stdout}");
     assert!(stdout.contains(r#""export_receipts":1"#), "{stdout}");
     assert!(stdout.contains(r#""unclassified_receipts":2"#), "{stdout}");
@@ -145,7 +254,10 @@ fn recibo_con_sello_invalido_se_descarta_y_no_acredita() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains(r#""confirmed":false"#), "{stdout}");
-    assert!(stdout.contains(r#""discard_reasons":["invalid_stamp"]"#), "{stdout}");
+    assert!(
+        stdout.contains(r#""discard_reasons":["invalid_stamp"]"#),
+        "{stdout}"
+    );
     assert_zero_counters(&stdout);
 }
 
@@ -172,7 +284,12 @@ fn watch_acepta_fichero_y_exige_que_exista() {
     assert!(stdout.contains(r#""confirmed":true"#), "{stdout}");
 
     let missing = Command::new(bin())
-        .args(["nextdraw", "watch", "--file", "/tmp/begira-beg018-no-existe.json"])
+        .args([
+            "nextdraw",
+            "watch",
+            "--file",
+            "/tmp/begira-beg018-no-existe.json",
+        ])
         .output()
         .expect("lanzar begira nextdraw watch --file inexistente");
     assert_eq!(missing.status.code(), Some(2));
