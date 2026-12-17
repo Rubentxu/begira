@@ -18,6 +18,8 @@
 //! un agente configurado, con cancelación y presentación de turnos),
 //! help, version.
 
+#[allow(dead_code)]
+mod ax;
 mod acp;
 mod client;
 mod clipping;
