@@ -1071,7 +1071,7 @@ fn escape_json_into(out: &mut String, text: &str) {
     }
 }
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     escape_json_into(&mut out, text);

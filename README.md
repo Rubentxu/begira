@@ -122,6 +122,27 @@ Cada aviso relaciona comienzo y fin cuando hay marca `133;C` (`started_seq` + `c
 
 Límites declarados: sin marcas ni patrón de prompt, el comienzo de un ciclo se infiere de la primera salida visible y el silencio solo cierra ciclos abiertos — son indicios, nunca éxito. Un comando totalmente silencioso sin marcas solo se delata si el prompt (o el patrón) vuelve a aparecer.
 
+## Guiar un diagnóstico de un paso cada vez (BEG-004)
+
+La guía es una máquina de pasos **local**: su estado vive en el supervisor de la sesión (con `--pty`), no en el cliente ni en ningún agente. Si el proveedor de IA deja de responder —o cambia quién está mirando—, cualquier cliente puede seguir consultándola por el mismo socket y encontrará el mismo paso y el mismo historial.
+
+En cada paso la guía muestra **una sola propuesta** (el texto que la persona puede teclear ella misma), su **efecto esperado** y la **condición observable** para avanzar. Begira **nunca escribe en la terminal ni ejecuta la propuesta**: observa el resultado en la pantalla (BEG-002) y en los avisos (BEG-003) y decide el avance solo cuando la condición se acredita.
+
+```bash
+begira guide --socket $SOCK --start --expected-dir /ruta/al/proyecto
+begira guide --socket $SOCK            # evalúa el paso actual
+begira guide --socket $SOCK --hint     # pista, sin avanzar ni repetir la orden
+begira guide --socket $SOCK --pause    # congela la evaluación
+begira guide --socket $SOCK --resume   # reanuda en el MISMO paso
+begira guide --socket $SOCK --abandon  # termina la guía (sin propuesta)
+```
+
+El avance exige la condición, no la apariencia: la condición se comprueba sobre líneas completas de pantalla, nunca sobre subcadenas. Que el error de `ls` mencione `Cargo.toml` **no** acredita el manifiesto; lo acredita una línea que sea exactamente `Cargo.toml`, venga de la propuesta (`ls Cargo.toml`) o de una **acción equivalente** (`ls` a secas): la máquina no ve lo tecleado, solo el resultado acreditado (`via:"condition_met"`).
+
+El recorrido de referencia, `locate-project`, distingue explícitamente: carpeta incorrecta (`not_satisfied`/`path_mismatch`: hay otra ruta en pantalla), manifiesto ausente (`not_satisfied`/`missing_manifest`) y comando aún pendiente (`pending`/`command_running` si un ciclo abierto según BEG-003 no terminó; `pending`/`awaiting_command` si aún no hay evidencia). Un fin consumido sin acreditar la condición es `not_satisfied`/`finished_without_condition`, y la vista conserva el último aviso en `last_notice` con su origen, certeza y código o `null`: un indicio nunca se presenta como éxito cierto. Cada evaluación avanza como máximo un paso; pista, pausa y abandono no repiten órdenes ya dadas (el historial registra cada paso una sola vez). Sin `--pty`, las rutas `/guide*` responden `409` (`pty_not_enabled`); sin guía creada, `409 guide_not_started`; reiniciar una guía viva, `409 guide_already_active`. Solo se sustituye una guía en estado terminal (completada o abandonada).
+
+Límites declarados: hoy existe un solo recorrido (`locate-project`: carpeta → manifiesto → toolchain). Los marcadores de contradicción del manifiesto cubren el error de `ls` en C y es_ES; la condición exacta (línea completa) no depende del idioma. Si la pantalla es pequeña y las líneas acreditadas ruedan fuera de la vista, la guía deja de verlas: hay que volver a dejar la evidencia en pantalla, como haría mirar la terminal.
+
 ## Estado
 
 Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix), la ventana de evidencia en memoria y el consumo en lectura de una sesión de Shoulder ya compartida ya funcionan; el resto está por construir.
