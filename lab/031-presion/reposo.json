@@ -1,0 +1,165 @@
+{
+  "equipo": {
+    "hostname": "bazzite-rubentxu",
+    "sistema": "Linux 7.3.6-ogc4.1.fc45.x86_64 x86_64",
+    "cpu": "Intel(R) Xeon(R) CPU E5-2682 v4 @ 2.50GHz",
+    "cores": 64
+  },
+  "binario": "/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-031/target/debug/begira",
+  "segundos_reposo": 300.0,
+  "intervalo": {
+    "inicio": "2026-12-17T22:13:50",
+    "fin": "2026-12-17T22:18:50"
+  },
+  "antes": {
+    "pressure": {
+      "revision": "begira.presion/1",
+      "origin_wait": {
+        "total_ms": 0.0,
+        "max_ms": 0.0,
+        "samples": 0
+      },
+      "evaluation": {
+        "total_ms": 0.0,
+        "max_ms": 0.0,
+        "samples": 0
+      },
+      "tool_calls": {
+        "count": 0,
+        "total_ms": 0.0
+      },
+      "model": {
+        "count": 0,
+        "total_ms": 0.0,
+        "note": "sin inferencia en el proceso local; solo atribuci\u00f3n externa expl\u00edcita"
+      },
+      "queue": {
+        "pending": 0,
+        "buffered_bytes": 0,
+        "capacity": 256,
+        "max_buffered_bytes": 262144,
+        "max_pending_seen": 0,
+        "offered": 0,
+        "offered_bytes": 0,
+        "coalesced": 0,
+        "dropped_overflow": 0,
+        "dropped_bytes": 0,
+        "delivered": 0,
+        "delivered_bytes": 0,
+        "paused_sources": [],
+        "queued_sources": [
+          "pty"
+        ]
+      }
+    },
+    "dropped": {
+      "evidence_facts": 0,
+      "evidence_bytes": 0,
+      "evidence_marks": 0,
+      "notice_events": 0,
+      "domain_operations": 0,
+      "domain_facts": 0,
+      "domain_unattributed": 0,
+      "domain_violations": 0,
+      "domain_instances": 0,
+      "otlp_attributes": 0,
+      "otlp_events": 0,
+      "otlp_fields": 0
+    },
+    "tickers": [
+      {
+        "name": "notice-silence",
+        "wakes": 0,
+        "blocking": true
+      },
+      {
+        "name": "accept-loop",
+        "wakes": 2,
+        "blocking": false
+      }
+    ],
+    "flush_timeouts": 0
+  },
+  "despues": {
+    "pressure": {
+      "revision": "begira.presion/1",
+      "origin_wait": {
+        "total_ms": 0.0,
+        "max_ms": 0.0,
+        "samples": 0
+      },
+      "evaluation": {
+        "total_ms": 0.0,
+        "max_ms": 0.0,
+        "samples": 0
+      },
+      "tool_calls": {
+        "count": 0,
+        "total_ms": 0.0
+      },
+      "model": {
+        "count": 0,
+        "total_ms": 0.0,
+        "note": "sin inferencia en el proceso local; solo atribuci\u00f3n externa expl\u00edcita"
+      },
+      "queue": {
+        "pending": 0,
+        "buffered_bytes": 0,
+        "capacity": 256,
+        "max_buffered_bytes": 262144,
+        "max_pending_seen": 0,
+        "offered": 0,
+        "offered_bytes": 0,
+        "coalesced": 0,
+        "dropped_overflow": 0,
+        "dropped_bytes": 0,
+        "delivered": 0,
+        "delivered_bytes": 0,
+        "paused_sources": [],
+        "queued_sources": [
+          "pty"
+        ]
+      }
+    },
+    "dropped": {
+      "evidence_facts": 0,
+      "evidence_bytes": 0,
+      "evidence_marks": 0,
+      "notice_events": 0,
+      "domain_operations": 0,
+      "domain_facts": 0,
+      "domain_unattributed": 0,
+      "domain_violations": 0,
+      "domain_instances": 0,
+      "otlp_attributes": 0,
+      "otlp_events": 0,
+      "otlp_fields": 0
+    },
+    "tickers": [
+      {
+        "name": "notice-silence",
+        "wakes": 0,
+        "blocking": true
+      },
+      {
+        "name": "accept-loop",
+        "wakes": 11948,
+        "blocking": false
+      }
+    ],
+    "flush_timeouts": 0
+  },
+  "comparacion": {
+    "modelo_antes": 0,
+    "modelo_despues": 0,
+    "entregadas_antes": 0,
+    "entregadas_despues": 0,
+    "tick_silencio_antes": 0,
+    "tick_silencio_despues": 0,
+    "sondeo_aceptacion_antes": 2,
+    "sondeo_aceptacion_despues": 11948
+  },
+  "cero_modelo": true,
+  "sin_entregas_en_reposo": true,
+  "tick_silencio_sin_despertares": true
+}
