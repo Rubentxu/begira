@@ -42,6 +42,7 @@ mod shoulder;
 mod tabhost;
 mod turn;
 mod wasmrules;
+mod webmcp;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -255,6 +256,12 @@ fn print_help() {
          \x20                                 LE+JSON de stdin y responde por stdout.\n\
          \x20                                 Lo lanza Chromium; no se invoca a mano.\n\
          \x20                                 Instalación: extension/install-host.sh\n\
+         \x20                                 Su status expone además el catálogo WebMCP\n\
+         \x20                                 del documento (BEG-010): herramientas\n\
+         \x20                                 descubiertas sin ejecutarlas jamás, con\n\
+         \x20                                 identidad, marco, formulario vinculado,\n\
+         \x20                                 efectos declarados o desconocidos e\n\
+         \x20                                 invalidadas por retirada/sustitución.\n\
          \n\
          begira ext-producer --socket RUTA [--instance ID]\n\
          \x20                                 Productor externo de hechos de dominio\n\

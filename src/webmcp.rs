@@ -1,0 +1,581 @@
+//! BEG-010 — Catálogo WebMCP por capacidades, sin ejecutar jamás.
+//!
+//! Este módulo es la autoridad del catálogo en el anfitrión
+//! (`begira tab-host`, BEG-007). Consume instantáneas de
+//! descubrimiento ya validadas (las produce el observador inyectado
+//! leyendo metadatos: nunca invoca herramientas ni concede permisos)
+//! y mantiene, por nombre de herramienta:
+//!
+//! - la entrada activa, con identidad estable (hash de su definición
+//!   declarada) y generación creciente;
+//! - las entradas invalidadas (tumbas), con el motivo: retirada
+//!   (desaparece de la página), sustituida (el mismo nombre vuelve
+//!   con otra definición) o revocada (fin del documento/concesión).
+//!
+//! Los efectos solo constan como «declarados» si la herramienta los
+//! declara positivamente (`effectsStatus:"declared"` con lista no
+//! vacía). En cualquier otro caso son «desconocidos»: jamás se
+//! infiere que una herramienta es segura por defecto.
+
+use std::collections::HashMap;
+
+use crate::tabhost::{json_string, Json};
+
+pub const MAX_TOOLS: usize = 64;
+pub const MAX_PARAMS: usize = 32;
+pub const MAX_INVALIDATED: usize = 128;
+const MAX_NAME_LEN: usize = 64;
+const MAX_DESC_LEN: usize = 256;
+const MAX_TOKEN_LEN: usize = 64;
+const EFFECT_VOCAB: [&str; 4] = ["read", "consequential", "destructive", "open_world"];
+
+/// Herramienta descubierta (una entrada del catálogo).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolEntry {
+    pub name: String,
+    pub kind: String,
+    pub origin: String,
+    pub frame: String,
+    pub description: String,
+    pub params: Vec<String>,
+    pub effects: Vec<String>,
+    pub effects_status: String,
+    pub form_id: String,
+    pub form_name: String,
+    pub form_linked: bool,
+    pub identity: String,
+    pub generation: u64,
+    /// Motivo de invalidación en las tumbas; `None` mientras activa.
+    pub invalid_reason: Option<String>,
+}
+
+/// Instantánea de descubrimiento de un documento.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub supported: bool,
+    pub surface: String,
+    pub enumerable: bool,
+    pub tools: Vec<ToolEntry>,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Snapshot {
+            supported: false,
+            surface: "none".to_string(),
+            enumerable: false,
+            tools: Vec::new(),
+        }
+    }
+}
+
+/// Catálogo en memoria de un único documento concedido.
+#[derive(Debug, Default)]
+pub struct WebMcpCatalog {
+    snapshot_meta: Snapshot,
+    active: Vec<ToolEntry>,
+    invalidated: Vec<ToolEntry>,
+    generations: HashMap<String, u64>,
+}
+
+impl WebMcpCatalog {
+    /// Aplica una instantánea nueva: registra, sustituye o retira
+    /// según el diff por nombre contra lo activo.
+    pub fn apply(&mut self, snap: &Snapshot) {
+        let mut next: Vec<ToolEntry> = Vec::with_capacity(snap.tools.len());
+        for tool in &snap.tools {
+            let identity = tool_identity(tool);
+            let previous = self
+                .active
+                .iter()
+                .find(|e| e.name == tool.name)
+                .cloned();
+            match previous {
+                Some(prev) if prev.identity == identity => {
+                    next.push(prev);
+                }
+                Some(mut prev) => {
+                    let generation = self.next_generation(&tool.name);
+                    prev.invalid_reason_push("sustituida");
+                    self.push_invalidated(prev);
+                    let mut entry = tool.clone();
+                    entry.identity = identity;
+                    entry.generation = generation;
+                    entry.invalid_reason = None;
+                    next.push(entry);
+                }
+                None => {
+                    let generation = self.next_generation(&tool.name);
+                    let mut entry = tool.clone();
+                    entry.identity = identity;
+                    entry.generation = generation;
+                    entry.invalid_reason = None;
+                    next.push(entry);
+                }
+            }
+        }
+        // Lo activo que no reaparece quedó retirado de la página.
+        let withdrawn: Vec<ToolEntry> = self
+            .active
+            .iter()
+            .filter(|prev| !snap.tools.iter().any(|t| t.name == prev.name))
+            .cloned()
+            .collect();
+        for mut old in withdrawn {
+            old.invalid_reason_push("retirada");
+            self.push_invalidated(old);
+        }
+        next.sort_by(|a, b| a.name.cmp(&b.name));
+        self.active = next;
+        self.snapshot_meta = Snapshot {
+            supported: snap.supported,
+            surface: snap.surface.clone(),
+            enumerable: snap.enumerable,
+            tools: Vec::new(),
+        };
+    }
+
+    /// Invalida todo lo activo (revocación o documento nuevo).
+    pub fn clear(&mut self, reason: &str) {
+        let actives = std::mem::take(&mut self.active);
+        for mut entry in actives {
+            entry.invalid_reason_push(reason);
+            self.push_invalidated(entry);
+        }
+        self.snapshot_meta = Snapshot::default();
+    }
+
+    // Accesores para los tests del módulo; el bucle stdio solo
+    // necesita `to_json` (como en TabHostState).
+    #[allow(dead_code)]
+    pub fn active(&self) -> &[ToolEntry] {
+        &self.active
+    }
+
+    #[allow(dead_code)]
+    pub fn invalidated(&self) -> &[ToolEntry] {
+        &self.invalidated
+    }
+
+    fn next_generation(&mut self, name: &str) -> u64 {
+        let gen = self.generations.entry(name.to_string()).or_insert(0);
+        *gen += 1;
+        *gen
+    }
+
+    fn push_invalidated(&mut self, entry: ToolEntry) {
+        self.invalidated.push(entry);
+        if self.invalidated.len() > MAX_INVALIDATED {
+            let excess = self.invalidated.len() - MAX_INVALIDATED;
+            self.invalidated.drain(0..excess);
+        }
+    }
+
+    /// JSON del catálogo para la respuesta `status` del anfitrión.
+    pub fn to_json(&self) -> String {
+        let active: Vec<String> = self.active.iter().map(entry_json).collect();
+        let invalidated: Vec<String> = self.invalidated.iter().map(entry_json).collect();
+        format!(
+            "{{\"supported\":{},\"surface\":{},\"enumerable\":{},\"active\":[{}],\"invalidated\":[{}]}}",
+            self.snapshot_meta.supported,
+            json_string(&self.snapshot_meta.surface),
+            self.snapshot_meta.enumerable,
+            active.join(","),
+            invalidated.join(",")
+        )
+    }
+}
+
+impl ToolEntry {
+    fn invalid_reason_push(&mut self, reason: &str) {
+        self.invalid_reason = Some(reason.to_string());
+    }
+}
+
+/// Identidad estable de una definición: FNV-1a de 64 bits sobre su
+/// forma canónica. Misma definición ⇒ misma identidad; cualquier
+/// cambio declarado (descripción, parámetros, efectos, formulario)
+/// produce otra identidad y por tanto generación nueva.
+pub fn tool_identity(tool: &ToolEntry) -> String {
+    let canonical = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        tool.name,
+        tool.kind,
+        tool.origin,
+        tool.frame,
+        tool.description,
+        tool.params.join(","),
+        tool.effects.join(","),
+        tool.effects_status,
+        tool.form_id,
+        tool.form_name,
+        tool.form_linked
+    );
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canonical.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn entry_json(e: &ToolEntry) -> String {
+    let params: Vec<String> = e.params.iter().map(|s| json_string(s)).collect();
+    let effects: Vec<String> = e.effects.iter().map(|s| json_string(s)).collect();
+    format!(
+        "{{\"name\":{},\"kind\":{},\"origin\":{},\"frame\":{},\"identity\":{},\
+         \"generation\":{},\"description\":{},\"params\":[{}],\
+         \"effects\":[{}],\"effectsStatus\":{},\"formId\":{},\"formName\":{},\
+         \"formLinked\":{},\"invalidReason\":{}}}",
+        json_string(&e.name),
+        json_string(&e.kind),
+        json_string(&e.origin),
+        json_string(&e.frame),
+        json_string(&e.identity),
+        e.generation,
+        json_string(&e.description),
+        params.join(","),
+        effects.join(","),
+        json_string(&e.effects_status),
+        json_string(&e.form_id),
+        json_string(&e.form_name),
+        e.form_linked,
+        match &e.invalid_reason {
+            Some(r) => json_string(r),
+            None => "null".to_string(),
+        }
+    )
+}
+
+// ── Validación estricta de la instantánea (lista cerrada) ─────────
+
+fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn obj_get_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
+    match obj_get(obj, key) {
+        Some(Json::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn obj_get_bool(obj: &[(String, Json)], key: &str) -> Option<bool> {
+    match obj_get(obj, key) {
+        Some(Json::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn obj_get_str_array(obj: &[(String, Json)], key: &str) -> Option<Vec<String>> {
+    match obj_get(obj, key) {
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Str(s) => out.push(s.clone()),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn keys_subset(obj: &[(String, Json)], allowed: &[&str]) -> bool {
+    obj.iter().all(|(k, _)| allowed.contains(&k.as_str()))
+}
+
+fn printable(s: &str) -> bool {
+    s.chars().all(|c| !c.is_control())
+}
+
+fn valid_tool_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= MAX_NAME_LEN
+        && printable(s)
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn valid_token(s: &str, max: usize) -> bool {
+    s.chars().count() <= max
+        && printable(s)
+        && !s.contains([' ', '=', '&', '#', '?', '\n'])
+}
+
+/// Origen estricto, espejo de `tabhost::origin_valid`.
+fn valid_origin(origin: &str) -> bool {
+    let rest = match origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    !rest.is_empty()
+        && !rest.contains('/')
+        && !rest.contains('?')
+        && !rest.contains('#')
+        && !rest.contains('@')
+        && printable(rest)
+}
+
+/// Parsea y valida un evento `{"kind":"webmcp",…}`. Devuelve el
+/// motivo de rechazo o la instantánea lista para `apply`.
+pub fn parse_snapshot(event: &Json) -> Result<Snapshot, &'static str> {
+    let obj = event.as_object().ok_or("webmcp-not-object")?;
+    if !keys_subset(
+        obj,
+        &["kind", "supported", "surface", "enumerable", "tools"],
+    ) {
+        return Err("webmcp-unexpected-keys");
+    }
+    let supported = obj_get_bool(obj, "supported").ok_or("webmcp-invalid-supported")?;
+    let enumerable = obj_get_bool(obj, "enumerable").ok_or("webmcp-invalid-enumerable")?;
+    let surface = obj_get_str(obj, "surface").ok_or("webmcp-invalid-surface")?;
+    match surface {
+        "document.modelContext" | "navigator.modelContext" | "none" => {}
+        _ => return Err("webmcp-invalid-surface"),
+    }
+    // Consistencia cerrada: sin apoyo no hay superficie ni lista;
+    // sin enumeración no se inventan herramientas.
+    if !supported && (surface != "none" || enumerable) {
+        return Err("webmcp-inconsistent");
+    }
+    if supported && surface == "none" {
+        return Err("webmcp-inconsistent");
+    }
+    let raw_tools = match obj_get(obj, "tools") {
+        Some(Json::Arr(items)) => items,
+        _ => return Err("webmcp-invalid-tools"),
+    };
+    if raw_tools.len() > MAX_TOOLS || (!enumerable && !raw_tools.is_empty()) {
+        return Err("webmcp-invalid-tools");
+    }
+    let mut tools = Vec::with_capacity(raw_tools.len());
+    for raw in raw_tools {
+        tools.push(parse_tool(raw)?);
+    }
+    // Nombres únicos en una instantánea: duplicado ⇒ rechazo.
+    let mut seen = std::collections::HashSet::new();
+    for t in &tools {
+        if !seen.insert(t.name.clone()) {
+            return Err("webmcp-duplicate-tool");
+        }
+    }
+    Ok(Snapshot {
+        supported,
+        surface: surface.to_string(),
+        enumerable,
+        tools,
+    })
+}
+
+fn parse_tool(raw: &Json) -> Result<ToolEntry, &'static str> {
+    let obj = raw.as_object().ok_or("webmcp-invalid-tool")?;
+    if !keys_subset(
+        obj,
+        &[
+            "name",
+            "kind",
+            "origin",
+            "frame",
+            "description",
+            "params",
+            "effects",
+            "effectsStatus",
+            "formId",
+            "formName",
+            "formLinked",
+        ],
+    ) {
+        return Err("webmcp-invalid-tool");
+    }
+    let name = obj_get_str(obj, "name").ok_or("webmcp-invalid-tool")?;
+    if !valid_tool_name(name) {
+        return Err("webmcp-invalid-tool");
+    }
+    let kind = obj_get_str(obj, "kind").ok_or("webmcp-invalid-tool")?;
+    if kind != "declarative" && kind != "imperative" {
+        return Err("webmcp-invalid-tool");
+    }
+    let origin = obj_get_str(obj, "origin").ok_or("webmcp-invalid-tool")?;
+    if !valid_origin(origin) {
+        return Err("webmcp-invalid-tool");
+    }
+    // Solo el marco principal se observa (BEG-007): cualquier otro
+    // marco declarado se rechaza, no se sigue en silencio.
+    if obj_get_str(obj, "frame") != Some("principal") {
+        return Err("webmcp-invalid-tool");
+    }
+    let description = obj_get_str(obj, "description").ok_or("webmcp-invalid-tool")?;
+    if description.chars().count() > MAX_DESC_LEN || !printable(description) {
+        return Err("webmcp-invalid-tool");
+    }
+    let params = obj_get_str_array(obj, "params").ok_or("webmcp-invalid-tool")?;
+    if params.len() > MAX_PARAMS || params.iter().any(|p| p.is_empty() || !valid_token(p, MAX_TOKEN_LEN)) {
+        return Err("webmcp-invalid-tool");
+    }
+    let effects = obj_get_str_array(obj, "effects").ok_or("webmcp-invalid-tool")?;
+    if effects.len() > EFFECT_VOCAB.len()
+        || effects.iter().any(|e| !EFFECT_VOCAB.contains(&e.as_str()))
+    {
+        return Err("webmcp-invalid-tool");
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if effects.iter().any(|e| !seen.insert(e.clone())) {
+            return Err("webmcp-invalid-tool");
+        }
+    }
+    let effects_status = obj_get_str(obj, "effectsStatus").ok_or("webmcp-invalid-tool")?;
+    // Declarado ⇔ lista no vacía. «Desconocido» jamás puede traer
+    // efectos afirmados, y «declarado» sin efectos sería fingir.
+    match effects_status {
+        "declared" if !effects.is_empty() => {}
+        "unknown" if effects.is_empty() => {}
+        _ => return Err("webmcp-invalid-tool"),
+    }
+    let form_id = obj_get_str(obj, "formId").ok_or("webmcp-invalid-tool")?;
+    let form_name = obj_get_str(obj, "formName").ok_or("webmcp-invalid-tool")?;
+    if !valid_token(form_id, MAX_TOKEN_LEN) || !valid_token(form_name, MAX_TOKEN_LEN) {
+        return Err("webmcp-invalid-tool");
+    }
+    let form_linked = obj_get_bool(obj, "formLinked").ok_or("webmcp-invalid-tool")?;
+    // Declarativo sin formulario vinculado es una contradicción;
+    // imperativo vinculado a un formulario también.
+    if (kind == "declarative") != form_linked {
+        return Err("webmcp-invalid-tool");
+    }
+    Ok(ToolEntry {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        origin: origin.to_string(),
+        frame: "principal".to_string(),
+        description: description.to_string(),
+        params,
+        effects,
+        effects_status: effects_status.to_string(),
+        form_id: form_id.to_string(),
+        form_name: form_name.to_string(),
+        form_linked,
+        identity: String::new(),
+        generation: 0,
+        invalid_reason: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tabhost::parse_json;
+
+    fn tool(name: &str, kind: &str, description: &str) -> ToolEntry {
+        ToolEntry {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            origin: "https://app.example".to_string(),
+            frame: "principal".to_string(),
+            description: description.to_string(),
+            params: vec!["q".to_string()],
+            effects: Vec::new(),
+            effects_status: "unknown".to_string(),
+            form_id: if kind == "declarative" { "busqueda".to_string() } else { String::new() },
+            form_name: String::new(),
+            form_linked: kind == "declarative",
+            identity: String::new(),
+            generation: 0,
+            invalid_reason: None,
+        }
+    }
+
+    fn snap(tools: Vec<ToolEntry>) -> Snapshot {
+        Snapshot {
+            supported: true,
+            surface: "document.modelContext".to_string(),
+            enumerable: true,
+            tools,
+        }
+    }
+
+    #[test]
+    fn register_replace_withdraw_lifecycle() {
+        let mut cat = WebMcpCatalog::default();
+        cat.apply(&snap(vec![tool("buscar", "declarative", "Busca")]));
+        assert_eq!(cat.active().len(), 1);
+        assert_eq!(cat.active()[0].generation, 1);
+        let first_identity = cat.active()[0].identity.clone();
+        assert!(!first_identity.is_empty());
+
+        // Misma instantánea: misma identidad y generación.
+        cat.apply(&snap(vec![tool("buscar", "declarative", "Busca")]));
+        assert_eq!(cat.active()[0].identity, first_identity);
+        assert_eq!(cat.active()[0].generation, 1);
+        assert!(cat.invalidated().is_empty());
+
+        // Sustitución por el mismo nombre: la anterior se invalida.
+        cat.apply(&snap(vec![tool("buscar", "declarative", "Busca otra cosa")]));
+        assert_eq!(cat.active().len(), 1);
+        assert_eq!(cat.active()[0].generation, 2);
+        assert_ne!(cat.active()[0].identity, first_identity);
+        assert_eq!(cat.invalidated().len(), 1);
+        assert_eq!(cat.invalidated()[0].invalid_reason.as_deref(), Some("sustituida"));
+        assert_eq!(cat.invalidated()[0].identity, first_identity);
+
+        // Retirada total: sin activas, tumba «retirada».
+        cat.apply(&snap(vec![]));
+        assert!(cat.active().is_empty());
+        assert_eq!(cat.invalidated().len(), 2);
+        assert_eq!(cat.invalidated()[1].invalid_reason.as_deref(), Some("retirada"));
+
+        // Vuelve el mismo nombre: generación nueva, no resucita la 1.
+        cat.apply(&snap(vec![tool("buscar", "declarative", "Busca otra cosa")]));
+        assert_eq!(cat.active()[0].generation, 3);
+    }
+
+    #[test]
+    fn clear_invalidates_everything() {
+        let mut cat = WebMcpCatalog::default();
+        cat.apply(&snap(vec![tool("saludar", "imperative", "Saluda")]));
+        cat.clear("revocado");
+        assert!(cat.active().is_empty());
+        assert_eq!(cat.invalidated()[0].invalid_reason.as_deref(), Some("revocado"));
+        let json = cat.to_json();
+        assert!(json.contains("\"supported\":false"), "json={json}");
+        assert!(json.contains("\"saludar\""), "json={json}");
+    }
+
+    #[test]
+    fn snapshot_validation_closed_and_consistent() {
+        let ok = "{\"kind\":\"webmcp\",\"supported\":true,\"surface\":\"document.modelContext\",\"enumerable\":true,\"tools\":[{\"name\":\"buscar\",\"kind\":\"declarative\",\"origin\":\"https://app.example\",\"frame\":\"principal\",\"description\":\"Busca\",\"params\":[\"q\"],\"effects\":[],\"effectsStatus\":\"unknown\",\"formId\":\"busqueda\",\"formName\":\"\",\"formLinked\":true}]}";
+        let parsed = parse_json(ok).expect("json");
+        let snap = parse_snapshot(&parsed).expect("snapshot");
+        assert_eq!(snap.tools.len(), 1);
+        assert_eq!(snap.tools[0].effects_status, "unknown");
+
+        // Declarado sin efectos: fingir — rechazo.
+        let fake_declared = ok.replace("\"effectsStatus\":\"unknown\"", "\"effectsStatus\":\"declared\"");
+        assert!(parse_snapshot(&parse_json(&fake_declared).unwrap()).is_err());
+        // Desconocido con efectos afirmados: contradicción — rechazo.
+        let fake_unknown = ok
+            .replace("\"effects\":[]", "\"effects\":[\"read\"]");
+        assert!(parse_snapshot(&parse_json(&fake_unknown).unwrap()).is_err());
+        // Efecto fuera del vocabulario: rechazo.
+        let evil_effect = ok.replace("\"effects\":[]", "\"effects\":[\"seguro\"]");
+        assert!(parse_snapshot(&parse_json(&evil_effect).unwrap()).is_err());
+        // Clave extra (p. ej. el cuerpo de la herramienta): rechazo.
+        let extra = ok.replace("\"formLinked\":true}", "\"formLinked\":true,\"execute\":\"x\"}");
+        assert!(parse_snapshot(&parse_json(&extra).unwrap()).is_err());
+        // Declarativo sin vínculo de formulario: rechazo.
+        let unlinked = ok.replace("\"formLinked\":true", "\"formLinked\":false");
+        assert!(parse_snapshot(&parse_json(&unlinked).unwrap()).is_err());
+        // Subframe declarado: fuera de cobertura, rechazo.
+        let subframe = ok.replace("\"principal\"", "\"subframe-2\"");
+        assert!(parse_snapshot(&parse_json(&subframe).unwrap()).is_err());
+        // Sin apoyo pero con superficie: inconsistente.
+        let inconsistent = "{\"kind\":\"webmcp\",\"supported\":false,\"surface\":\"document.modelContext\",\"enumerable\":false,\"tools\":[]}";
+        assert!(parse_snapshot(&parse_json(inconsistent).unwrap()).is_err());
+    }
+}
