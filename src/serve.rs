@@ -13,6 +13,13 @@
 //! - Revocar (`DELETE /revoke`) des-enlaza el socket (la referencia
 //!   caduca) sin matar al hijo: si había esperas en curso se les
 //!   sigue respondiendo; si no, el comando continúa desacoplado.
+//!
+//! Con `--pty` (BEG-002) el comando nace en una PTY elegida por
+//! Begira (`pty.rs`), su salida se duplica a stdout, a un replay
+//! interno acotado y al modelo de pantalla (`screen.rs`), y se
+//! exponen `GET /screen` (instantánea o diff `?since=N`) y
+//! `POST /resize?cols=&rows=` (control del propietario). Sin
+//! `--pty`, `/screen` responde 409 y nada cambia respecto a BEG-001.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -27,9 +34,11 @@ use crate::evidence::{
     render_marks_json, Actor, EvidenceWindow, InstanceId, Source, SystemClock, WindowConfig,
 };
 use crate::protocol::{
-    parse_id_param, parse_request_head, parse_timeout_ms, render_http_response, render_state_json,
-    Outcome, Request, Route, SessionState, REVOKED_JSON,
+    parse_cols_rows, parse_id_param, parse_request_head, parse_since, parse_timeout_ms,
+    render_http_response, render_state_json, Outcome, Request, Route, SessionState, REVOKED_JSON,
 };
+use crate::pty::PtyHandle;
+use crate::screen::{render_diff_json, render_snapshot_json, Screen};
 
 struct Shared {
     outcome: Option<Outcome>,
@@ -37,12 +46,23 @@ struct Shared {
     revoked: bool,
 }
 
+/// Error de `POST /resize`: sesión sin PTY o fallo del ioctl.
+enum ResizeError {
+    NotPty,
+    Io,
+}
+
+/// Bytes de replay interno retenidos (salida de la PTY, acotado).
+const REPLAY_CAP: usize = 256 * 1024;
+
 struct Inner {
     state: Mutex<Shared>,
     cond: Condvar,
     /// Ventana de evidencia en memoria (BEG-005), alimentada solo con
     /// transiciones de estado del supervisor. Nunca toca disco.
     evidence: Mutex<EvidenceWindow<SystemClock>>,
+    screen: Option<Arc<Mutex<Screen>>>,
+    pty: Mutex<Option<Arc<PtyHandle>>>,
 }
 
 impl Inner {
@@ -134,6 +154,21 @@ impl Inner {
     fn finished_at(&self) -> Option<Instant> {
         self.state.lock().unwrap().finished_at
     }
+
+    /// Redimensiona modelo y PTY (SIGWINCH al hijo). Devuelve la
+    /// generación resultante del modelo.
+    fn resize_pty(&self, cols: u16, rows: u16) -> Result<u64, ResizeError> {
+        let screen = self.screen.clone().ok_or(ResizeError::NotPty)?;
+        let gen = screen.lock().unwrap().resize(cols as usize, rows as usize);
+        let handle = self
+            .pty
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(ResizeError::NotPty)?;
+        handle.resize(cols, rows).map_err(|_| ResizeError::Io)?;
+        Ok(gen)
+    }
 }
 
 /// Decrementa el contador de manejadores activos al salir de ámbito.
@@ -148,7 +183,12 @@ impl Drop for ActiveGuard {
 /// Devuelve el código de salida espejo del hijo (ver
 /// [`Outcome::process_exit_code`]); si se revoca con el hijo aún en
 /// curso y sin esperas activas, sale con 0 y el hijo continúa desacoplado.
-pub fn run(socket: &Path, retain: Duration, cmd: &[String]) -> std::io::Result<i32> {
+pub fn run(
+    socket: &Path,
+    retain: Duration,
+    pty_size: Option<(u16, u16)>,
+    cmd: &[String],
+) -> std::io::Result<i32> {
     if cmd.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -166,6 +206,8 @@ pub fn run(socket: &Path, retain: Duration, cmd: &[String]) -> std::io::Result<i
     let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
     listener.set_nonblocking(true)?;
 
+    let screen_arc: Option<Arc<Mutex<Screen>>> = pty_size
+        .map(|(cols, rows)| Arc::new(Mutex::new(Screen::new(cols as usize, rows as usize))));
     let inner = Arc::new(Inner {
         state: Mutex::new(Shared {
             outcome: None,
@@ -178,27 +220,57 @@ pub fn run(socket: &Path, retain: Duration, cmd: &[String]) -> std::io::Result<i
             InstanceId::generate(),
             SystemClock,
         )),
+        screen: screen_arc.clone(),
+        pty: Mutex::new(None),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
     // hecho (seq 1), incluso si el comando termina al instante.
     inner.record_supervisor("session_started", "state=running");
 
-    // Hijo: stdin nulo siempre; su salida va a la terminal heredada.
-    let mut child = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let waiter_inner = Arc::clone(&inner);
-    std::thread::spawn(move || {
-        let outcome = match child.wait() {
-            Ok(status) => Outcome::from_exit_status(&status),
-            Err(_) => Outcome::ExitCode(-1),
-        };
-        waiter_inner.finish(outcome);
-    });
+    if let Some((cols, rows)) = pty_size {
+        let screen_sink = screen_arc.clone().expect("screen creado arriba");
+        let replay: Arc<Mutex<std::collections::VecDeque<u8>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let handle = crate::pty::spawn(cmd, cols, rows, move |bytes| {
+            {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+            {
+                let mut ring = replay.lock().unwrap();
+                ring.extend(bytes.iter().copied());
+                while ring.len() > REPLAY_CAP {
+                    ring.pop_front();
+                }
+            }
+            screen_sink.lock().unwrap().feed_bytes(bytes);
+        })?;
+        let handle_arc = Arc::new(handle);
+        *inner.pty.lock().unwrap() = Some(Arc::clone(&handle_arc));
+        let waiter_inner = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            let outcome = handle_arc.wait();
+            waiter_inner.finish(outcome);
+        });
+    } else {
+        // Hijo: stdin nulo siempre; su salida va a la terminal heredada.
+        let mut child = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let waiter_inner = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            let outcome = match child.wait() {
+                Ok(status) => Outcome::from_exit_status(&status),
+                Err(_) => Outcome::ExitCode(-1),
+            };
+            waiter_inner.finish(outcome);
+        });
+    }
 
     let active = Arc::new(AtomicUsize::new(0));
     let mut unlinked = false;
@@ -307,7 +379,32 @@ fn handle_connection(mut stream: UnixStream, inner: &Inner, socket: &Path) {
             return;
         }
     };
-    let _ = respond(&mut stream, inner, socket, &req, timeout);
+    let bad = |stream: &mut UnixStream| {
+        let _ = stream.write_all(&render_http_response(
+            400,
+            "Bad Request",
+            "{\"error\":\"bad_request\"}",
+        ));
+    };
+    let since = match parse_since(&req.target) {
+        Ok(s) => s,
+        Err(()) => {
+            bad(&mut stream);
+            return;
+        }
+    };
+    let dims = if req.route() == Some(Route::Resize) {
+        match parse_cols_rows(&req.target) {
+            Ok(d) => Some(d),
+            Err(()) => {
+                bad(&mut stream);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let _ = respond(&mut stream, inner, socket, &req, timeout, since, dims);
 }
 
 /// Escribe la respuesta. Un error de escritura (cliente desconectado a
@@ -318,6 +415,8 @@ fn respond(
     socket: &Path,
     req: &Request,
     timeout_ms: Option<u64>,
+    since: Option<u64>,
+    dims: Option<(u16, u16)>,
 ) -> std::io::Result<()> {
     let (status, reason, body) = match req.route() {
         Some(Route::Status) => (200, "OK", render_state_json(inner.snapshot())),
@@ -350,6 +449,41 @@ fn respond(
         },
         Some(Route::Marks) => (200, "OK", inner.marks_json()),
         Some(Route::Evidence) => (200, "OK", inner.evidence_status_json()),
+        Some(Route::Screen) => match &inner.screen {
+            None => (
+                409,
+                "Conflict",
+                "{\"error\":\"pty_not_enabled\"}".to_string(),
+            ),
+            Some(screen) => {
+                let s = screen.lock().unwrap();
+                let body = match since {
+                    None => render_snapshot_json(&s.snapshot()),
+                    Some(gen) => render_diff_json(&s.diff(gen)),
+                };
+                (200, "OK", body)
+            }
+        },
+        Some(Route::Resize) => {
+            let (cols, rows) = dims.expect("dims validados en handle_connection");
+            match inner.resize_pty(cols, rows) {
+                Ok(gen) => (
+                    200,
+                    "OK",
+                    format!("{{\"cols\":{cols},\"rows\":{rows},\"gen\":{gen}}}"),
+                ),
+                Err(ResizeError::NotPty) => (
+                    409,
+                    "Conflict",
+                    "{\"error\":\"pty_not_enabled\"}".to_string(),
+                ),
+                Err(ResizeError::Io) => (
+                    500,
+                    "Internal Server Error",
+                    "{\"error\":\"resize_failed\"}".to_string(),
+                ),
+            }
+        }
         None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
     stream.write_all(&render_http_response(status, reason, &body))?;
@@ -388,6 +522,7 @@ mod tests {
             run(
                 &server_socket,
                 Duration::from_secs(5),
+                None,
                 &["/bin/true".to_string()],
             )
             .unwrap()

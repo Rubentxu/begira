@@ -62,7 +62,28 @@ begira discard  --socket $SOCK --id 1   # descarta la marca 1 y libera su copia
 curl -X POST --unix-socket $SOCK http://localhost/mark
 ```
 
-Cada hecho conserva fuente, instancia, época, secuencia y actor conocido (o `unknown` explícito). Reinicios, cambios de instancia y huecos por rotación se denuncian como huecos o truncamiento en la propia marca: nunca se reconstruye una historia que no encaja. Al salir el supervisor, la ventana desaparece con el proceso. Por ahora la ventana se alimenta de las transiciones del supervisor; la alimentación desde la terminal interactiva llegará con BEG-002.
+Cada hecho conserva fuente, instancia, época, secuencia y actor conocido (o `unknown` explícito). Reinicios, cambios de instancia y huecos por rotación se denuncian como huecos o truncamiento en la propia marca: nunca se reconstruye una historia que no encaja. Al salir el supervisor, la ventana desaparece con el proceso. Por ahora la ventana se alimenta de las transiciones del supervisor; la alimentación desde la terminal interactiva está en la sección siguiente (BEG-002).
+## Terminal interactiva observada (BEG-002)
+
+Con `--pty`, el comando nace en una PTY elegida por Begira y su pantalla visible se puede consultar sin recorrer el historial:
+
+```bash
+begira run --pty -- sh -c 'make -j4'           # o tu editor/compilación
+curl --unix-socket $SOCK http://localhost/screen          # instantánea JSON
+curl --unix-socket $SOCK "http://localhost/screen?since=N" # solo filas modificadas desde N
+begira screen --socket $SOCK                  # o el subcomando cliente
+begira resize --socket $SOCK --cols 120 --rows 40
+```
+
+La instantánea incluye generación, tamaño, cursor (posición y visibilidad), pantalla alternativa activa y filas de texto. El diff desde una generación responde solo las filas tocadas después; si la base ya no sirve (resize, cambio de pantalla, reseteo o pausa) lo marca con `snapshot_required:true` y entrega la instantánea completa. Al salir de una TUI se restaura la pantalla principal (y el cursor guardado con el modo 1049).
+
+Garantías de la vista:
+
+- **Entradas privadas fuera.** Solo entra la salida de la PTY; la esclava nace sin ECHO y no existe ningún camino para escribir hacia ella desde los clientes. Tampoco se exponen argv ni entorno.
+- **Zona no depurable = pausa.** Cadenas opacas DCS/APC/PM/SOS (p. ej. gráficos kitty/sixel) congelan la proyección y la marcan (`paused:true`, `pause_reason`); se reanuda con un reseteo completo o al salir de la pantalla alternativa. Nunca se inventa texto.
+- **El visor no ejecuta nada.** El modelo consume las secuencias y el JSON devuelve solo texto escapado; la carga de un OSC (p. ej. el portapapeles de OSC 52) nunca entra en la vista.
+
+Sin dependencias externas: PTY vía `/dev/ptmx` + FFI mínimo a libc y un modelo VT propio acotado a ese subconjunto (los atributos SGR no se exponen: la vista es solo texto). Límite del modo PTY: revocar y salir cierra el máster, así que el hijo puede recibir `SIGHUP` al quedarse sin terminal (en modo normal la revocación no toca al comando, como en BEG-001).
 
 ## Estado
 

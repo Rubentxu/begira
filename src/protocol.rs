@@ -101,6 +101,11 @@ pub enum Route {
     Marks,
     /// `GET /evidence` resume la ventana sin congelar nada.
     Evidence,
+    /// Vista de la PTY (BEG-002): instantánea o diff desde `?since=N`.
+    Screen,
+    /// Redimensionar la PTY (BEG-002): única escritura (control del
+    /// propietario, mismo socket `0600`); `?cols=N&rows=M`.
+    Resize,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -122,16 +127,19 @@ impl Request {
             "/mark" => Some(Route::Mark),
             "/marks" => Some(Route::Marks),
             "/evidence" => Some(Route::Evidence),
+            "/screen" => Some(Route::Screen),
+            "/resize" => Some(Route::Resize),
             _ => None,
         }
     }
 
     pub fn method_allowed(&self) -> bool {
         match self.route() {
-            Some(Route::Status) | Some(Route::Wait) => self.method == "GET",
+            Some(Route::Status) | Some(Route::Wait) | Some(Route::Screen) => self.method == "GET",
             Some(Route::Revoke) => self.method == "DELETE" || self.method == "POST",
             Some(Route::Mark) => self.method == "POST" || self.method == "DELETE",
             Some(Route::Marks) | Some(Route::Evidence) => self.method == "GET",
+            Some(Route::Resize) => self.method == "POST",
             None => false,
         }
     }
@@ -180,6 +188,38 @@ pub fn parse_timeout_ms(target: &str) -> Result<Option<u64>, ()> {
         }
     }
     Ok(None)
+}
+
+/// Valor crudo de un parámetro de query (`clave=valor`), si aparece.
+pub fn query_value<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let query = target.split_once('?').map(|(_, q)| q)?;
+    let prefix = format!("{key}=");
+    query.split('&').find_map(|pair| pair.strip_prefix(&prefix))
+}
+
+/// Extrae `since` (generación base de un diff de pantalla).
+/// `Ok(None)` = sin parámetro, `Err(())` = presente pero inválido.
+pub fn parse_since(target: &str) -> Result<Option<u64>, ()> {
+    match query_value(target, "since") {
+        None => Ok(None),
+        Some(v) => v.parse::<u64>().map(Some).map_err(|_| ()),
+    }
+}
+
+/// Extrae `cols` y `rows` de `/resize`: ambos obligatorios, 1..=1000.
+pub fn parse_cols_rows(target: &str) -> Result<(u16, u16), ()> {
+    fn dim(target: &str, key: &str) -> Result<u16, ()> {
+        let v: u32 = query_value(target, key)
+            .ok_or(())?
+            .parse()
+            .map_err(|_| ())?;
+        if (1..=1000).contains(&v) {
+            Ok(v as u16)
+        } else {
+            Err(())
+        }
+    }
+    Ok((dim(target, "cols")?, dim(target, "rows")?))
 }
 
 /// Estado tal como lo ve un cliente tras leer el cuerpo JSON.
@@ -334,6 +374,35 @@ mod tests {
         }
         assert_eq!(parse_client_state(REVOKED_JSON), Some(ClientState::Revoked));
         assert_eq!(parse_client_state("{}"), None);
+    }
+
+    #[test]
+    fn screen_and_resize_routes_and_methods() {
+        let r = parse_request_head("GET /screen HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Screen));
+        assert!(r.method_allowed());
+        let r = parse_request_head("POST /screen HTTP/1.1\r\n\r\n").unwrap();
+        assert!(!r.method_allowed());
+        let r = parse_request_head("POST /resize?cols=40&rows=10 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Resize));
+        assert!(r.method_allowed());
+        let r = parse_request_head("GET /resize HTTP/1.1\r\n\r\n").unwrap();
+        assert!(!r.method_allowed());
+    }
+
+    #[test]
+    fn since_and_cols_rows_parsing() {
+        assert_eq!(parse_since("/screen"), Ok(None));
+        assert_eq!(parse_since("/screen?since=7"), Ok(Some(7)));
+        assert_eq!(parse_since("/screen?since=abc"), Err(()));
+        assert_eq!(parse_since("/screen?since=-1"), Err(()));
+        assert_eq!(parse_cols_rows("/resize?cols=40&rows=10"), Ok((40, 10)));
+        assert_eq!(parse_cols_rows("/resize?rows=10&cols=40"), Ok((40, 10)));
+        assert!(parse_cols_rows("/resize?cols=40").is_err());
+        assert!(parse_cols_rows("/resize?cols=0&rows=10").is_err());
+        assert!(parse_cols_rows("/resize?cols=1001&rows=10").is_err());
+        assert!(parse_cols_rows("/resize?cols=x&rows=10").is_err());
+        assert!(parse_cols_rows("/resize").is_err());
     }
 
     #[test]
