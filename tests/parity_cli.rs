@@ -99,7 +99,11 @@ fn canal_omitido_queda_pendiente_aunque_otros_funcionen() {
 
 #[test]
 fn tras_corregir_el_foco_hay_paridad_completa() {
-    let stdin = format!("{RATON_OK}{TECLADO_OK}{AGENTE_OK}");
+    // Tras corregir el foco se repiten los tres canales en la
+    // misma versión corregida: solo ahí cabe paridad (BEG-039).
+    let raton_corregido = "{\"operacion\":\"exportar-png\",\"canal\":\"raton\",\"intento\":\"raton-1\",\"actor\":\"cdp-raton\",\"version\":\"formulario-corregido-v1\",\"resultado\":\"success\",\"evidencia\":\"clic CDP; exportaciones_raton=1\"}\n";
+    let agente_corregido = "{\"operacion\":\"exportar-png\",\"canal\":\"agente\",\"intento\":\"agente-1\",\"actor\":\"agente-webmcp\",\"version\":\"formulario-corregido-v1\",\"resultado\":\"success\",\"evidencia\":\"exportar_png ejecutada; exportaciones_agente=1\",\"herramienta_anunciada\":true,\"ejecuciones_herramienta\":1}\n";
+    let stdin = format!("{raton_corregido}{TECLADO_OK}{agente_corregido}");
     let out = compare(&[], &stdin);
     assert_eq!(
         out.status.code(),
