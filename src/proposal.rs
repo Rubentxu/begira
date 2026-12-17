@@ -1,0 +1,1804 @@
+//! Propuesta para el equipo desde hallazgos validados (BEG-027):
+//! «transformar un hallazgo validado en una propuesta para el
+//! equipo». El agente (o la persona) que corrija el defecto recibe
+//! un caso suficiente y accionable, sin duplicar la misma
+//! incidencia ni publicar nada sin permiso explícito.
+//!
+//! Modelo: un borrador ([`DraftProposal`]) se genera **desde
+//! hallazgos ya guardados** de BEG-025 ([`SavedFinding`]),
+//! reutilizando su identidad y procedencia: no hay otro almacén de
+//! hallazgos. El borrador contiene comportamiento esperado,
+//! observado, canal(es), pasos mínimos de reproducción, evidencia
+//! depurada y prueba de regresión propuesta.
+//!
+//! Evidencia depurada: solo entran fragmentos que el hallazgo ya
+//! autorizó al guardarse (los campos `Option` de [`SavedFinding`]
+//! son la autorización: `None` jamás se inventa). El centinela de
+//! pantalla no autorizado nunca aparece, en ningún formato,
+//! porque este módulo ni siquiera recibe líneas de pantalla: lee
+//! únicamente el hallazgo persistido. La pantalla autorizada, si
+//! la hay, se incluye marcada como contenido autorizado, igual
+//! que en BEG-025.
+//!
+//! Agrupación (AC#2): la causa se declara con la clave de BEG-013
+//! ([`FindingKey`] regla+componente confirmado+variante).
+//! - Misma causa **confirmada** (clave compartida) en otra vista
+//!   (otro canal/paso/instancia) y misma build: un solo borrador
+//!   con el contexto añadido y ambas procedencias conservadas.
+//! - Otra versión (build distinta) de la misma causa: borradores
+//!   separados por build, sin fusionar, marcados como
+//!   «pide revisión» (`otra_version_de_la_misma_causa_` +
+//!   `sin_fusionar`).
+//! - Causa incierta (sin declarar, o clave sin componente
+//!   confirmado de BEG-013): un borrador por hallazgo, sin
+//!   fusionar jamás, marcado «pide revisión»
+//!   (`causa_incierta_sin_confirmar`).
+//! El mismo hallazgo repetido en la entrada se deduplica por
+//! identidad, y la identidad del borrador es determinista
+//! (deriva de causa, builds e identidades de hallazgo): regenerar
+//! el mismo caso sobrescribe el mismo fichero local, no duplica.
+//!
+//! Prueba de regresión: el borrador **cita** el escenario aislado
+//! de BEG-026 (`lab/026-regresion/`: rojo/verde por teclado real
+//! en contexto Playwright limpio), no lo duplica: referencia,
+//! descripción ejecutable y fichero de hallazgo de ensayo.
+//!
+//! Referencias de código (DoD): una referencia solo se muestra
+//! como válida si su revisión coincide con la revisión de
+//! contraste aportada por quien genera (`revision_ref`, p. ej. el
+//! rev de git de la página o del hallazgo). Si no coincide —o si
+//! no hay revisión de contraste— la referencia se declara en
+//! `referencias_codigo_omitidas` con el motivo, y jamás aparece
+//! como referencia válida. Nada se inventa: sin coincidencia no
+//! hay referencia mostrada. CogniCode queda fuera de alcance
+//! como exigencia: ninguna referencia lo requiere.
+//!
+//! Entrega (AC#3): [`deliver`] permite entregar el borrador
+//! revisado a `ux-research` o al flujo Backlog **solo con permiso
+//! explícito** (`permiso_explicito: true`). Sin permiso devuelve
+//! error y no escribe nada. Con permiso devuelve el paquete de
+//! entrega en memoria (JSON+Markdown del borrador): Begira no
+//! publica ni abre tareas por sí mismo en ningún caso; quien
+//! recibe el paquete decide la publicación fuera. Los destinos
+//! son etiquetas del paquete, no escrituras.
+//!
+//! Sin red ni procesos externos: este módulo solo lee/escribe el
+//! almacén local de borradores y compone cadenas; no abre
+//! sockets ni lanza procesos. Su verificación es la de BEG-025
+//! (superficie del fuente sin red) más los adversos ejecutados.
+//!
+//! Límites declarados: la agrupación por causa confirmada es una
+//! declaración de quien genera (desde la evaluación de BEG-013 o
+//! su clave), no una inferencia nueva de este módulo: sin
+//! declaración, toda causa es incierta y nada se fusiona. La
+//! persistencia es local por identidad, como BEG-025.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::evidence::json_string;
+use crate::findings::{fragments_json, FindingFacts, MarkSummary, SavedFinding};
+use crate::repetition::FindingKey;
+use crate::tabhost::{parse_json, Json};
+
+/// Esquema del borrador persistido/exportado.
+pub const SCHEMA: &str = "begira.proposal/1";
+
+/// Referencia del escenario de regresión aislada de BEG-026 que
+/// todo borrador cita (sin duplicarlo).
+pub const REGRESSION_REFERENCE: &str = "lab/026-regresion/run_regression.py";
+/// Hallazgo de ensayo del escenario BEG-026.
+pub const REGRESSION_TRIAL_FINDING: &str = "lab/026-regresion/hallazgo-ensayo.json";
+/// Informe de la corrida BEG-026.
+pub const REGRESSION_REPORT: &str = "lab/026-regresion/informe.md";
+
+/// Motivo de revisión: causa sin confirmar (AC#2).
+pub const MOTIVE_UNCERTAIN_CAUSE: &str = "causa_incierta_sin_confirmar";
+/// Motivo de revisión: otra versión de la misma causa no
+/// fusionada (AC#2).
+pub const MOTIVE_OTHER_VERSION: &str = "otra_version_de_la_misma_causa_sin_fusionar";
+/// Motivo de revisión: falta el comportamiento esperado (el
+/// fragmento `criterio` no fue autorizado en ningún hallazgo).
+pub const MOTIVE_MISSING_EXPECTED: &str = "comportamiento_esperado_no_autorizado";
+/// Motivo de revisión: faltan los hechos observados (fragmento
+/// `hechos` no autorizado en ningún hallazgo).
+pub const MOTIVE_MISSING_OBSERVED: &str = "comportamiento_observado_no_autorizado";
+/// Motivo por el que una referencia de código no se muestra.
+pub const MOTIVE_REVISION_MISMATCH: &str = "revision_no_coincide";
+
+/// Declaración de causa para un hallazgo al generar el borrador:
+/// la misma clave de BEG-013 que agrupa hallazgos compartidos.
+/// Solo una clave compartida (regla + componente confirmado +
+/// variante) permite fusionar; cualquier otra cosa —sin
+/// declaración o sin componente confirmado— es causa incierta y
+/// jamás fusiona.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CauseClaim {
+    /// Causa confirmada: clave compartida de BEG-013.
+    Confirmed(FindingKey),
+    /// Causa incierta o no declarada: pide revisión, sin fusionar.
+    Uncertain,
+}
+
+impl CauseClaim {
+    /// Deriva la declaración desde la clave de BEG-013 del
+    /// intento/hallazgo. Una clave sin fusionar (sin componente
+    /// confirmado) se degrada a incierta: sin confirmación no se
+    /// fusiona nunca, como en BEG-013.
+    pub fn from_key(key: FindingKey) -> Self {
+        match key {
+            FindingKey::Shared { .. } => CauseClaim::Confirmed(key),
+            FindingKey::Unshared { .. } => CauseClaim::Uncertain,
+        }
+    }
+
+    /// Clave de agrupación legible si la causa está confirmada.
+    pub fn key_str(&self) -> Option<String> {
+        match self {
+            CauseClaim::Confirmed(key) => Some(key.as_str()),
+            CauseClaim::Uncertain => None,
+        }
+    }
+}
+
+/// Un hallazgo de entrada con su declaración de causa.
+#[derive(Clone, Debug)]
+pub struct ProposalInput {
+    pub finding: SavedFinding,
+    pub cause: CauseClaim,
+}
+
+/// Referencia de código aportada por quien genera: ruta y la
+/// revisión en que se observó. Solo se muestra si coincide con
+/// la revisión de contraste (ver cabecera del módulo).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeRefInput {
+    pub path: String,
+    pub observed_revision: String,
+}
+
+/// Referencia de código mostrada como válida (revisión coincidente).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeRefShown {
+    pub path: String,
+    pub revision: String,
+}
+
+/// Referencia de código omitida y declarada (revisión distinta o
+/// sin contraste): nunca se muestra como válida.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeRefOmitted {
+    pub path: String,
+    pub observed_revision: String,
+    pub motivo: &'static str,
+}
+
+/// Procedencia de un hallazgo dentro del borrador: identidad y
+/// sobre siempre presentes (como en BEG-025), sin contenido.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindingProvenance {
+    pub finding_id: String,
+    pub build: String,
+    pub created_at_ms: u64,
+    pub instance: String,
+    pub journey: String,
+    pub step_id: String,
+    pub channel: String,
+    pub mark_ids: Vec<u64>,
+}
+
+/// Evidencia depurada de un hallazgo: solo lo que el hallazgo
+/// autorizó (marcas resumidas si el fragmento entró; pantalla
+/// solo si fue autorizada, marcada como tal). Lo no autorizado
+/// consta como omitido, nunca como contenido.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceSection {
+    pub finding_id: String,
+    pub authorized_fragments: Vec<crate::findings::Fragment>,
+    pub omitted_fragments: Vec<crate::findings::Fragment>,
+    /// Resumen de marcas solo si el fragmento `marcas` entró.
+    pub marcas: Option<Vec<MarkSummary>>,
+    /// Líneas de pantalla solo si `pantalla` fue autorizada.
+    pub pantalla_autorizada: Option<Vec<String>>,
+}
+
+/// Prueba de regresión propuesta: cita del escenario aislado de
+/// BEG-026 (rojo/verde por teclado real), con su descripción
+/// ejecutable equivalente. El escenario se ejecuta en su lab; el
+/// borrador no lo duplica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegressionProposal {
+    pub referencia: &'static str,
+    pub tarea: &'static str,
+    pub descripcion: &'static str,
+    pub pasos: Vec<String>,
+    pub hallazgo_ensayo: &'static str,
+    pub informe: &'static str,
+}
+
+/// La prueba de regresión propuesta que lleva todo borrador: el
+/// escenario BEG-026, descrito de forma ejecutable.
+pub fn regression_proposal_beg026() -> RegressionProposal {
+    RegressionProposal {
+        referencia: REGRESSION_REFERENCE,
+        tarea: "BEG-026",
+        descripcion: "Mismo escenario en contexto limpio y aislado (perfil nuevo, sin cookies ni storage heredados) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE), por el mismo canal de teclado real (Tab hasta el control + Enter): la regresión solo cuenta si la corregida alcanza el control y lo activa por teclado (contador de teclado == 1 y estado «vía teclado»). Un atajo por DOM no es sustituto válido del teclado.",
+        pasos: vec![
+            "Reproducir la variante defectuosa y comprobar ROJO: el control bajo regresión no se alcanza ni se activa por el canal registrado (p. ej. Tab jamás lo enfoca; contador de teclado 0).".to_string(),
+            "Aplicar la corrección y repetir el mismo escenario por el mismo canal: comprobar VERDE (el control se alcanza y se activa; contador de teclado 1).".to_string(),
+            "Declarar inválido cualquier atajo sin el canal real (p. ej. click programático por DOM): no cuenta como regresión superada.".to_string(),
+            format!("Ejecutar el arnés aislado: python3 {REGRESSION_REFERENCE} (informe: {REGRESSION_REPORT})."),
+        ],
+        hallazgo_ensayo: REGRESSION_TRIAL_FINDING,
+        informe: REGRESSION_REPORT,
+    }
+}
+
+/// Un borrador de propuesta para el equipo (AC#1): comportamiento
+/// esperado y observado, canales, pasos mínimos, evidencia
+/// depurada, prueba de regresión propuesta, causa declarada y
+/// procedencia de cada hallazgo. Es un borrador local: declara
+/// `publicado:false` y `tareas_abiertas:false` siempre, y su
+/// entrega exige permiso explícito (ver [`deliver`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftProposal {
+    pub id: String,
+    pub titulo: String,
+    /// Builds de los hallazgos del borrador (uno salvo la causa
+    /// incierta, que tampoco mezcla; la otra versión va aparte).
+    pub builds: Vec<String>,
+    /// Canales distintos observados, en orden de procedencia.
+    pub canales: Vec<String>,
+    /// Condición esperada (fragmento `criterio` autorizado), si
+    /// algún hallazgo del borrador la autorizó.
+    pub comportamiento_esperado: Option<String>,
+    /// Hechos observados (fragmento `hechos` autorizado), si
+    /// algún hallazgo del borrador lo autorizó.
+    pub comportamiento_observado: Option<FindingFacts>,
+    /// Pasos mínimos: la reproducción autorizada o, en su
+    /// defecto, el mínimo derivado solo de la procedencia
+    /// (caso y paso, siempre presentes).
+    pub pasos_minimos: Vec<String>,
+    /// Origen de `pasos_minimos`: fragmento autorizado o
+    /// procedencia (declarado, nunca silencioso).
+    pub pasos_minimos_origen: &'static str,
+    pub evidencia_depurada: Vec<EvidenceSection>,
+    pub prueba_regresion: RegressionProposal,
+    /// Referencias de código mostradas: solo con revisión
+    /// coincidente.
+    pub referencias_codigo: Vec<CodeRefShown>,
+    /// Referencias omitidas y declaradas: jamás mostradas como
+    /// válidas.
+    pub referencias_codigo_omitidas: Vec<CodeRefOmitted>,
+    /// Clase de causa: `confirmada` o `incierta`.
+    pub causa_clase: &'static str,
+    /// Clave de BEG-013 si la causa está confirmada.
+    pub causa_clave: Option<String>,
+    /// Procedencia de cada hallazgo conservada en el borrador.
+    pub hallazgos: Vec<FindingProvenance>,
+    /// `true` cuando el borrador pide revisión antes de entregarse
+    /// (causa incierta, otra versión sin fusionar, o falta esperado
+    /// u observado autorizado).
+    pub requiere_revision: bool,
+    pub motivos_revision: Vec<String>,
+}
+
+fn strings_json(values: &[String]) -> String {
+    let parts: Vec<String> = values.iter().map(|v| json_string(v)).collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn u64s_json(values: &[u64]) -> String {
+    let parts: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn hechos_json(h: &FindingFacts) -> String {
+    let attribution = match &h.attribution {
+        Some(a) => json_string(a),
+        None => "null".to_string(),
+    };
+    let satisfied = match h.evidence_satisfied {
+        Some(b) => b.to_string(),
+        None => "null".to_string(),
+    };
+    let hints_before = match h.hints_emitted_before {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"channel\":{},\"outcome\":{},\"attribution\":{},\"reason\":{},\"evidence_present\":{},\"evidence_satisfied\":{},\"hints_emitted_before\":{},\"hints_emitted\":{},\"actions_emitted\":{},\"blocked_help_requests\":{},\"minimum_evidence_met\":{}}}",
+        json_string(&h.channel),
+        json_string(&h.outcome),
+        attribution,
+        json_string(&h.reason),
+        strings_json(&h.evidence_present),
+        satisfied,
+        hints_before,
+        h.hints_emitted,
+        h.actions_emitted,
+        h.blocked_help_requests,
+        h.minimum_evidence_met,
+    )
+}
+
+/// FNV-1a de 64 bits en hex: identidad determinista del borrador
+/// sin dependencias (la misma clase de criterio que BEG-025 usa
+/// para acuñar identidades en esta máquina).
+fn fnv1a_hex(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Una identidad de borrador es segura como nombre de fichero:
+/// prefijo `proposal-` y resto `[A-Za-z0-9-]`, sin rutas ni puntos.
+pub fn valid_proposal_id(id: &str) -> bool {
+    id.len() >= 10
+        && id.len() <= 80
+        && id.starts_with("proposal-")
+        && id[9..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn sorted_findings(findings: &[SavedFinding]) -> Vec<SavedFinding> {
+    let mut out = findings.to_vec();
+    out.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+fn partition_code_refs(
+    code_refs: &[CodeRefInput],
+    revision_ref: Option<&str>,
+) -> (Vec<CodeRefShown>, Vec<CodeRefOmitted>) {
+    let mut shown = Vec::new();
+    let mut omitted = Vec::new();
+    for r in code_refs {
+        if revision_ref == Some(r.observed_revision.as_str()) {
+            shown.push(CodeRefShown {
+                path: r.path.clone(),
+                revision: r.observed_revision.clone(),
+            });
+        } else {
+            omitted.push(CodeRefOmitted {
+                path: r.path.clone(),
+                observed_revision: r.observed_revision.clone(),
+                motivo: MOTIVE_REVISION_MISMATCH,
+            });
+        }
+    }
+    (shown, omitted)
+}
+
+fn make_draft(
+    findings: &[SavedFinding],
+    causa_clase: &'static str,
+    causa_clave: Option<String>,
+    extra_motivos: &[&str],
+    code_refs: &[CodeRefInput],
+    revision_ref: Option<&str>,
+) -> DraftProposal {
+    let ordered = sorted_findings(findings);
+    let mut motivos: Vec<String> = extra_motivos.iter().map(|m| m.to_string()).collect();
+    let esperado = ordered
+        .iter()
+        .find_map(|f| f.criterio.clone());
+    if esperado.is_none() {
+        motivos.push(MOTIVE_MISSING_EXPECTED.to_string());
+    }
+    let observado = ordered.iter().find_map(|f| f.hechos.clone());
+    if observado.is_none() {
+        motivos.push(MOTIVE_MISSING_OBSERVED.to_string());
+    }
+    let (pasos_minimos, pasos_minimos_origen) = match ordered
+        .iter()
+        .find_map(|f| f.reproduccion.clone())
+    {
+        Some(steps) => (steps, "fragmento_reproduccion_autorizado"),
+        None => {
+            let first = &ordered[0];
+            (
+                vec![
+                    format!("Iniciar el caso «{}»", first.journey),
+                    format!(
+                        "Llegar al paso «{}» y contrastar el resultado con lo observado de este borrador",
+                        first.step_id
+                    ),
+                ],
+                "procedencia",
+            )
+        }
+    };
+    let mut builds: Vec<String> = Vec::new();
+    let mut canales: Vec<String> = Vec::new();
+    for f in &ordered {
+        if !builds.contains(&f.build) {
+            builds.push(f.build.clone());
+        }
+        if !canales.contains(&f.channel) {
+            canales.push(f.channel.clone());
+        }
+    }
+    if let Some(h) = &observado {
+        if !canales.contains(&h.channel) {
+            canales.push(h.channel.clone());
+        }
+    }
+    let hallazgos: Vec<FindingProvenance> = ordered
+        .iter()
+        .map(|f| FindingProvenance {
+            finding_id: f.id.clone(),
+            build: f.build.clone(),
+            created_at_ms: f.created_at_ms,
+            instance: f.instance.clone(),
+            journey: f.journey.clone(),
+            step_id: f.step_id.clone(),
+            channel: f.channel.clone(),
+            mark_ids: f.mark_ids.clone(),
+        })
+        .collect();
+    let evidencia_depurada: Vec<EvidenceSection> = ordered
+        .iter()
+        .map(|f| EvidenceSection {
+            finding_id: f.id.clone(),
+            authorized_fragments: f.authorized_fragments.clone(),
+            omitted_fragments: f.omitted_fragments.clone(),
+            marcas: f.marcas.clone(),
+            pantalla_autorizada: f.pantalla.clone(),
+        })
+        .collect();
+    let (referencias_codigo, referencias_codigo_omitidas) =
+        partition_code_refs(code_refs, revision_ref);
+    let causa_part = match &causa_clave {
+        Some(k) => k.clone(),
+        None => format!("causa_incierta:{}", ordered[0].id),
+    };
+    let finding_ids: Vec<String> = ordered.iter().map(|f| f.id.clone()).collect();
+    let canonical = format!(
+        "{}|{}|{}",
+        causa_part,
+        builds.join(","),
+        finding_ids.join(",")
+    );
+    let first = &ordered[0];
+    DraftProposal {
+        id: format!("proposal-{}", fnv1a_hex(&canonical)),
+        titulo: format!("{} — paso {}", first.journey, first.step_id),
+        builds,
+        canales,
+        comportamiento_esperado: esperado,
+        comportamiento_observado: observado,
+        pasos_minimos,
+        pasos_minimos_origen,
+        evidencia_depurada,
+        prueba_regresion: regression_proposal_beg026(),
+        referencias_codigo,
+        referencias_codigo_omitidas,
+        causa_clase,
+        causa_clave,
+        hallazgos,
+        requiere_revision: !motivos.is_empty(),
+        motivos_revision: motivos,
+    }
+}
+
+/// Genera los borradores de propuesta desde hallazgos guardados
+/// (AC#1, AC#2). Reglas de agrupación (ver cabecera): misma causa
+/// confirmada + misma build fusiona en un borrador con todas las
+/// procedencias; otra build separa y pide revisión; causa
+/// incierta no fusiona y pide revisión. El mismo hallazgo
+/// repetido en la entrada se deduplica por identidad.
+/// `code_refs` solo se muestran si su revisión coincide con
+/// `revision_ref` (DoD).
+pub fn build_proposals(
+    inputs: &[ProposalInput],
+    code_refs: &[CodeRefInput],
+    revision_ref: Option<&str>,
+) -> Vec<DraftProposal> {
+    // Caso repetido: mismo hallazgo dos veces => una sola entrada.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut unique: Vec<&ProposalInput> = Vec::new();
+    for input in inputs {
+        if seen.insert(input.finding.id.clone()) {
+            unique.push(input);
+        }
+    }
+    // Causas confirmadas presentes en más de una build: esas
+    // builds no se fusionan (borradores separados que piden
+    // revisión).
+    let mut builds_by_cause: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for input in &unique {
+        if let CauseClaim::Confirmed(key) = &input.cause {
+            builds_by_cause
+                .entry(key.as_str())
+                .or_default()
+                .insert(input.finding.build.clone());
+        }
+    }
+    let multi_build_causes: BTreeSet<String> = builds_by_cause
+        .iter()
+        .filter(|(_, builds)| builds.len() > 1)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let mut drafts: Vec<DraftProposal> = Vec::new();
+    let mut confirmed_order: Vec<(String, String)> = Vec::new();
+    let mut confirmed_groups: BTreeMap<(String, String), Vec<SavedFinding>> = BTreeMap::new();
+    for input in &unique {
+        match &input.cause {
+            CauseClaim::Confirmed(key) => {
+                let gkey = (key.as_str(), input.finding.build.clone());
+                if !confirmed_groups.contains_key(&gkey) {
+                    confirmed_order.push(gkey.clone());
+                }
+                confirmed_groups
+                    .entry(gkey)
+                    .or_default()
+                    .push(input.finding.clone());
+            }
+            CauseClaim::Uncertain => {
+                drafts.push(make_draft(
+                    std::slice::from_ref(&input.finding),
+                    "incierta",
+                    None,
+                    &[MOTIVE_UNCERTAIN_CAUSE],
+                    code_refs,
+                    revision_ref,
+                ));
+            }
+        }
+    }
+    for gkey in confirmed_order {
+        let members = confirmed_groups.remove(&gkey).unwrap_or_default();
+        let extra: &[&str] = if multi_build_causes.contains(&gkey.0) {
+            &[MOTIVE_OTHER_VERSION]
+        } else {
+            &[]
+        };
+        drafts.push(make_draft(
+            &members,
+            "confirmada",
+            Some(gkey.0.clone()),
+            extra,
+            code_refs,
+            revision_ref,
+        ));
+    }
+    drafts
+}
+
+impl DraftProposal {
+    /// JSON único del borrador: es a la vez el formato persistido
+    /// y la exportación. Mantiene identidad y procedencia, solo
+    /// incluye evidencia autorizada y declara que es un borrador
+    /// local no publicado, sin tareas abiertas. La entrega exige
+    /// permiso explícito y no ocurre en este módulo.
+    pub fn to_json(&self) -> String {
+        let esperado = match &self.comportamiento_esperado {
+            Some(c) => json_string(c),
+            None => "null".to_string(),
+        };
+        let observado = match &self.comportamiento_observado {
+            Some(h) => hechos_json(h),
+            None => "null".to_string(),
+        };
+        let evidencia: Vec<String> = self
+            .evidencia_depurada
+            .iter()
+            .map(|e| {
+                let marcas = match &e.marcas {
+                    Some(ms) => {
+                        let parts: Vec<String> = ms
+                            .iter()
+                            .map(|m| {
+                                format!(
+                                    "{{\"mark_id\":{},\"frozen_at_ms\":{},\"fact_count\":{},\"dropped_facts\":{},\"complete\":{}}}",
+                                    m.mark_id, m.frozen_at_ms, m.fact_count, m.dropped_facts,
+                                    m.complete
+                                )
+                            })
+                            .collect();
+                        format!("[{}]", parts.join(","))
+                    }
+                    None => "null".to_string(),
+                };
+                let pantalla = match &e.pantalla_autorizada {
+                    Some(lines) => format!(
+                        "{{\"autorizado_por_la_persona\":true,\"lineas\":{}}}",
+                        strings_json(lines)
+                    ),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"finding_id\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"marcas\":{},\"pantalla\":{}}}",
+                    json_string(&e.finding_id),
+                    fragments_json(&e.authorized_fragments),
+                    fragments_json(&e.omitted_fragments),
+                    marcas,
+                    pantalla,
+                )
+            })
+            .collect();
+        let regresion_pasos: Vec<String> =
+            self.prueba_regresion.pasos.iter().map(|p| json_string(p)).collect();
+        let regresion = format!(
+            "{{\"referencia\":{},\"tarea\":{},\"descripcion\":{},\"pasos\":[{}],\"hallazgo_ensayo\":{},\"informe\":{}}}",
+            json_string(self.prueba_regresion.referencia),
+            json_string(self.prueba_regresion.tarea),
+            json_string(self.prueba_regresion.descripcion),
+            regresion_pasos.join(","),
+            json_string(self.prueba_regresion.hallazgo_ensayo),
+            json_string(self.prueba_regresion.informe),
+        );
+        let mostradas: Vec<String> = self
+            .referencias_codigo
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"ruta\":{},\"revision\":{},\"revision_coincidente\":true}}",
+                    json_string(&r.path),
+                    json_string(&r.revision)
+                )
+            })
+            .collect();
+        let omitidas: Vec<String> = self
+            .referencias_codigo_omitidas
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"ruta\":{},\"revision_observada\":{},\"motivo\":{},\"mostrada_como_valida\":false}}",
+                    json_string(&r.path),
+                    json_string(&r.observed_revision),
+                    json_string(r.motivo)
+                )
+            })
+            .collect();
+        let causa_clave = match &self.causa_clave {
+            Some(k) => json_string(k),
+            None => "null".to_string(),
+        };
+        let hallazgos: Vec<String> = self
+            .hallazgos
+            .iter()
+            .map(|h| {
+                format!(
+                    "{{\"finding_id\":{},\"build\":{},\"created_at_ms\":{},\"instance\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"mark_ids\":{}}}",
+                    json_string(&h.finding_id),
+                    json_string(&h.build),
+                    h.created_at_ms,
+                    json_string(&h.instance),
+                    json_string(&h.journey),
+                    json_string(&h.step_id),
+                    json_string(&h.channel),
+                    u64s_json(&h.mark_ids),
+                )
+            })
+            .collect();
+        format!(
+            "{{\"schema\":{},\"id\":{},\"titulo\":{},\"builds\":{},\"canales\":{},\"comportamiento_esperado\":{},\"comportamiento_observado\":{},\"pasos_minimos\":{},\"pasos_minimos_origen\":{},\"evidencia_depurada\":[{}],\"prueba_regresion\":{},\"referencias_codigo\":[{}],\"referencias_codigo_omitidas\":[{}],\"causa\":{{\"clase\":{},\"clave\":{}}},\"hallazgos\":[{}],\"requiere_revision\":{},\"motivos_revision\":{},\"estado\":{},\"publicado\":false,\"tareas_abiertas\":false,\"entrega\":{{\"permiso_explicito\":false,\"destinos_posibles\":[\"ux-research\",\"backlog\"],\"nota\":{}}}}}",
+            json_string(SCHEMA),
+            json_string(&self.id),
+            json_string(&self.titulo),
+            strings_json(&self.builds),
+            strings_json(&self.canales),
+            esperado,
+            observado,
+            strings_json(&self.pasos_minimos),
+            json_string(self.pasos_minimos_origen),
+            evidencia.join(","),
+            regresion,
+            mostradas.join(","),
+            omitidas.join(","),
+            json_string(self.causa_clase),
+            causa_clave,
+            hallazgos.join(","),
+            self.requiere_revision,
+            strings_json(&self.motivos_revision),
+            json_string("borrador_local"),
+            json_string("Sin permiso explícito no hay entrega, publicación ni escritura: el borrador permanece local hasta que la persona lo revise y autorice un destino."),
+        )
+    }
+
+    /// Informe Markdown del borrador: mismas secciones que el
+    /// JSON (esperado, observado, canales, pasos mínimos,
+    /// evidencia depurada, regresión propuesta, referencias solo
+    /// con revisión coincidente y procedencia).
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("# Propuesta {}\n\n", self.id));
+        out.push_str(&format!("- Título: {}\n", self.titulo));
+        out.push_str(&format!("- Builds: {}\n", self.builds.join(", ")));
+        out.push_str(&format!("- Canales: {}\n", self.canales.join(", ")));
+        match &self.causa_clave {
+            Some(k) => out.push_str(&format!("- Causa ({}) : {}\n", self.causa_clase, k)),
+            None => out.push_str("- Causa (incierta): sin confirmar, sin fusionar\n"),
+        }
+        if self.requiere_revision {
+            out.push_str(&format!(
+                "- Requiere revisión antes de entregar: {}\n",
+                self.motivos_revision.join(", ")
+            ));
+        } else {
+            out.push_str("- Requiere revisión antes de entregar: no\n");
+        }
+        out.push_str("\n## Comportamiento esperado\n\n");
+        match &self.comportamiento_esperado {
+            Some(c) => out.push_str(&format!("{c}\n")),
+            None => out.push_str("No autorizado en los hallazgos: omitido, pide revisión.\n"),
+        }
+        out.push_str("\n## Comportamiento observado\n\n");
+        match &self.comportamiento_observado {
+            Some(h) => {
+                out.push_str(&format!("- Resultado: {}\n", h.outcome));
+                out.push_str(&format!("- Canal: {}\n", h.channel));
+                match &h.attribution {
+                    Some(a) => out.push_str(&format!("- Atribución: {a}\n")),
+                    None => out.push_str("- Atribución: sin acreditar\n"),
+                }
+                out.push_str(&format!("- Motivo: {}\n", h.reason));
+                out.push_str(&format!("- Evidencia presente: {}\n", h.evidence_present.join(", ")));
+            }
+            None => out.push_str("No autorizado en los hallazgos: omitido, pide revisión.\n"),
+        }
+        out.push_str("\n## Pasos mínimos de reproducción\n\n");
+        for (i, s) in self.pasos_minimos.iter().enumerate() {
+            out.push_str(&format!("{}. {}\n", i + 1, s));
+        }
+        out.push_str(&format!(
+            "\nOrigen de los pasos: {}.\n",
+            self.pasos_minimos_origen
+        ));
+        out.push_str("\n## Evidencia depurada\n\n");
+        for e in &self.evidencia_depurada {
+            let names = |fs: &[crate::findings::Fragment]| {
+                fs.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")
+            };
+            out.push_str(&format!("### Hallazgo {}\n\n", e.finding_id));
+            out.push_str(&format!(
+                "- Fragmentos autorizados: {}\n",
+                names(&e.authorized_fragments)
+            ));
+            if e.omitted_fragments.is_empty() {
+                out.push_str("- Fragmentos omitidos: ninguno\n");
+            } else {
+                out.push_str(&format!(
+                    "- Fragmentos omitidos: {}\n",
+                    names(&e.omitted_fragments)
+                ));
+            }
+            match &e.marcas {
+                Some(ms) if !ms.is_empty() => {
+                    for m in ms {
+                        out.push_str(&format!(
+                            "- marca {} (congelada en {} ms): {} hechos, {} descartados, completa: {}\n",
+                            m.mark_id, m.frozen_at_ms, m.fact_count, m.dropped_facts, m.complete
+                        ));
+                    }
+                }
+                Some(_) => out.push_str("- Marcas: sin marcas congeladas autorizadas.\n"),
+                None => out.push_str("- Marcas: no autorizadas, omitidas.\n"),
+            }
+            match &e.pantalla_autorizada {
+                Some(lines) => {
+                    out.push_str("- Pantalla (contenido autorizado por la persona):\n\n```text\n");
+                    for line in lines {
+                        out.push_str(&line.replace("```", "'''"));
+                        out.push('\n');
+                    }
+                    out.push_str("```\n");
+                }
+                None => out.push_str("- Pantalla: no autorizada, omitida.\n"),
+            }
+        }
+        out.push_str("\n## Prueba de regresión propuesta\n\n");
+        out.push_str(&format!(
+            "Escenario {} ({}): {}\n\n",
+            self.prueba_regresion.tarea,
+            self.prueba_regresion.referencia,
+            self.prueba_regresion.descripcion
+        ));
+        for (i, s) in self.prueba_regresion.pasos.iter().enumerate() {
+            out.push_str(&format!("{}. {}\n", i + 1, s));
+        }
+        out.push_str(&format!(
+            "\nHallazgo de ensayo: {}; informe: {}.\n",
+            self.prueba_regresion.hallazgo_ensayo, self.prueba_regresion.informe
+        ));
+        out.push_str("\n## Referencias de código\n\n");
+        if self.referencias_codigo.is_empty() {
+            out.push_str("Ninguna referencia mostrada: solo se muestran las de revisión coincidente.\n");
+        } else {
+            for r in &self.referencias_codigo {
+                out.push_str(&format!("- {} @ {} (revisión coincidente)\n", r.path, r.revision));
+            }
+        }
+        if !self.referencias_codigo_omitidas.is_empty() {
+            out.push_str("\nReferencias omitidas (no mostradas como válidas):\n\n");
+            for r in &self.referencias_codigo_omitidas {
+                out.push_str(&format!(
+                    "- {} @ {}: omitida ({})\n",
+                    r.path, r.observed_revision, r.motivo
+                ));
+            }
+        }
+        out.push_str("\n## Procedencia de los hallazgos\n\n");
+        for h in &self.hallazgos {
+            out.push_str(&format!(
+                "- {} (build {}, caso {}, paso {}, canal {}, creado {} ms, instancia {})\n",
+                h.finding_id, h.build, h.journey, h.step_id, h.channel, h.created_at_ms,
+                h.instance
+            ));
+        }
+        if self.requiere_revision {
+            out.push_str(&format!(
+                "\nPide revisión: {}.\n",
+                self.motivos_revision.join(", ")
+            ));
+        }
+        out.push_str("\n---\nBorrador local generado por Begira desde hallazgos guardados. No se ha publicado ni se ha abierto ninguna tarea; la entrega a ux-research o al flujo Backlog exige permiso explícito.\n");
+        out
+    }
+
+    /// Reconstruye el borrador desde su JSON persistido. Solo se
+    /// acepta el esquema propio ([`SCHEMA`]) con identidad válida
+    /// y referencia de regresión citada; cualquier otra cosa es
+    /// un fichero corrupto, nunca un borrador parcial en silencio.
+    pub fn from_json(text: &str) -> Result<DraftProposal, ProposalError> {
+        let corrupt = || ProposalError::Corrupt;
+        let value = parse_json(text).map_err(|_| ProposalError::Corrupt)?;
+        let obj = value.as_object().ok_or(ProposalError::Corrupt)?;
+        if jstr(obj, "schema").as_deref() != Some(SCHEMA) {
+            return Err(ProposalError::Corrupt);
+        }
+        let id = jstr(obj, "id").ok_or_else(corrupt)?;
+        if !valid_proposal_id(&id) {
+            return Err(ProposalError::Corrupt);
+        }
+        let origen = jstr(obj, "pasos_minimos_origen").ok_or_else(corrupt)?;
+        let pasos_origen: &'static str = match origen.as_str() {
+            "fragmento_reproduccion_autorizado" => "fragmento_reproduccion_autorizado",
+            "procedencia" => "procedencia",
+            _ => return Err(ProposalError::Corrupt),
+        };
+        let causa_obj = jget(obj, "causa").and_then(|v| v.as_object()).ok_or_else(corrupt)?;
+        let causa_clase_raw = jstr(causa_obj, "clase").ok_or_else(corrupt)?;
+        let causa_clase: &'static str = match causa_clase_raw.as_str() {
+            "confirmada" => "confirmada",
+            "incierta" => "incierta",
+            _ => return Err(ProposalError::Corrupt),
+        };
+        let causa_clave = jopt_str(causa_obj, "clave")?;
+        let regresion_obj = jget(obj, "prueba_regresion")
+            .and_then(|v| v.as_object())
+            .ok_or_else(corrupt)?;
+        if jstr(regresion_obj, "referencia").as_deref() != Some(REGRESSION_REFERENCE) {
+            return Err(ProposalError::Corrupt);
+        }
+        let prueba_regresion = RegressionProposal {
+            referencia: REGRESSION_REFERENCE,
+            tarea: "BEG-026",
+            descripcion: "Mismo escenario en contexto limpio y aislado (perfil nuevo, sin cookies ni storage heredados) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE), por el mismo canal de teclado real (Tab hasta el control + Enter): la regresión solo cuenta si la corregida alcanza el control y lo activa por teclado (contador de teclado == 1 y estado «vía teclado»). Un atajo por DOM no es sustituto válido del teclado.",
+            pasos: jstrs(regresion_obj, "pasos").ok_or_else(corrupt)?,
+            hallazgo_ensayo: REGRESSION_TRIAL_FINDING,
+            informe: REGRESSION_REPORT,
+        };
+        Ok(DraftProposal {
+            id,
+            titulo: jstr(obj, "titulo").ok_or_else(corrupt)?,
+            builds: jstrs(obj, "builds").ok_or_else(corrupt)?,
+            canales: jstrs(obj, "canales").ok_or_else(corrupt)?,
+            comportamiento_esperado: jopt_str(obj, "comportamiento_esperado")?,
+            comportamiento_observado: jhechos(obj)?,
+            pasos_minimos: jstrs(obj, "pasos_minimos").ok_or_else(corrupt)?,
+            pasos_minimos_origen: pasos_origen,
+            evidencia_depurada: jevidencia(obj)?,
+            prueba_regresion,
+            referencias_codigo: jmostradas(obj)?,
+            referencias_codigo_omitidas: jomitidas(obj)?,
+            causa_clase,
+            causa_clave,
+            hallazgos: jhallazgos(obj)?,
+            requiere_revision: jbool(obj, "requiere_revision").ok_or_else(corrupt)?,
+            motivos_revision: jstrs(obj, "motivos_revision").ok_or_else(corrupt)?,
+        })
+    }
+}
+
+// ── Acceso tipado al JSON propio (sin dependencias) ──
+
+fn jget<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn jstr(obj: &[(String, Json)], key: &str) -> Option<String> {
+    match jget(obj, key) {
+        Some(Json::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn jbool(obj: &[(String, Json)], key: &str) -> Option<bool> {
+    match jget(obj, key) {
+        Some(Json::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn jnum_u64(value: &Json) -> Option<u64> {
+    match value {
+        Json::Num(n) if n.fract() == 0.0 && *n >= 0.0 && *n <= u64::MAX as f64 => Some(*n as u64),
+        _ => None,
+    }
+}
+
+fn ju64(obj: &[(String, Json)], key: &str) -> Option<u64> {
+    jget(obj, key).and_then(jnum_u64)
+}
+
+fn ju64s(obj: &[(String, Json)], key: &str) -> Option<Vec<u64>> {
+    match jget(obj, key) {
+        Some(Json::Arr(items)) => items.iter().map(jnum_u64).collect(),
+        _ => None,
+    }
+}
+
+fn jstrs(obj: &[(String, Json)], key: &str) -> Option<Vec<String>> {
+    match jget(obj, key) {
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Str(s) => out.push(s.clone()),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn jfragments(
+    obj: &[(String, Json)],
+    key: &str,
+) -> Option<Vec<crate::findings::Fragment>> {
+    jstrs(obj, key).and_then(|names| {
+        let mut out = Vec::with_capacity(names.len());
+        for name in &names {
+            out.push(crate::findings::Fragment::parse(name)?);
+        }
+        Some(out)
+    })
+}
+
+fn jopt_str(obj: &[(String, Json)], key: &str) -> Result<Option<String>, ProposalError> {
+    match jget(obj, key) {
+        Some(Json::Null) | None => Ok(None),
+        Some(Json::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(ProposalError::Corrupt),
+    }
+}
+
+fn jhechos(obj: &[(String, Json)]) -> Result<Option<FindingFacts>, ProposalError> {
+    let corrupt = || ProposalError::Corrupt;
+    match jget(obj, "comportamiento_observado") {
+        Some(Json::Null) | None => Ok(None),
+        Some(Json::Obj(h)) => Ok(Some(FindingFacts {
+            channel: jstr(h, "channel").ok_or_else(corrupt)?,
+            outcome: jstr(h, "outcome").ok_or_else(corrupt)?,
+            attribution: jopt_str(h, "attribution")?,
+            reason: jstr(h, "reason").ok_or_else(corrupt)?,
+            evidence_present: jstrs(h, "evidence_present").ok_or_else(corrupt)?,
+            evidence_satisfied: match jget(h, "evidence_satisfied") {
+                Some(Json::Null) | None => None,
+                Some(Json::Bool(b)) => Some(*b),
+                Some(_) => return Err(ProposalError::Corrupt),
+            },
+            hints_emitted_before: match jget(h, "hints_emitted_before") {
+                Some(Json::Null) | None => None,
+                Some(v) => Some(jnum_u64(v).ok_or_else(corrupt)?),
+            },
+            hints_emitted: ju64(h, "hints_emitted").ok_or_else(corrupt)?,
+            actions_emitted: ju64(h, "actions_emitted").ok_or_else(corrupt)?,
+            blocked_help_requests: ju64(h, "blocked_help_requests").ok_or_else(corrupt)?,
+            minimum_evidence_met: jbool(h, "minimum_evidence_met").ok_or_else(corrupt)?,
+        })),
+        Some(_) => Err(ProposalError::Corrupt),
+    }
+}
+
+fn jevidencia(obj: &[(String, Json)]) -> Result<Vec<EvidenceSection>, ProposalError> {
+    let corrupt = || ProposalError::Corrupt;
+    let items = match jget(obj, "evidencia_depurada") {
+        Some(Json::Arr(items)) => items,
+        _ => return Err(ProposalError::Corrupt),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let e = item.as_object().ok_or_else(corrupt)?;
+        let marcas = match jget(e, "marcas") {
+            Some(Json::Null) | None => None,
+            Some(Json::Arr(ms)) => {
+                let mut parsed = Vec::with_capacity(ms.len());
+                for m in ms {
+                    let m = m.as_object().ok_or_else(corrupt)?;
+                    parsed.push(MarkSummary {
+                        mark_id: ju64(m, "mark_id").ok_or_else(corrupt)?,
+                        frozen_at_ms: ju64(m, "frozen_at_ms").ok_or_else(corrupt)?,
+                        fact_count: ju64(m, "fact_count").ok_or_else(corrupt)? as usize,
+                        dropped_facts: ju64(m, "dropped_facts").ok_or_else(corrupt)?,
+                        complete: jbool(m, "complete").ok_or_else(corrupt)?,
+                    });
+                }
+                Some(parsed)
+            }
+            Some(_) => return Err(ProposalError::Corrupt),
+        };
+        let pantalla = match jget(e, "pantalla") {
+            Some(Json::Null) | None => None,
+            Some(Json::Obj(p)) => Some(jstrs(p, "lineas").ok_or_else(corrupt)?),
+            Some(_) => return Err(ProposalError::Corrupt),
+        };
+        out.push(EvidenceSection {
+            finding_id: jstr(e, "finding_id").ok_or_else(corrupt)?,
+            authorized_fragments: jfragments(e, "authorized_fragments")
+                .ok_or_else(corrupt)?,
+            omitted_fragments: jfragments(e, "omitted_fragments").ok_or_else(corrupt)?,
+            marcas,
+            pantalla_autorizada: pantalla,
+        });
+    }
+    Ok(out)
+}
+
+fn jmostradas(obj: &[(String, Json)]) -> Result<Vec<CodeRefShown>, ProposalError> {
+    let corrupt = || ProposalError::Corrupt;
+    let items = match jget(obj, "referencias_codigo") {
+        Some(Json::Arr(items)) => items,
+        _ => return Err(ProposalError::Corrupt),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let r = item.as_object().ok_or_else(corrupt)?;
+        if jbool(r, "revision_coincidente") != Some(true) {
+            return Err(ProposalError::Corrupt);
+        }
+        out.push(CodeRefShown {
+            path: jstr(r, "ruta").ok_or_else(corrupt)?,
+            revision: jstr(r, "revision").ok_or_else(corrupt)?,
+        });
+    }
+    Ok(out)
+}
+
+fn jomitidas(obj: &[(String, Json)]) -> Result<Vec<CodeRefOmitted>, ProposalError> {
+    let corrupt = || ProposalError::Corrupt;
+    let items = match jget(obj, "referencias_codigo_omitidas") {
+        Some(Json::Arr(items)) => items,
+        _ => return Err(ProposalError::Corrupt),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let r = item.as_object().ok_or_else(corrupt)?;
+        if jstr(r, "motivo").as_deref() != Some(MOTIVE_REVISION_MISMATCH) {
+            return Err(ProposalError::Corrupt);
+        }
+        if jbool(r, "mostrada_como_valida") != Some(false) {
+            return Err(ProposalError::Corrupt);
+        }
+        out.push(CodeRefOmitted {
+            path: jstr(r, "ruta").ok_or_else(corrupt)?,
+            observed_revision: jstr(r, "revision_observada").ok_or_else(corrupt)?,
+            motivo: MOTIVE_REVISION_MISMATCH,
+        });
+    }
+    Ok(out)
+}
+
+fn jhallazgos(obj: &[(String, Json)]) -> Result<Vec<FindingProvenance>, ProposalError> {
+    let corrupt = || ProposalError::Corrupt;
+    let items = match jget(obj, "hallazgos") {
+        Some(Json::Arr(items)) => items,
+        _ => return Err(ProposalError::Corrupt),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let h = item.as_object().ok_or_else(corrupt)?;
+        out.push(FindingProvenance {
+            finding_id: jstr(h, "finding_id").ok_or_else(corrupt)?,
+            build: jstr(h, "build").ok_or_else(corrupt)?,
+            created_at_ms: ju64(h, "created_at_ms").ok_or_else(corrupt)?,
+            instance: jstr(h, "instance").ok_or_else(corrupt)?,
+            journey: jstr(h, "journey").ok_or_else(corrupt)?,
+            step_id: jstr(h, "step_id").ok_or_else(corrupt)?,
+            channel: jstr(h, "channel").ok_or_else(corrupt)?,
+            mark_ids: ju64s(h, "mark_ids").ok_or_else(corrupt)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Error del almacén local de borradores y de la entrega.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalError {
+    /// Identidad mal formada (nunca se resuelve como ruta).
+    InvalidId,
+    /// No hay borrador con esa identidad en este directorio.
+    NotFound(String),
+    /// El fichero persistido no se reconoce como borrador.
+    Corrupt,
+    /// Fallo de lectura/escritura en el directorio local.
+    Io(String),
+    /// Entrega sin permiso explícito: no hay entrega, publicación
+    /// ni escritura alguna (AC#3).
+    PermissionRequired,
+    /// Destino de entrega desconocido.
+    InvalidDestino,
+}
+
+impl ProposalError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProposalError::InvalidId => "invalid_proposal_id",
+            ProposalError::NotFound(_) => "proposal_not_found",
+            ProposalError::Corrupt => "proposal_corrupt",
+            ProposalError::Io(_) => "proposal_store_io",
+            ProposalError::PermissionRequired => "permiso_explicito_requerido",
+            ProposalError::InvalidDestino => "invalid_destino",
+        }
+    }
+}
+
+/// Almacén local de borradores: un directorio, un fichero
+/// `<identidad>.json` por borrador (`0600`, escritura por
+/// renombre desde un temporal del mismo directorio), como el
+/// almacén de hallazgos de BEG-025 pero para borradores. Guardar
+/// el mismo borrador (identidad determinista) sobrescribe su
+/// propio fichero: regenerar un caso repetido no lo duplica.
+pub struct ProposalStore {
+    dir: PathBuf,
+}
+
+impl ProposalStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Self { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path_for(&self, id: &str) -> Result<PathBuf, ProposalError> {
+        if !valid_proposal_id(id) {
+            return Err(ProposalError::InvalidId);
+        }
+        Ok(self.dir.join(format!("{id}.json")))
+    }
+
+    /// Persiste el borrador en su propio fichero (temporal +
+    /// renombre, como BEG-025). Es la única escritura de este
+    /// módulo fuera de memoria, y queda dentro del almacén local.
+    pub fn save(&self, draft: &DraftProposal) -> Result<(), ProposalError> {
+        let path = self.path_for(&draft.id)?;
+        let tmp = self.dir.join(format!("{}.tmp", draft.id));
+        std::fs::write(&tmp, format!("{}\n", draft.to_json()))
+            .map_err(|e| ProposalError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| ProposalError::Io(e.to_string()))
+    }
+
+    /// Recupera un borrador por identidad.
+    pub fn get(&self, id: &str) -> Result<DraftProposal, ProposalError> {
+        let path = self.path_for(id)?;
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ProposalError::NotFound(id.to_string())
+            } else {
+                ProposalError::Io(e.to_string())
+            }
+        })?;
+        DraftProposal::from_json(&text)
+    }
+
+    /// Todos los borradores del directorio, ordenados por
+    /// identidad, más el conteo de ficheros no reconocidos.
+    pub fn load_all(&self) -> Result<(Vec<DraftProposal>, usize), ProposalError> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) => return Err(ProposalError::Io(e.to_string())),
+        };
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| ProposalError::Io(e.to_string()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("proposal-") && name.ends_with(".json") {
+                names.push(name);
+            }
+        }
+        names.sort();
+        let mut drafts = Vec::new();
+        let mut corrupt = 0usize;
+        for name in names {
+            let id = &name[..name.len() - ".json".len()];
+            match self.get(id) {
+                Ok(d) => drafts.push(d),
+                Err(_) => corrupt += 1,
+            }
+        }
+        drafts.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok((drafts, corrupt))
+    }
+}
+
+/// Destino de entrega autorizado (AC#3): etiquetas del paquete de
+/// entrega, nunca escrituras de este módulo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destino {
+    UxResearch,
+    Backlog,
+}
+
+impl Destino {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Destino::UxResearch => "ux-research",
+            Destino::Backlog => "backlog",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ux-research" => Some(Destino::UxResearch),
+            "backlog" => Some(Destino::Backlog),
+            _ => None,
+        }
+    }
+}
+
+/// Paquete de entrega en memoria: el borrador revisado listo
+/// para que el flujo destino (ux-research o el flujo Backlog
+/// autorizado) lo reciba. Begira no publica ni abre tareas al
+/// construirlo: declara `publicado:false` y
+/// `tareas_abiertas:false` siempre, y no escribe ningún fichero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub destino: Destino,
+    pub propuesta_id: String,
+    pub borrador_json: String,
+    pub borrador_markdown: String,
+}
+
+impl Handoff {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"destino\":{},\"propuesta_id\":{},\"permiso_explicito\":true,\"publicado\":false,\"tareas_abiertas\":false,\"borrador\":{},\"borrador_markdown\":{}}}",
+            json_string(self.destino.as_str()),
+            json_string(&self.propuesta_id),
+            self.borrador_json,
+            json_string(&self.borrador_markdown),
+        )
+    }
+}
+
+/// Entrega un borrador revisado a un destino autorizado (AC#3).
+/// Sin permiso explícito: [`ProposalError::PermissionRequired`]
+/// y cero efectos (ni publicación, ni escritura, ni llamada
+/// externa). Con permiso: devuelve el paquete en memoria para
+/// el flujo destino; la publicación, si ocurre, es posterior y
+/// ajena a este módulo.
+pub fn deliver(
+    draft: &DraftProposal,
+    destino: Destino,
+    permiso_explicito: bool,
+) -> Result<Handoff, ProposalError> {
+    if !permiso_explicito {
+        return Err(ProposalError::PermissionRequired);
+    }
+    Ok(Handoff {
+        destino,
+        propuesta_id: draft.id.clone(),
+        borrador_json: draft.to_json(),
+        borrador_markdown: draft.to_markdown(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::findings::{Fragment, ALL_FRAGMENTS};
+
+    const SENTINEL: &str = "BEG027-SENTINEL-51aa-no-autorizado";
+
+    fn hechos(channel: &str) -> FindingFacts {
+        FindingFacts {
+            channel: channel.to_string(),
+            outcome: "failure".to_string(),
+            attribution: Some("autonomous".to_string()),
+            reason: "screen_contradicts_condition".to_string(),
+            evidence_present: vec!["screen".to_string()],
+            evidence_satisfied: Some(false),
+            hints_emitted_before: Some(0),
+            hints_emitted: 0,
+            actions_emitted: 0,
+            blocked_help_requests: 0,
+            minimum_evidence_met: false,
+        }
+    }
+
+    fn finding(
+        id: &str,
+        build: &str,
+        channel: &str,
+        step_id: &str,
+        created_at_ms: u64,
+        authorized: &[Fragment],
+    ) -> SavedFinding {
+        let has = |f: Fragment| authorized.contains(&f);
+        let omitted: Vec<Fragment> = ALL_FRAGMENTS
+            .iter()
+            .copied()
+            .filter(|f| !authorized.contains(f))
+            .collect();
+        SavedFinding {
+            id: id.to_string(),
+            build: build.to_string(),
+            created_at_ms,
+            instance: "inst-test".to_string(),
+            journey: "locate-project".to_string(),
+            step_id: step_id.to_string(),
+            channel: channel.to_string(),
+            silent: false,
+            mark_ids: vec![7],
+            authorized_fragments: authorized.to_vec(),
+            omitted_fragments: omitted,
+            pantalla_lineas_no_guardadas: if has(Fragment::Pantalla) { 0 } else { 3 },
+            criterio: has(Fragment::Criterio)
+                .then(|| "la pantalla muestra la carpeta del proyecto".to_string()),
+            hechos: has(Fragment::Hechos).then(|| hechos(channel)),
+            hipotesis: has(Fragment::Hipotesis)
+                .then(|| vec!["condition_contradicted_unconfirmed".to_string()]),
+            reproduccion: has(Fragment::Reproduccion).then(|| {
+                vec![
+                    format!("Iniciar el caso en el canal {channel}"),
+                    format!("Llegar al paso «{step_id}»"),
+                ]
+            }),
+            marcas: has(Fragment::Marcas).then(|| {
+                vec![MarkSummary {
+                    mark_id: 7,
+                    frozen_at_ms: 123_456,
+                    fact_count: 3,
+                    dropped_facts: 0,
+                    complete: true,
+                }]
+            }),
+            // La pantalla no autorizada ni siquiera existe en el
+            // hallazgo persistido, como en BEG-025.
+            pantalla: has(Fragment::Pantalla)
+                .then(|| vec![format!("linea con {SENTINEL}")]),
+            pantalla_truncada: false,
+        }
+    }
+
+    fn full(id: &str, build: &str, channel: &str, step: &str, created: u64) -> SavedFinding {
+        finding(
+            id,
+            build,
+            channel,
+            step,
+            created,
+            &[
+                Fragment::Criterio,
+                Fragment::Hechos,
+                Fragment::Hipotesis,
+                Fragment::Reproduccion,
+                Fragment::Marcas,
+            ],
+        )
+    }
+
+    fn confirmed() -> CauseClaim {
+        CauseClaim::from_key(FindingKey::Shared {
+            rule: "inspector:btn".to_string(),
+            component: "exportar-png".to_string(),
+            variant: None,
+        })
+    }
+
+    #[test]
+    fn draft_contains_expected_observed_channel_steps_evidence_and_regression() {
+        let f = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let drafts = build_proposals(
+            &[ProposalInput {
+                finding: f,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        assert_eq!(drafts.len(), 1);
+        let d = &drafts[0];
+        assert!(!d.requiere_revision, "causa confirmada con todo: {:?}", d.motivos_revision);
+        assert_eq!(
+            d.comportamiento_esperado.as_deref(),
+            Some("la pantalla muestra la carpeta del proyecto")
+        );
+        assert_eq!(d.comportamiento_observado.as_ref().unwrap().outcome, "failure");
+        assert_eq!(d.canales, vec!["teclado".to_string()]);
+        assert_eq!(d.pasos_minimos_origen, "fragmento_reproduccion_autorizado");
+        assert_eq!(d.pasos_minimos.len(), 2);
+        let json = d.to_json();
+        for needle in [
+            "\"comportamiento_esperado\":\"la pantalla muestra la carpeta del proyecto\"",
+            "\"comportamiento_observado\":{",
+            "\"canales\":[\"teclado\"]",
+            "\"pasos_minimos\":[",
+            "\"evidencia_depurada\":[{",
+            "\"mark_id\":7",
+            "\"prueba_regresion\":{",
+            "\"tarea\":\"BEG-026\"",
+            "\"referencia\":\"lab/026-regresion/run_regression.py\"",
+            "\"publicado\":false",
+            "\"tareas_abiertas\":false",
+            "\"permiso_explicito\":false",
+        ] {
+            assert!(json.contains(needle), "falta {needle}: {json}");
+        }
+        let md = d.to_markdown();
+        for needle in [
+            "## Comportamiento esperado",
+            "## Comportamiento observado",
+            "## Pasos mínimos de reproducción",
+            "## Evidencia depurada",
+            "## Prueba de regresión propuesta",
+            "No se ha publicado ni se ha abierto ninguna tarea",
+        ] {
+            assert!(md.contains(needle), "falta {needle} en markdown: {md}");
+        }
+        // El centinela no autorizado no aparece en ningún formato.
+        assert!(!json.contains(SENTINEL), "centinela en json: {json}");
+        assert!(!md.contains(SENTINEL), "centinela en md: {md}");
+        assert!(json.contains("\"pantalla\":null"), "omitida declarada: {json}");
+        // Ida y vuelta por el almacén (reinicio).
+        let loaded = DraftProposal::from_json(&json).unwrap();
+        assert_eq!(loaded, *d, "ida y vuelta del borrador");
+    }
+
+    #[test]
+    fn two_views_same_confirmed_cause_merge_with_both_provenances() {
+        let a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let b = full("finding-222-2-0", "0.1.0", "raton", "exportar", 200);
+        let drafts = build_proposals(
+            &[
+                ProposalInput {
+                    finding: a,
+                    cause: confirmed(),
+                },
+                ProposalInput {
+                    finding: b,
+                    cause: confirmed(),
+                },
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(drafts.len(), 1, "misma causa confirmada y build: una propuesta");
+        let d = &drafts[0];
+        assert!(!d.requiere_revision, "{:?}", d.motivos_revision);
+        assert_eq!(d.hallazgos.len(), 2, "ambas procedencias conservadas");
+        assert_eq!(d.hallazgos[0].finding_id, "finding-111-1-0");
+        assert_eq!(d.hallazgos[1].finding_id, "finding-222-2-0");
+        assert_eq!(d.canales, vec!["teclado".to_string(), "raton".to_string()]);
+        let json = d.to_json();
+        assert!(json.contains("finding-111-1-0") && json.contains("finding-222-2-0"), "{json}");
+        assert!(json.contains("\"clase\":\"confirmada\""), "{json}");
+    }
+
+    #[test]
+    fn repeated_same_finding_does_not_duplicate_proposal() {
+        let f = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let inputs = vec![
+            ProposalInput {
+                finding: f.clone(),
+                cause: confirmed(),
+            },
+            ProposalInput {
+                finding: f.clone(),
+                cause: confirmed(),
+            },
+        ];
+        let drafts = build_proposals(&inputs, &[], None);
+        assert_eq!(drafts.len(), 1, "entrada repetida: un borrador");
+        assert_eq!(drafts[0].hallazgos.len(), 1, "sin procedencia duplicada");
+        // Y regenerar+guardar dos veces el mismo caso deja un
+        // solo fichero (identidad determinista) en el almacén.
+        let again = build_proposals(&inputs[..1], &[], None);
+        assert_eq!(again[0].id, drafts[0].id, "identidad determinista");
+        let dir = std::env::temp_dir().join(format!("begira-proposal-rep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ProposalStore::new(&dir);
+        store.save(&drafts[0]).unwrap();
+        store.save(&again[0]).unwrap();
+        let (all, corrupt) = store.load_all().unwrap();
+        assert_eq!(all.len(), 1, "un solo borrador persistido");
+        assert_eq!(corrupt, 0);
+        assert_eq!(all[0], drafts[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn other_version_separates_and_asks_review() {
+        let a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let b = full("finding-222-2-0", "0.2.0", "teclado", "exportar", 200);
+        let drafts = build_proposals(
+            &[
+                ProposalInput {
+                    finding: a,
+                    cause: confirmed(),
+                },
+                ProposalInput {
+                    finding: b,
+                    cause: confirmed(),
+                },
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(drafts.len(), 2, "otra versión: borradores separados, sin fusionar");
+        for d in &drafts {
+            assert!(d.requiere_revision, "pide revisión: {}", d.id);
+            assert!(
+                d.motivos_revision.contains(&MOTIVE_OTHER_VERSION.to_string()),
+                "{:?}",
+                d.motivos_revision
+            );
+            assert_eq!(d.hallazgos.len(), 1);
+        }
+        assert_ne!(drafts[0].id, drafts[1].id);
+        assert!(drafts[0].to_markdown().contains("Pide revisión"), "markdown lo declara");
+    }
+
+    #[test]
+    fn uncertain_cause_never_merges_and_asks_review() {
+        let a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let b = full("finding-222-2-0", "0.1.0", "teclado", "exportar", 200);
+        let drafts = build_proposals(
+            &[
+                ProposalInput {
+                    finding: a,
+                    cause: CauseClaim::Uncertain,
+                },
+                ProposalInput {
+                    finding: b,
+                    cause: CauseClaim::Uncertain,
+                },
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(drafts.len(), 2, "incierta: sin fusionar jamás");
+        for d in &drafts {
+            assert!(d.requiere_revision);
+            assert!(d.motivos_revision.contains(&MOTIVE_UNCERTAIN_CAUSE.to_string()));
+            assert_eq!(d.causa_clase, "incierta");
+            assert_eq!(d.causa_clave, None);
+        }
+        // Una clave sin componente confirmado (BEG-013 sin
+        // fusionar) se degrada a incierta.
+        let degraded = CauseClaim::from_key(FindingKey::Unshared {
+            attempt_id: "intento-1".to_string(),
+        });
+        assert_eq!(degraded, CauseClaim::Uncertain);
+    }
+
+    #[test]
+    fn code_reference_only_shown_when_revision_matches() {
+        let f = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let refs = vec![
+            CodeRefInput {
+                path: "src/exportar.rs".to_string(),
+                observed_revision: "abc123".to_string(),
+            },
+            CodeRefInput {
+                path: "src/otra.rs".to_string(),
+                observed_revision: "vieja99".to_string(),
+            },
+        ];
+        let drafts = build_proposals(
+            &[ProposalInput {
+                finding: f.clone(),
+                cause: confirmed(),
+            }],
+            &refs,
+            Some("abc123"),
+        );
+        let d = &drafts[0];
+        assert_eq!(d.referencias_codigo.len(), 1, "solo la coincidente se muestra");
+        assert_eq!(d.referencias_codigo[0].path, "src/exportar.rs");
+        assert_eq!(d.referencias_codigo_omitidas.len(), 1);
+        assert_eq!(d.referencias_codigo_omitidas[0].path, "src/otra.rs");
+        assert_eq!(d.referencias_codigo_omitidas[0].motivo, MOTIVE_REVISION_MISMATCH);
+        let json = d.to_json();
+        // La omitida jamás aparece como válida: su ruta solo vive
+        // en la lista de omitidas, con mostrada_como_valida:false.
+        assert!(json.contains("\"mostrada_como_valida\":false"), "{json}");
+        assert!(json.contains("\"revision_coincidente\":true"), "{json}");
+        let md = d.to_markdown();
+        assert!(md.contains("src/exportar.rs @ abc123 (revisión coincidente)"), "{md}");
+        assert!(md.contains("omitida (revision_no_coincide)"), "{md}");
+        // Sin revisión de contraste: ninguna se muestra.
+        let no_ref = build_proposals(
+            &[ProposalInput {
+                finding: f,
+                cause: confirmed(),
+            }],
+            &refs,
+            None,
+        );
+        assert!(no_ref[0].referencias_codigo.is_empty(), "sin contraste no se muestra nada");
+        assert_eq!(no_ref[0].referencias_codigo_omitidas.len(), 2);
+    }
+
+    #[test]
+    fn missing_authorized_expected_or_observed_asks_review() {
+        let f = finding(
+            "finding-111-1-0",
+            "0.1.0",
+            "teclado",
+            "exportar",
+            100,
+            &[Fragment::Marcas],
+        );
+        let drafts = build_proposals(
+            &[ProposalInput {
+                finding: f,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        let d = &drafts[0];
+        assert!(d.requiere_revision);
+        assert!(d.motivos_revision.contains(&MOTIVE_MISSING_EXPECTED.to_string()));
+        assert!(d.motivos_revision.contains(&MOTIVE_MISSING_OBSERVED.to_string()));
+        assert_eq!(d.comportamiento_esperado, None);
+        // Los pasos mínimos se derivan solo de la procedencia y
+        // el origen queda declarado.
+        assert_eq!(d.pasos_minimos_origen, "procedencia");
+        assert_eq!(d.pasos_minimos.len(), 2);
+        let json = d.to_json();
+        assert!(!json.contains(SENTINEL), "{json}");
+        assert!(json.contains("\"comportamiento_esperado\":null"), "{json}");
+    }
+
+    #[test]
+    fn authorized_pantalla_enters_marked_unauthorized_never() {
+        // Autorizada en el hallazgo: entra marcada como tal.
+        let with = finding(
+            "finding-111-1-0",
+            "0.1.0",
+            "teclado",
+            "exportar",
+            100,
+            &[Fragment::Criterio, Fragment::Hechos, Fragment::Pantalla],
+        );
+        let d = build_proposals(
+            &[ProposalInput {
+                finding: with,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        let json = d[0].to_json();
+        assert!(json.contains(SENTINEL), "autorizado sí entra: {json}");
+        assert!(json.contains("\"autorizado_por_la_persona\":true"), "{json}");
+        // No autorizada: ausente en JSON y Markdown (ya cubierto
+        // en el primer test, aquí con el hallazgo mínimo).
+        let without = finding(
+            "finding-222-2-0",
+            "0.1.0",
+            "teclado",
+            "exportar",
+            100,
+            &[Fragment::Hechos],
+        );
+        let d2 = build_proposals(
+            &[ProposalInput {
+                finding: without,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        assert!(!d2[0].to_json().contains(SENTINEL));
+        assert!(!d2[0].to_markdown().contains(SENTINEL));
+    }
+
+    #[test]
+    fn deliver_requires_explicit_permission_and_writes_nothing() {
+        let f = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let d = build_proposals(
+            &[ProposalInput {
+                finding: f,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        )
+        .into_iter()
+        .next()
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("begira-proposal-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ProposalStore::new(&dir);
+        store.save(&d).unwrap();
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        // Sin permiso: error declarado y cero escrituras nuevas.
+        let denied = deliver(&d, Destino::UxResearch, false);
+        assert_eq!(denied.unwrap_err(), ProposalError::PermissionRequired);
+        assert_eq!(
+            ProposalError::PermissionRequired.as_str(),
+            "permiso_explicito_requerido"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before, "sin permiso no escribe");
+        // Con permiso: paquete para ux-research y para backlog,
+        // sin publicar ni abrir tareas, sin tocar el almacén.
+        for destino in [Destino::UxResearch, Destino::Backlog] {
+            let h = deliver(&d, destino, true).unwrap();
+            assert_eq!(h.propuesta_id, d.id);
+            let json = h.to_json();
+            assert!(json.contains(&format!("\"destino\":\"{}\"", destino.as_str())), "{json}");
+            assert!(json.contains("\"permiso_explicito\":true"), "{json}");
+            assert!(json.contains("\"publicado\":false"), "{json}");
+            assert!(json.contains("\"tareas_abiertas\":false"), "{json}");
+            assert!(json.contains("\"borrador\":{"), "{json}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before, "entregar tampoco escribe ficheros");
+        assert_eq!(Destino::parse("ux-research"), Some(Destino::UxResearch));
+        assert_eq!(Destino::parse("backlog"), Some(Destino::Backlog));
+        assert_eq!(Destino::parse("issues"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_surface_has_no_network_or_external_processes() {
+        // Demostrable por diseño: el fuente no contiene
+        // invocaciones de red ni de procesos externos (los
+        // fragmentos de aguja se parten para no casar consigo
+        // mismos). El destino backlog es una etiqueta del
+        // paquete en memoria, no una escritura.
+        let src = include_str!("proposal.rs");
+        for needle in [
+            ["std::process::", "Command"].concat(),
+            ["Tcp", "Stream"].concat(),
+            ["Udp", "Socket"].concat(),
+            ["req", "west"].concat(),
+            ["cu", "rl"].concat(),
+        ] {
+            assert!(!src.contains(&needle), "superficie inesperada en proposal: {needle}");
+        }
+    }
+}
