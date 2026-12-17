@@ -44,7 +44,7 @@ pub const MAX_SAMPLES: usize = 3;
 const MAX_TOKEN_LEN: usize = 128;
 const MAX_FONT_LEN: usize = 80;
 
-fn valid_token(value: &str) -> bool {
+pub(crate) fn valid_token(value: &str) -> bool {
     !value.is_empty()
         && value.chars().count() <= MAX_TOKEN_LEN
         && !value.chars().any(|c| c < ' ' || c == '\u{7f}')
@@ -52,7 +52,7 @@ fn valid_token(value: &str) -> bool {
         && !value.contains('\\')
 }
 
-fn valid_font(value: &str) -> bool {
+pub(crate) fn valid_font(value: &str) -> bool {
     !value.is_empty()
         && value.chars().count() <= MAX_FONT_LEN
         && !value.chars().any(|c| c < ' ' || c == '\u{7f}')
@@ -607,11 +607,11 @@ pub fn compare(request: &ComparisonRequest, samples: &[StageSample]) -> Report {
 
 // ── Entrada JSON (muestras ya disponibles, nunca una exportación) ──
 
-fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+pub(crate) fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
     obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-fn note_dropped(dropped: &mut Vec<String>, obj: &[(String, Json)], allowed: &[&str], prefix: &str) {
+pub(crate) fn note_dropped(dropped: &mut Vec<String>, obj: &[(String, Json)], allowed: &[&str], prefix: &str) {
     for (key, _) in obj {
         if !allowed.contains(&key.as_str()) {
             let name = format!("{prefix}{key}");
@@ -622,7 +622,7 @@ fn note_dropped(dropped: &mut Vec<String>, obj: &[(String, Json)], allowed: &[&s
     }
 }
 
-fn str_field(obj: &[(String, Json)], key: &str) -> Result<String, String> {
+pub(crate) fn str_field(obj: &[(String, Json)], key: &str) -> Result<String, String> {
     match obj_get(obj, key) {
         Some(Json::Str(s)) => Ok(s.clone()),
         _ => Err(format!("campo {key} ausente o no textual")),
@@ -636,7 +636,7 @@ fn opt_str_field(obj: &[(String, Json)], key: &str) -> Option<String> {
     }
 }
 
-fn uint_field(obj: &[(String, Json)], key: &str) -> Result<u32, String> {
+pub(crate) fn uint_field(obj: &[(String, Json)], key: &str) -> Result<u32, String> {
     match obj_get(obj, key) {
         Some(Json::Num(n)) if n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64 => {
             Ok(*n as u32)
@@ -645,7 +645,7 @@ fn uint_field(obj: &[(String, Json)], key: &str) -> Result<u32, String> {
     }
 }
 
-fn parse_stamp(value: &Json, dropped: &mut Vec<String>) -> Result<Stamp, String> {
+pub(crate) fn parse_stamp(value: &Json, dropped: &mut Vec<String>) -> Result<Stamp, String> {
     let obj = value.as_object().ok_or("sello no objeto")?;
     note_dropped(
         dropped,
@@ -662,7 +662,7 @@ fn parse_stamp(value: &Json, dropped: &mut Vec<String>) -> Result<Stamp, String>
     })
 }
 
-fn parse_style(value: &Json, dropped: &mut Vec<String>, prefix: &str) -> Result<TextStyle, String> {
+pub(crate) fn parse_style(value: &Json, dropped: &mut Vec<String>, prefix: &str) -> Result<TextStyle, String> {
     let obj = value.as_object().ok_or("estilo no objeto")?;
     note_dropped(
         dropped,
@@ -677,7 +677,7 @@ fn parse_style(value: &Json, dropped: &mut Vec<String>, prefix: &str) -> Result<
     })
 }
 
-fn parse_measurement(value: &Json) -> Result<Option<Measurement>, String> {
+pub(crate) fn parse_measurement(value: &Json) -> Result<Option<Measurement>, String> {
     if matches!(value, Json::Null) {
         return Ok(None);
     }
@@ -701,7 +701,7 @@ fn parse_measurement(value: &Json) -> Result<Option<Measurement>, String> {
     }))
 }
 
-fn opt_measurement(obj: &[(String, Json)], key: &str) -> Result<Option<Measurement>, String> {
+pub(crate) fn opt_measurement(obj: &[(String, Json)], key: &str) -> Result<Option<Measurement>, String> {
     match obj_get(obj, key) {
         None | Some(Json::Null) => Ok(None),
         Some(v) => parse_measurement(v),
@@ -721,7 +721,7 @@ fn parse_origin(value: &Json) -> Result<SampleOrigin, String> {
     }
 }
 
-fn parse_sample(value: &Json, dropped: &mut Vec<String>) -> Result<StageSample, String> {
+pub(crate) fn parse_sample(value: &Json, dropped: &mut Vec<String>) -> Result<StageSample, String> {
     let obj = value.as_object().ok_or("muestra no objeto")?;
     note_dropped(
         dropped,

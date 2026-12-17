@@ -30,6 +30,7 @@ mod correlation;
 mod evidence;
 mod findings;
 mod guide;
+mod internal_measure;
 mod mcp;
 mod mcpclient;
 mod nextdraw;
@@ -398,6 +399,16 @@ fn print_help() {
          \x20                                exporta: la muestra exportada\n\
          \x20                                solo vale desde una copia\n\
          \x20                                autorizada.\n\
+         \x20                                `explain` (BEG-035): sobre la\n\
+         \x20                                misma comparación, vincula una\n\
+         \x20                                medida interna autorizada (mismo\n\
+         \x20                                texto, revisión, vista, destino y\n\
+         \x20                                operación exactos) y acota si el\n\
+         \x20                                recorte nace en la medición o en\n\
+         \x20                                la caja de exportación. Sin puente\n\
+         \x20                                conserva el diagnóstico y declara\n\
+         \x20                                la falta de medida interna, sin\n\
+         \x20                                guardar nada.\n\
          \n\
          begira acp --prompt TEXTO [--cwd DIR] [--socket RUTA]\n\
          \x20                                [--with-mcp-context]\n\
@@ -828,7 +839,8 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
     let usage = "uso: begira nextdraw resolve --container ID --instance I --document D \
                  --source S --revision R --view V  (lecturas JSONL por stdin)\n\
                  uso: begira nextdraw diagnose\n\
-                 uso: begira nextdraw compare [--file FICHERO]  (muestras JSON por stdin o fichero, BEG-019)";
+                 uso: begira nextdraw compare [--file FICHERO]  (muestras JSON por stdin o fichero, BEG-019)\n\
+                 uso: begira nextdraw explain [--file FICHERO]  (comparación + medida interna autorizada, BEG-035)";
     let mut container: Option<String> = None;
     let mut instance_raw: Option<String> = None;
     let mut document: Option<String> = None;
@@ -837,6 +849,7 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
     let mut view: Option<String> = None;
     let mut diagnose = false;
     let mut compare = false;
+    let mut explain = false;
     let mut compare_file: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -844,7 +857,8 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
             "resolve" => {}
             "diagnose" => diagnose = true,
             "compare" => compare = true,
-            "--file" if compare => {
+            "explain" => explain = true,
+            "--file" if compare || explain => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     eprintln!("begira nextdraw: --file necesita un valor\n{usage}");
@@ -876,8 +890,8 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
         }
         i += 1;
     }
-    if compare {
-        // BEG-019: solo consume muestras ya disponibles (stdin o
+    if compare || explain {
+        // BEG-019/BEG-035: solo consume muestras ya disponibles (stdin o
         // --file). No abre el puente ni exporta nada: la comparación
         // es pura y las exportaciones adicionales, si existen, las
         // hizo la copia autorizada antes de entregar la muestra.
@@ -898,6 +912,37 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
                 t
             }
         };
+        if explain {
+            // BEG-035: conserva el diagnóstico de representación y
+            // acota medición/caja solo con una muestra de medida
+            // interna vinculada en texto, revisión, vista, destino
+            // y operación exactos. Nunca exporta ni guarda.
+            return match internal_measure::parse_input(&input) {
+                Ok(input) => {
+                    let report = representation::compare(&input.request, &input.samples);
+                    let reference = internal_measure::reference_from(&input.samples);
+                    let mut origin = internal_measure::explain(
+                        &input.origin,
+                        &input.bridge,
+                        input.internal_measure.as_ref(),
+                        reference,
+                        report.verdict,
+                        report.stage,
+                    );
+                    origin.dropped_fields = input.dropped.clone();
+                    let clean = origin.is_clean();
+                    println!("{}", origin.render_json());
+                    if clean { 0 } else { 1 }
+                }
+                Err(reason) => {
+                    println!(
+                        "{{\"state\":\"error\",\"kind\":\"invalid_input\",\"reason\":{}}}",
+                        crate::tabhost::json_string(&reason)
+                    );
+                    1
+                }
+            };
+        }
         return match representation::parse_input(&input) {
             Ok((request, samples, dropped)) => {
                 let mut report = representation::compare(&request, &samples);
