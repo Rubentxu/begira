@@ -44,6 +44,7 @@ mod representation;
 mod pty;
 mod remote;
 mod repetition;
+mod save_watch;
 mod screen;
 mod serve;
 mod shoulder;
@@ -840,7 +841,8 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
                  --source S --revision R --view V  (lecturas JSONL por stdin)\n\
                  uso: begira nextdraw diagnose\n\
                  uso: begira nextdraw compare [--file FICHERO]  (muestras JSON por stdin o fichero, BEG-019)\n\
-                 uso: begira nextdraw explain [--file FICHERO]  (comparación + medida interna autorizada, BEG-035)";
+                 uso: begira nextdraw explain [--file FICHERO]  (comparación + medida interna autorizada, BEG-035)\n\
+                 uso: begira nextdraw watch [--file FICHERO]  (recibos ya escuchados del canal natural, BEG-018)";
     let mut container: Option<String> = None;
     let mut instance_raw: Option<String> = None;
     let mut document: Option<String> = None;
@@ -850,6 +852,7 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
     let mut diagnose = false;
     let mut compare = false;
     let mut explain = false;
+    let mut watch = false;
     let mut compare_file: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -858,7 +861,8 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
             "diagnose" => diagnose = true,
             "compare" => compare = true,
             "explain" => explain = true,
-            "--file" if compare || explain => {
+            "watch" => watch = true,
+            "--file" if compare || explain || watch => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     eprintln!("begira nextdraw: --file necesita un valor\n{usage}");
@@ -890,7 +894,7 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
         }
         i += 1;
     }
-    if compare || explain {
+    if compare || explain || watch {
         // BEG-019/BEG-035: solo consume muestras ya disponibles (stdin o
         // --file). No abre el puente ni exporta nada: la comparación
         // es pura y las exportaciones adicionales, si existen, las
@@ -912,6 +916,30 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
                 t
             }
         };
+        if watch {
+            // BEG-018: escucha pasiva del recibo natural. Solo decide
+            // sobre recibos ya escuchados por el anfitrión: nunca llama
+            // a whenIdle ni a nada que solicite escritura (la firma de
+            // save_watch::watch no admite esa capacidad). Sin recibo
+            // coincidente queda sin confirmar, jamás éxito por espera.
+            return match save_watch::parse_input(&input) {
+                Ok(input) => {
+                    let mut report =
+                        save_watch::watch(&input.expected, &input.receipts);
+                    report.dropped_fields = input.dropped.clone();
+                    let confirmed = report.confirmed;
+                    println!("{}", report.render_json(&input.expected));
+                    if confirmed { 0 } else { 1 }
+                }
+                Err(reason) => {
+                    println!(
+                        "{{\"state\":\"error\",\"kind\":\"invalid_input\",\"reason\":{}}}",
+                        crate::tabhost::json_string(&reason)
+                    );
+                    1
+                }
+            };
+        }
         if explain {
             // BEG-035: conserva el diagnóstico de representación y
             // acota medición/caja solo con una muestra de medida
