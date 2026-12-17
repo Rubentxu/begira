@@ -5,6 +5,8 @@
 //! - El hijo recibe stdin nulo (nadie puede enviarle teclas por aquí),
 //!   stdout/stderr heredados (la salida no se guarda ni se publica).
 //! - Ninguna respuesta incluye argv, stdin ni entorno del hijo.
+//! - La ventana de evidencia (BEG-005) solo guarda metadatos de las
+//!   transiciones de estado, en memoria y nunca en disco.
 //! - Desconectar un cliente no afecta al hijo: cada conexión es un hilo.
 //! - Al terminar el hijo, el resultado se conserva durante
 //!   `retain` para consultas tardías, salvo revocación previa.
@@ -21,9 +23,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::evidence::{
+    render_marks_json, Actor, EvidenceWindow, InstanceId, Source, SystemClock, WindowConfig,
+};
 use crate::protocol::{
-    parse_request_head, parse_timeout_ms, render_http_response, render_state_json, Outcome,
-    Request, Route, SessionState, REVOKED_JSON,
+    parse_id_param, parse_request_head, parse_timeout_ms, render_http_response, render_state_json,
+    Outcome, Request, Route, SessionState, REVOKED_JSON,
 };
 
 struct Shared {
@@ -35,6 +40,9 @@ struct Shared {
 struct Inner {
     state: Mutex<Shared>,
     cond: Condvar,
+    /// Ventana de evidencia en memoria (BEG-005), alimentada solo con
+    /// transiciones de estado del supervisor. Nunca toca disco.
+    evidence: Mutex<EvidenceWindow<SystemClock>>,
 }
 
 impl Inner {
@@ -76,6 +84,12 @@ impl Inner {
         s.outcome = Some(outcome);
         s.finished_at = Some(Instant::now());
         drop(s);
+        let detail = match outcome {
+            Outcome::Success => "outcome=success code=0".to_string(),
+            Outcome::ExitCode(code) => format!("outcome=exit_code code={code}"),
+            Outcome::Signal(signal) => format!("outcome=signal signal={signal}"),
+        };
+        self.record_supervisor("session_finished", &detail);
         self.cond.notify_all();
     }
 
@@ -83,7 +97,34 @@ impl Inner {
         let mut s = self.state.lock().unwrap();
         s.revoked = true;
         drop(s);
+        self.record_supervisor("session_revoked", "state=revoked");
         self.cond.notify_all();
+    }
+
+    /// Registra una transición de estado como metadato depurado. Los
+    /// textos son vocabulario cerrado construido desde enums (sin
+    /// argv, stdin ni entorno); un rechazo aquí sería un error de
+    /// programación, no de la sesión, y no debe tumbar al hijo.
+    fn record_supervisor(&self, kind: &str, detail: &str) {
+        let mut evidence = self.evidence.lock().unwrap();
+        let _ = evidence.record(Source::Supervisor, Actor::Supervisor, kind, detail);
+    }
+
+    fn freeze_mark(&self) -> crate::evidence::Mark {
+        self.evidence.lock().unwrap().mark()
+    }
+
+    fn discard_mark(&self, id: u64) -> bool {
+        self.evidence.lock().unwrap().discard_mark(id)
+    }
+
+    fn marks_json(&self) -> String {
+        let evidence = self.evidence.lock().unwrap();
+        render_marks_json(&evidence.marks())
+    }
+
+    fn evidence_status_json(&self) -> String {
+        self.evidence.lock().unwrap().status().to_json()
     }
 
     fn is_revoked(&self) -> bool {
@@ -132,7 +173,16 @@ pub fn run(socket: &Path, retain: Duration, cmd: &[String]) -> std::io::Result<i
             revoked: false,
         }),
         cond: Condvar::new(),
+        evidence: Mutex::new(EvidenceWindow::new(
+            WindowConfig::default(),
+            InstanceId::generate(),
+            SystemClock,
+        )),
     });
+
+    // Antes de lanzar al hijo: `session_started` es siempre el primer
+    // hecho (seq 1), incluso si el comando termina al instante.
+    inner.record_supervisor("session_started", "state=running");
 
     // Hijo: stdin nulo siempre; su salida va a la terminal heredada.
     let mut child = Command::new(&cmd[0])
@@ -282,6 +332,24 @@ fn respond(
             inner.revoke();
             (200, "OK", REVOKED_JSON.to_string())
         }
+        Some(Route::Mark) if req.method == "POST" => (200, "OK", inner.freeze_mark().to_json()),
+        Some(Route::Mark) => match parse_id_param(&req.target) {
+            Ok(Some(id)) if inner.discard_mark(id) => {
+                (200, "OK", format!("{{\"discarded\":true,\"id\":{id}}}"))
+            }
+            Ok(Some(_)) => (
+                404,
+                "Not Found",
+                "{\"error\":\"mark_not_found\"}".to_string(),
+            ),
+            Ok(None) | Err(()) => (
+                400,
+                "Bad Request",
+                "{\"error\":\"bad_request\"}".to_string(),
+            ),
+        },
+        Some(Route::Marks) => (200, "OK", inner.marks_json()),
+        Some(Route::Evidence) => (200, "OK", inner.evidence_status_json()),
         None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
     stream.write_all(&render_http_response(status, reason, &body))?;

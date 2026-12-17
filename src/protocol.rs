@@ -94,6 +94,13 @@ pub enum Route {
     Status,
     Wait,
     Revoke,
+    /// `POST /mark` congela la ventana de evidencia; `DELETE /mark?id=N`
+    /// descarta la marca N (BEG-005).
+    Mark,
+    /// `GET /marks` lista las marcas congeladas (resúmenes).
+    Marks,
+    /// `GET /evidence` resume la ventana sin congelar nada.
+    Evidence,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -112,6 +119,9 @@ impl Request {
             "/status" => Some(Route::Status),
             "/wait" => Some(Route::Wait),
             "/revoke" => Some(Route::Revoke),
+            "/mark" => Some(Route::Mark),
+            "/marks" => Some(Route::Marks),
+            "/evidence" => Some(Route::Evidence),
             _ => None,
         }
     }
@@ -120,6 +130,8 @@ impl Request {
         match self.route() {
             Some(Route::Status) | Some(Route::Wait) => self.method == "GET",
             Some(Route::Revoke) => self.method == "DELETE" || self.method == "POST",
+            Some(Route::Mark) => self.method == "POST" || self.method == "DELETE",
+            Some(Route::Marks) | Some(Route::Evidence) => self.method == "GET",
             None => false,
         }
     }
@@ -140,6 +152,20 @@ pub fn parse_request_head(head: &str) -> Option<Request> {
         target,
         timeout_ms: None,
     })
+}
+
+/// Extrae `id` de la query (marca a descartar en `DELETE /mark?id=N`).
+/// Mismo contrato que [`parse_timeout_ms`].
+pub fn parse_id_param(target: &str) -> Result<Option<u64>, ()> {
+    let Some(query) = target.split_once('?').map(|(_, q)| q) else {
+        return Ok(None);
+    };
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("id=") {
+            return value.parse::<u64>().map(Some).map_err(|_| ());
+        }
+    }
+    Ok(None)
 }
 
 /// Extrae `timeout_ms` de la query. `Ok(None)` = sin parámetro,
@@ -255,6 +281,29 @@ mod tests {
         assert_eq!(r.route(), Some(Route::Status));
         assert!(!r.method_allowed());
         assert!(parse_request_head("basura").is_none());
+    }
+
+    #[test]
+    fn mark_routes_and_id_param() {
+        let r = parse_request_head("POST /mark HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Mark));
+        assert!(r.method_allowed());
+        let r = parse_request_head("DELETE /mark?id=3 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Mark));
+        assert!(r.method_allowed());
+        let r = parse_request_head("GET /mark HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Mark));
+        assert!(!r.method_allowed());
+        let r = parse_request_head("GET /marks HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Marks));
+        assert!(r.method_allowed());
+        let r = parse_request_head("GET /evidence HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Evidence));
+        assert!(r.method_allowed());
+        assert_eq!(parse_id_param("/mark"), Ok(None));
+        assert_eq!(parse_id_param("/mark?id=7"), Ok(Some(7)));
+        assert_eq!(parse_id_param("/mark?id=abc"), Err(()));
+        assert_eq!(parse_id_param("/mark?otro=1"), Ok(None));
     }
 
     #[test]

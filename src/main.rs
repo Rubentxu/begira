@@ -8,9 +8,11 @@
 //! conserva el resultado tras terminar el comando; revocar el acceso
 //! lo expira sin matar al comando.
 //!
-//! Subcomandos: run, serve (interno), status, wait, revoke, help, version.
+//! Subcomandos: run, serve (interno), status, wait, revoke, mark,
+//! evidence, discard, help, version.
 
 mod client;
+mod evidence;
 mod protocol;
 mod serve;
 
@@ -26,7 +28,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -42,6 +44,9 @@ fn main() {
         Some("status") => cmd_client(&args[1..], "GET", "/status"),
         Some("wait") => cmd_client_wait(&args[1..]),
         Some("revoke") => cmd_client(&args[1..], "DELETE", "/revoke"),
+        Some("mark") => cmd_client(&args[1..], "POST", "/mark"),
+        Some("evidence") => cmd_client(&args[1..], "GET", "/evidence"),
+        Some("discard") => cmd_discard(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -68,11 +73,19 @@ fn print_help() {
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":N}}\n\
          begira revoke --socket RUTA      Retira el acceso: la referencia caduca y el\n\
          \x20                                 comando sigue ejecutándose.\n\
+         begira mark     --socket RUTA      Congela «aquí me he perdido»: hasta 30 s de\n\
+         \x20                                 metadatos depurados en memoria (nunca en disco).\n\
+         begira evidence --socket RUTA      Resume la ventana: instancia, época, hechos y pérdidas.\n\
+         begira discard  --socket RUTA --id N\n\
+         \x20                                 Descarta la marca N y libera su copia.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
          \x20   curl --unix-socket RUTA http://localhost/wait\n\
          \x20   curl -X DELETE --unix-socket RUTA http://localhost/revoke\n\
+         \x20   curl -X POST --unix-socket RUTA http://localhost/mark\n\
+         \x20   curl --unix-socket RUTA http://localhost/evidence\n\
+         \x20   curl -X DELETE --unix-socket 'RUTA' 'http://localhost/mark?id=1'\n\
          \n\
          begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
@@ -236,7 +249,10 @@ fn cmd_run(args: &[String]) -> i32 {
         "begira listo: vigila este comando sin depender de esta terminal — estado: \
          curl --unix-socket {} http://localhost/status · espera: \
          curl --unix-socket {} http://localhost/wait · revocar acceso: \
-         curl -X DELETE --unix-socket {} http://localhost/revoke",
+         curl -X DELETE --unix-socket {} http://localhost/revoke · \
+         marcar «aquí me he perdido»: \
+         curl -X POST --unix-socket {} http://localhost/mark",
+        socket.display(),
         socket.display(),
         socket.display(),
         socket.display()
@@ -344,6 +360,80 @@ fn cmd_client_wait(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!(
                 "begira wait: no se pudo contactar el servidor en {}: {e}",
+                socket.display()
+            );
+            1
+        }
+    }
+}
+
+fn cmd_discard(args: &[String]) -> i32 {
+    let mut socket: Option<PathBuf> = None;
+    let mut id: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                let v = match args.get(i) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("begira discard: --socket necesita una ruta");
+                        return 2;
+                    }
+                };
+                socket = Some(PathBuf::from(v));
+            }
+            "--id" => {
+                i += 1;
+                let v = match args.get(i) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("begira discard: --id necesita un número");
+                        return 2;
+                    }
+                };
+                id = match v.parse() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        eprintln!("begira discard: --id inválido: {v}");
+                        return 2;
+                    }
+                };
+            }
+            other => {
+                eprintln!("begira discard: argumento no reconocido: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let (socket, id) = match (socket, id) {
+        (Some(s), Some(id)) => (s, id),
+        (None, _) => {
+            eprintln!(
+                "begira discard: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)"
+            );
+            return 2;
+        }
+        (_, None) => {
+            eprintln!("begira discard: falta --id N (usa `begira mark` para crear la marca)");
+            return 2;
+        }
+    };
+    let target = format!("/mark?id={id}");
+    match client::request(&socket, "DELETE", &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira discard: no se pudo contactar el servidor en {}: {e}",
                 socket.display()
             );
             1

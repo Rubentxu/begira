@@ -51,6 +51,19 @@ curl -X DELETE --unix-socket $SOCK http://localhost/revoke  # retira el acceso
 
 El resultado se conserva tras terminar el comando y distingue éxito, `exit_code` distinto de cero y `signal` de terminación. Revocar des-enlaza el socket (la referencia caduca) sin matar el comando. El primer plano sale con el código del comando (`128+señal` si muere por señal). Sin dependencias externas: solo `std` de Rust.
 
+## Marcar «aquí me he perdido» (BEG-005)
+
+Cuando pides ayuda, el instante relevante suele haber pasado. La ventana de evidencia conserva solo en memoria —nunca en disco— hasta 30 segundos de metadatos depurados de la sesión (límite de bytes y contador de pérdidas incluidos), sin grabar la sesión entera ni prometer historia anterior a su inicio.
+
+```bash
+begira mark     --socket $SOCK          # congela la ventana («aquí me he perdido»)
+begira evidence --socket $SOCK          # instancia, época, hechos retenidos y pérdidas
+begira discard  --socket $SOCK --id 1   # descarta la marca 1 y libera su copia
+curl -X POST --unix-socket $SOCK http://localhost/mark
+```
+
+Cada hecho conserva fuente, instancia, época, secuencia y actor conocido (o `unknown` explícito). Reinicios, cambios de instancia y huecos por rotación se denuncian como huecos o truncamiento en la propia marca: nunca se reconstruye una historia que no encaja. Al salir el supervisor, la ventana desaparece con el proceso. Por ahora la ventana se alimenta de las transiciones del supervisor; la alimentación desde la terminal interactiva llegará con BEG-002.
+
 ## Estado
 
-Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix) ya funciona; el resto está por construir.
+Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix) y la ventana de evidencia en memoria ya funcionan; el resto está por construir.
