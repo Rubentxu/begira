@@ -10,9 +10,11 @@
 //!
 //! Subcomandos: run, serve (interno), status, wait, revoke, mark,
 //! evidence, discard, screen, resize, events, guide, shoulder, tab-host (BEG-007,
-//! anfitrión Native Messaging), help, version.
+//! anfitrión Native Messaging), ext-producer (BEG-015, productor externo
+//! de hechos de dominio), help, version.
 
 mod client;
+mod correlation;
 mod evidence;
 mod guide;
 mod notice;
@@ -35,7 +37,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|shoulder|tab-host|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|shoulder|tab-host|ext-producer|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -62,6 +64,9 @@ fn main() {
         // BEG-007: anfitrión Native Messaging (stdio con frames LE+JSON)
         // para la extensión de la pestaña elegida. Sin argumentos.
         Some("tab-host") => tabhost::run_stdio(),
+        // BEG-015: productor externo de hechos de dominio (proceso
+        // separado del supervisor que correlaciona; guion por stdin).
+        Some("ext-producer") => cmd_ext_producer(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -142,6 +147,26 @@ fn print_help() {
          \x20                                 Lo lanza Chromium; no se invoca a mano.\n\
          \x20                                 Instalación: extension/install-host.sh\n\
          \n\
+         begira ext-producer --socket RUTA [--instance ID]\n\
+         \x20                                 Productor externo de hechos de dominio\n\
+         \x20                                 (BEG-015): proceso aparte que declara\n\
+         \x20                                 capacidades y emite aceptación (202),\n\
+         \x20                                 confirmación o rechazo por operación;\n\
+         \x20                                 el supervisor correlaciona sin inferir\n\
+         \x20                                 por tiempo. Guion por stdin (uno por\n\
+         \x20                                 línea; `#` comenta):\n\
+         \x20                                 capabilities <instancia> <0|1> <0|1> <0|1>\n\
+         \x20                                 <accepted|confirmed|rejected> <operación|-> [<instancia|->]\n\
+         \x20                                 (2 tokens: instancia = --instance; `-`\n\
+         \x20                                 omite el parámetro). Cada respuesta del\n\
+         \x20                                 correlador se imprime en stdout.\n\
+         \x20                                 Estados por operación en\n\
+         \x20                                 GET /domain/operations: pending (202\n\
+         \x20                                 aislado), confirmed, rejected, conflict\n\
+         \x20                                 (éxito visible + rechazo, o las dos\n\
+         \x20                                 terminaciones); sin identificador =\n\
+         \x20                                 hecho conservado sin atribuir.\n\
+         \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
          \x20   curl --unix-socket RUTA http://localhost/wait\n\
@@ -153,6 +178,9 @@ fn print_help() {
          \x20   curl --unix-socket RUTA 'http://localhost/events?since=N&timeout_ms=T'\n\
          \x20   curl -X POST --unix-socket RUTA 'http://localhost/guide/start?journey=locate-project&expected_dir=DIR'\n\
          \x20   curl --unix-socket RUTA http://localhost/guide\n\
+         \x20   curl -X POST --unix-socket RUTA 'http://localhost/domain/capabilities?instance=I&acceptance=true&confirmation=true&rejection=true'\n\
+         \x20   curl -X POST --unix-socket RUTA 'http://localhost/domain/facts?instance=I&operation=O&kind=accepted'\n\
+         \x20   curl --unix-socket RUTA http://localhost/domain/operations\n\
          \n\
          begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
@@ -350,6 +378,60 @@ fn parse_client_socket(args: &[String]) -> Result<ClientArgs, String> {
         }),
         None => Err("falta --socket RUTA (la ruta la imprime `begira run` al iniciar)".to_string()),
     }
+}
+
+/// `begira ext-producer` (BEG-015): productor externo de hechos de
+/// dominio. `--socket` es obligatorio; `--instance` solo rellena la
+/// forma de dos tokens del guion (ver `correlation`).
+fn cmd_ext_producer(args: &[String]) -> i32 {
+    let mut socket: Option<PathBuf> = None;
+    let mut instance: Option<evidence::InstanceId> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("begira ext-producer: --socket necesita una ruta");
+                    return 2;
+                };
+                socket = Some(PathBuf::from(v));
+            }
+            "--instance" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("begira ext-producer: --instance necesita un identificador");
+                    return 2;
+                };
+                match evidence::InstanceId::new(v) {
+                    Ok(id) => instance = Some(id),
+                    Err(e) => {
+                        eprintln!("begira ext-producer: {e}");
+                        return 2;
+                    }
+                }
+            }
+            other => {
+                eprintln!("begira ext-producer: argumento no reconocido: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(socket) = socket else {
+        eprintln!(
+            "begira ext-producer: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)"
+        );
+        return 2;
+    };
+    if !socket.exists() {
+        eprintln!(
+            "begira ext-producer: el socket no existe: {}",
+            socket.display()
+        );
+        return 1;
+    }
+    correlation::run_external_producer(&socket, instance)
 }
 
 /// Tamaño inicial de la PTY: flags explícitos, luego la terminal

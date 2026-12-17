@@ -45,6 +45,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::correlation::{
+    parse_capabilities_query, parse_fact_query, render_declaration_json, Correlator,
+    IngestOutcome, OperationId,
+};
 use crate::evidence::{
     render_marks_json, Actor, EvidenceWindow, InstanceId, Source, SystemClock, WindowConfig,
 };
@@ -97,6 +101,10 @@ struct Inner {
     /// ningún cliente ni agente la posee, así que sobrevive a que el
     /// proveedor de IA (o el cliente que la mira) desaparezca.
     guide: Mutex<Option<Guide>>,
+    /// Correlador de hechos de dominio (BEG-015): consume hechos de
+    /// un productor externo por el mismo socket. En memoria, como
+    /// el resto; ningún estado se deriva del reloj.
+    correlation: Mutex<Correlator>,
 }
 
 impl Inner {
@@ -225,6 +233,124 @@ impl Inner {
 
     fn evidence_status_json(&self) -> String {
         self.evidence.lock().unwrap().status().to_json()
+    }
+
+    /// Anota un hecho de dominio en la ventana de evidencia
+    /// (BEG-015 sobre BEG-005): fuente `Domain`, actor `Unknown`
+    /// (el productor es externo; nunca se inventa un actor). El
+    /// detalle solo lleva identificadores ya validados: los crudos
+    /// inválidos los conserva el correlador, no la ventana.
+    fn record_domain(&self, kind: &str, detail: &str) {
+        let mut evidence = self.evidence.lock().unwrap();
+        let _ = evidence.record(Source::Domain, Actor::Unknown, kind, detail);
+    }
+
+    /// `POST /domain/capabilities` (BEG-015).
+    fn declare_domain_capabilities(&self, target: &str) -> (u16, &'static str, String) {
+        match parse_capabilities_query(target) {
+            Err(()) => (400, "Bad Request", "{\"error\":\"bad_request\"}".to_string()),
+            Ok((instance, caps)) => {
+                self.correlation.lock().unwrap().declare(instance.clone(), caps);
+                self.record_domain(
+                    "domain_capabilities",
+                    &format!(
+                        "instance={} acceptance={} confirmation={} rejection={}",
+                        instance, caps.acceptance, caps.confirmation, caps.rejection
+                    ),
+                );
+                (200, "OK", render_declaration_json(&instance, caps))
+            }
+        }
+    }
+
+    /// `POST /domain/facts` (BEG-015). Una `kind` desconocida es
+    /// 400 (petición mal formada, sin registro); identificadores
+    /// ausentes o inválidos se conservan sin atribuir (200 con
+    /// `attributed:false`), jamás asignados a otra operación.
+    fn ingest_domain_fact(&self, target: &str) -> (u16, &'static str, String) {
+        let reception = match parse_fact_query(target) {
+            Ok(r) => r,
+            Err(()) => return (400, "Bad Request", "{\"error\":\"bad_request\"}".to_string()),
+        };
+        let outcome = {
+            let mut correlation = self.correlation.lock().unwrap();
+            correlation.ingest(reception)
+        };
+        match &outcome {
+            IngestOutcome::Attributed(view) => {
+                let kind = view
+                    .facts
+                    .last()
+                    .map(|f| f.kind.as_str())
+                    .unwrap_or("unknown");
+                self.record_domain(
+                    &format!("domain_{kind}"),
+                    &format!(
+                        "instance={} operation={} state={}",
+                        view.instance,
+                        view.operation,
+                        view.state.as_str()
+                    ),
+                );
+            }
+            IngestOutcome::Unattributed(fact) => {
+                // Solo el lado válido entra en el detalle de la
+                // ventana; el crudo inválido queda en el correlador.
+                let instance = fact
+                    .instance_raw
+                    .as_deref()
+                    .and_then(|s| InstanceId::new(s).ok())
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let operation = fact
+                    .operation_raw
+                    .as_deref()
+                    .and_then(|s| OperationId::new(s).ok())
+                    .map(|o| o.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                self.record_domain(
+                    "domain_unattributed",
+                    &format!(
+                        "kind={} reason={} instance={} operation={}",
+                        fact.kind.as_str(),
+                        fact.reason.as_str(),
+                        instance,
+                        operation
+                    ),
+                );
+            }
+        }
+        (200, "OK", outcome.to_json())
+    }
+
+    /// `GET /domain/operations` (BEG-015): instantánea completa o,
+    /// con `instance` y `operation`, una sola operación (404 si la
+    /// clave no existe; 400 si viene solo uno de los dos).
+    fn domain_operations(&self, target: &str) -> (u16, &'static str, String) {
+        let bad = (400, "Bad Request", "{\"error\":\"bad_request\"}".to_string());
+        match (query_value(target, "instance"), query_value(target, "operation")) {
+            (None, None) => (200, "OK", self.correlation.lock().unwrap().render_snapshot_json()),
+            (Some(i), Some(o)) => {
+                let (instance, operation) = match (InstanceId::new(i), OperationId::new(o)) {
+                    (Ok(i), Ok(o)) => (i, o),
+                    _ => return bad,
+                };
+                match self
+                    .correlation
+                    .lock()
+                    .unwrap()
+                    .operation(&instance, &operation)
+                {
+                    Some(view) => (200, "OK", view.to_json()),
+                    None => (
+                        404,
+                        "Not Found",
+                        "{\"error\":\"operation_not_found\"}".to_string(),
+                    ),
+                }
+            }
+            _ => bad,
+        }
     }
 
     fn is_revoked(&self) -> bool {
@@ -440,6 +566,7 @@ pub fn run(
         pty: Mutex::new(None),
         notice: notice_arc.clone(),
         guide: Mutex::new(None),
+        correlation: Mutex::new(Correlator::new()),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -677,6 +804,9 @@ fn respond(
         },
         Some(Route::Marks) => (200, "OK", inner.marks_json()),
         Some(Route::Evidence) => (200, "OK", inner.evidence_status_json()),
+        Some(Route::DomainCapabilities) => inner.declare_domain_capabilities(&req.target),
+        Some(Route::DomainFacts) => inner.ingest_domain_fact(&req.target),
+        Some(Route::DomainOperations) => inner.domain_operations(&req.target),
         Some(Route::Screen) => match &inner.screen {
             None => (
                 409,

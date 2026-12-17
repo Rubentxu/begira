@@ -125,6 +125,14 @@ pub enum Route {
     GuideResume,
     /// `POST /guide/abandon`: abandona la guía (terminal).
     GuideAbandon,
+    /// BEG-015: declaración de capacidades de un productor externo
+    /// (`POST /domain/capabilities?instance=...&acceptance=...`).
+    DomainCapabilities,
+    /// BEG-015: un hecho de dominio (`POST /domain/facts?...`).
+    DomainFacts,
+    /// BEG-015: correlación por operación (`GET /domain/operations`,
+    /// o una sola con `?instance=...&operation=...`).
+    DomainOperations,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -155,6 +163,9 @@ impl Request {
             "/guide/pause" => Some(Route::GuidePause),
             "/guide/resume" => Some(Route::GuideResume),
             "/guide/abandon" => Some(Route::GuideAbandon),
+            "/domain/capabilities" => Some(Route::DomainCapabilities),
+            "/domain/facts" => Some(Route::DomainFacts),
+            "/domain/operations" => Some(Route::DomainOperations),
             _ => None,
         }
     }
@@ -166,10 +177,12 @@ impl Request {
             }
             Some(Route::Revoke) => self.method == "DELETE" || self.method == "POST",
             Some(Route::Mark) => self.method == "POST" || self.method == "DELETE",
-            Some(Route::Marks) | Some(Route::Evidence) => self.method == "GET",
-            Some(Route::Resize) => self.method == "POST",
-            Some(Route::Guide) => self.method == "GET",
-            Some(Route::GuideStart)
+            Some(Route::Marks) | Some(Route::Evidence) | Some(Route::DomainOperations)
+            | Some(Route::Guide) => self.method == "GET",
+            Some(Route::Resize)
+            | Some(Route::DomainCapabilities)
+            | Some(Route::DomainFacts)
+            | Some(Route::GuideStart)
             | Some(Route::GuideHint)
             | Some(Route::GuidePause)
             | Some(Route::GuideResume)
@@ -480,6 +493,23 @@ mod tests {
             ),
             Some("locate-project")
         );
+    }
+
+    #[test]
+    fn domain_routes_and_methods() {
+        let r = parse_request_head("POST /domain/capabilities HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::DomainCapabilities));
+        assert!(r.method_allowed());
+        let r = parse_request_head("POST /domain/facts HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::DomainFacts));
+        assert!(r.method_allowed());
+        let r = parse_request_head("GET /domain/operations HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::DomainOperations));
+        assert!(r.method_allowed());
+        let r = parse_request_head("GET /domain/facts HTTP/1.1\r\n\r\n").unwrap();
+        assert!(!r.method_allowed());
+        let r = parse_request_head("POST /domain/operations HTTP/1.1\r\n\r\n").unwrap();
+        assert!(!r.method_allowed());
     }
 
     #[test]
