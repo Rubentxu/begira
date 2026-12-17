@@ -1,0 +1,50 @@
+Corrida BEG-018: montaje CDP contra NextDraw real + begira nextdraw watch
+Fecha: 2026-12-17T21:57:47+01:00
+Chrome: Google Chrome 159.0.8154.107 
+NextDraw: 60dc89f2 (solo lectura, servido estático)
+Comando montaje: node tests/fixtures/beg-018/montaje-cdp.mjs
+CASO normal: {"expected":{"instance":"beg018-qa","document":"nextdraw-embed","source":"onChange-embed","revision":"1","view":"100%"},"receipts":[{"kind":"saved","provenance":"autorizada","stamp":{"instance":"beg018-qa","document":"nextdraw-embed","source":"onChange-embed","revision":"1","view":"100%"}}],"counters":{"whenIdle":0,"destroy":0,"exportSvg":0,"exportPng":0},"wrapped":{"whenIdle":"wrapped","destroy":"wrapped","exportSvg":"wrapped","exportPng":"absent"},"revisionBefore":"0","revisionAfter":"1","eventsSeen":1,"storedPresent":true,"waitedMs":610}
+CASO interrumpido: {"expected":{"instance":"beg018-qa","document":"nextdraw-embed","source":"onChange-embed","revision":"1","view":"100%"},"receipts":[],"counters":{"whenIdle":0,"destroy":0,"exportSvg":0,"exportPng":0},"wrapped":{"whenIdle":"wrapped","destroy":"wrapped","exportSvg":"wrapped","exportPng":"absent"},"revisionBefore":"0","revisionAfter":"1","eventsSeen":0,"storedPresent":false,"waitedMs":6069}
+TRANSCRIPCIONES en /tmp/beg018-out/normal.json y /tmp/beg018-out/interrumpido.json
+MONTAJE OBSERVADO (normal con recibo, interrumpido sin recibo, contadores a cero)
+exit_montaje=0
+--- transcripcion normal (/tmp/beg018-out/normal.json) ---
+{
+  "expected": {
+    "instance": "beg018-qa",
+    "document": "nextdraw-embed",
+    "source": "onChange-embed",
+    "revision": "1",
+    "view": "100%"
+  },
+  "receipts": [
+    {
+      "kind": "saved",
+      "provenance": "autorizada",
+      "stamp": {
+        "instance": "beg018-qa",
+        "document": "nextdraw-embed",
+        "source": "onChange-embed",
+        "revision": "1",
+        "view": "100%"
+      }
+    }
+  ]
+}
+--- transcripcion interrumpido (/tmp/beg018-out/interrumpido.json) ---
+{
+  "expected": {
+    "instance": "beg018-qa",
+    "document": "nextdraw-embed",
+    "source": "onChange-embed",
+    "revision": "1",
+    "view": "100%"
+  },
+  "receipts": []
+}
+--- begira nextdraw watch --file normal.json ---
+{"state":"ok","task":"BEG-018","revision":"begira.vigia-guardado/1","receipt_channel":"onChange","version_note":"en esta versión de NextDraw no existen onDelta ni whenSaved: el recibo natural de persistencia es options.onChange (disparado solo tras escribir), y whenIdle() sí solicita escritura (request+flush), por eso nunca se llama","confirmed":true,"reason":"confirmado","saved_receipts":1,"painted_receipts":0,"export_receipts":0,"unclassified_receipts":0,"discarded_receipts":0,"discard_reasons":[],"confirming_stamp":{"instance":"beg018-qa","document":"nextdraw-embed","source":"onChange-embed","revision":"1","view":"100%"},"expected_stamp":{"instance":"beg018-qa","document":"nextdraw-embed","source":"onChange-embed","revision":"1","view":"100%"},"write_calls":0,"when_idle_calls":0,"dropped_fields":[]}
+exit_watch_normal=0
+--- begira nextdraw watch --file interrumpido.json ---
+{"state":"ok","task":"BEG-018","revision":"begira.vigia-guardado/1","receipt_channel":"onChange","version_note":"en esta versión de NextDraw no existen onDelta ni whenSaved: el recibo natural de persistencia es options.onChange (disparado solo tras escribir), y whenIdle() sí solicita escritura (request+flush), por eso nunca se llama","confirmed":false,"reason":"sin_recibo","saved_receipts":0,"painted_receipts":0,"export_receipts":0,"unclassified_receipts":0,"discarded_receipts":0,"discard_reasons":[],"confirming_stamp":null,"expected_stamp":{"instance":"beg018-qa","document":"nextdraw-embed","source":"onChange-embed","revision":"1","view":"100%"},"write_calls":0,"when_idle_calls":0,"dropped_fields":[]}
+exit_watch_interrumpido=1
