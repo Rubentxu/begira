@@ -40,6 +40,7 @@ mod obi;
 mod otlp;
 mod pipelinek;
 mod process;
+mod proposal;
 mod protocol;
 mod representation;
 mod pty;
@@ -225,6 +226,15 @@ fn print_help() {
          \x20                                 Lista (resúmenes), exporta el informe local (JSON o\n\
          \x20                                 Markdown, sin publicar nada) y borra sin tocar a los\n\
          \x20                                 demás. Sobrevive al reinicio del supervisor.\n\
+         begira finding draft --id ID [--id ID...] [--cause-key CLAVE] [--code-ref RUTA@REV] [--revision REV] [--format json|md]\n\
+         \x20                                 Propuesta para el equipo (BEG-027, sin socket ni red): borrador\n\
+         \x20                                 local desde hallazgos guardados (esperado, observado, canales, pasos\n\
+         \x20                                 mínimos, evidencia depurada y regresión BEG-026 citada). Misma causa\n\
+         \x20                                 confirmada en otra vista fusiona; otra versión o causa incierta pide\n\
+         \x20                                 revisión, sin fusionar. No duplica al repetirse.\n\
+         begira finding deliver --id PROPUESTA --destino ux-research|backlog --permiso-explicito\n\
+         \x20                                 Entrega el borrador revisado SOLO con permiso explícito; sin él no\n\
+         \x20                                 hay entrega, publicación ni escritura. No abre tareas.\n\
          \n\
          begira turn --socket RUTA grant --holder H --action A --rev N [--ttl-ms T]\n\
          \x20                                 Cede UN único turno revocable (--pty): arriendo\n\
@@ -2285,16 +2295,24 @@ fn cmd_uat(args: &[String]) -> i32 {
 /// `list`, `show --id ID [--format json|md]` y `delete --id ID`.
 /// Imprime el cuerpo del supervisor (JSON o Markdown); sale 0 solo
 /// con HTTP 200 (1 en error del servidor, 2 en uso).
+/// BEG-027 añade los verbos `draft` y `deliver`, **sin socket**:
+/// operan solo sobre el almacén local en disco (generación sin
+/// red por construcción) y no publican nada; ver
+/// [`cmd_finding_proposal`].
 fn cmd_finding(args: &[String]) -> i32 {
-    let usage = "uso: begira finding --socket RUTA <preview|save|list|show|delete> [opciones]";
-    let Some(verb) = args
-        .iter()
-        .map(|s| s.as_str())
-        .find(|a| matches!(*a, "preview" | "save" | "list" | "show" | "delete"))
-    else {
-        eprintln!("begira finding: falta el verbo (preview|save|list|show|delete)\n{usage}");
+    let usage = "uso: begira finding --socket RUTA <preview|save|list|show|delete> [opciones]\n       begira finding draft|deliver [opciones] (BEG-027, sin socket ni red)";
+    let Some(verb) = args.iter().map(|s| s.as_str()).find(|a| {
+        matches!(
+            *a,
+            "preview" | "save" | "list" | "show" | "delete" | "draft" | "deliver"
+        )
+    }) else {
+        eprintln!("begira finding: falta el verbo (preview|save|list|show|delete|draft|deliver)\n{usage}");
         return 2;
     };
+    if matches!(verb, "draft" | "deliver") {
+        return cmd_finding_proposal(args, verb);
+    }
     fn find_opt(args: &[String], name: &str) -> Option<String> {
         let mut i = 0;
         while i + 1 < args.len() {
@@ -2377,6 +2395,215 @@ fn cmd_finding(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `begira finding draft|deliver` (BEG-027): propuesta para el
+/// equipo desde hallazgos guardados, **sin socket ni red** por
+/// construcción (solo lee el almacén local de hallazgos y escribe
+/// el almacén local de borradores).
+///
+/// `draft --id ID [--id ID...] [--cause-key CLAVE] [--code-ref
+/// RUTA@REV] [--revision REV] [--format json|md] [--findings-dir
+/// DIR] [--proposals-dir DIR]`: genera el borrador (misma causa
+/// confirmada declarada con `--cause-key` de BEG-013 en la misma
+/// build fusiona en una propuesta; sin clave o con otra build,
+/// separadas y «pide revisión»), lo guarda en el almacén local de
+/// borradores y lo imprime. Regenerar el mismo caso no duplica:
+/// la identidad del borrador es determinista.
+///
+/// `deliver --id PROPUESTA --destino ux-research|backlog
+/// --permiso-explicito`: imprime el paquete de entrega para el
+/// destino. Sin `--permiso-explicito` sale 2 y no entrega,
+/// publica ni escribe nada. Con permiso imprime por stdout el
+/// paquete (JSON+Markdown); Begira no publica ni abre tareas.
+/// Sale 0 solo con entrega construida, 1 en error del almacén,
+/// 2 en uso o sin permiso.
+fn cmd_finding_proposal(args: &[String], verb: &str) -> i32 {
+    let usage = if verb == "draft" {
+        "uso: begira finding draft --id ID [--id ID...] [--cause-key CLAVE] [--code-ref RUTA@REV] [--revision REV] [--format json|md] [--findings-dir DIR] [--proposals-dir DIR]"
+    } else {
+        "uso: begira finding deliver --id PROPUESTA --destino ux-research|backlog --permiso-explicito [--proposals-dir DIR]"
+    };
+    fn opt(args: &[String], name: &str) -> Option<String> {
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == name {
+                return Some(args[i + 1].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+    fn opts(args: &[String], name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == name {
+                out.push(args[i + 1].clone());
+            }
+            i += 1;
+        }
+        out
+    }
+    let proposals_dir = opt(args, "--proposals-dir").map(PathBuf::from);
+    if verb == "draft" {
+        let ids = opts(args, "--id");
+        if ids.is_empty() {
+            eprintln!("begira finding draft: falta --id IDENTIDAD (al menos un hallazgo)\n{usage}");
+            return 2;
+        }
+        let findings_dir = opt(args, "--findings-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_findings_dir);
+        let store = findings::FindingStore::new(&findings_dir);
+        let cause = match opt(args, "--cause-key") {
+            Some(raw) => match parse_cause_key(&raw) {
+                Some(key) => proposal::CauseClaim::from_key(key),
+                None => {
+                    eprintln!("begira finding draft: --cause-key no reconocida (formato regla:R|componente:C|variante:V)\n{usage}");
+                    return 2;
+                }
+            },
+            None => proposal::CauseClaim::Uncertain,
+        };
+        let mut inputs: Vec<proposal::ProposalInput> = Vec::new();
+        for id in &ids {
+            match store.get(id) {
+                Ok(finding) => inputs.push(proposal::ProposalInput {
+                    finding,
+                    cause: cause.clone(),
+                }),
+                Err(e) => {
+                    eprintln!("begira finding draft: {} ({})", e.as_str(), e.as_str());
+                    return 1;
+                }
+            }
+        }
+        let mut code_refs: Vec<proposal::CodeRefInput> = Vec::new();
+        for raw in opts(args, "--code-ref") {
+            match raw.rsplit_once('@') {
+                Some((path, revision)) if !path.is_empty() && !revision.is_empty() => {
+                    code_refs.push(proposal::CodeRefInput {
+                        path: path.to_string(),
+                        observed_revision: revision.to_string(),
+                    });
+                }
+                _ => {
+                    eprintln!("begira finding draft: --code-ref debe ser RUTA@REVISION\n{usage}");
+                    return 2;
+                }
+            }
+        }
+        let revision_ref = opt(args, "--revision");
+        let drafts = proposal::build_proposals(&inputs, &code_refs, revision_ref.as_deref());
+        let proposals_dir =
+            proposals_dir.unwrap_or_else(|| findings_dir.join("propuestas"));
+        let proposal_store = proposal::ProposalStore::new(&proposals_dir);
+        for d in &drafts {
+            if let Err(e) = proposal_store.save(d) {
+                eprintln!("begira finding draft: {}", e.as_str());
+                return 1;
+            }
+        }
+        let format = opt(args, "--format").unwrap_or_else(|| "json".to_string());
+        match format.as_str() {
+            "md" => {
+                let parts: Vec<String> = drafts.iter().map(|d| d.to_markdown()).collect();
+                println!("{}", parts.join("\n"));
+            }
+            "json" => {
+                if drafts.len() == 1 {
+                    println!("{}", drafts[0].to_json());
+                } else {
+                    let parts: Vec<String> = drafts.iter().map(|d| d.to_json()).collect();
+                    println!("[{}]", parts.join(","));
+                }
+            }
+            other => {
+                eprintln!("begira finding draft: formato no reconocido: {other}\n{usage}");
+                return 2;
+            }
+        }
+        0
+    } else {
+        // deliver
+        let Some(id) = opt(args, "--id") else {
+            eprintln!("begira finding deliver: falta --id IDENTIDAD del borrador\n{usage}");
+            return 2;
+        };
+        let Some(destino_raw) = opt(args, "--destino") else {
+            eprintln!("begira finding deliver: falta --destino ux-research|backlog\n{usage}");
+            return 2;
+        };
+        let Some(destino) = proposal::Destino::parse(&destino_raw) else {
+            eprintln!("begira finding deliver: destino no reconocido: {destino_raw}\n{usage}");
+            return 2;
+        };
+        let proposals_dir = proposals_dir.unwrap_or_else(|| {
+            opt(args, "--findings-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_findings_dir)
+                .join("propuestas")
+        });
+        let store = proposal::ProposalStore::new(&proposals_dir);
+        let draft = match store.get(&id) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("begira finding deliver: {}", e.as_str());
+                return 1;
+            }
+        };
+        let permiso = args.iter().any(|a| a == "--permiso-explicito");
+        match proposal::deliver(&draft, destino, permiso) {
+            Ok(handoff) => {
+                println!("{}", handoff.to_json());
+                0
+            }
+            Err(proposal::ProposalError::PermissionRequired) => {
+                eprintln!("begira finding deliver: permiso_explicito_requerido: sin --permiso-explicito no hay entrega, publicación ni escritura\n{usage}");
+                2
+            }
+            Err(e) => {
+                eprintln!("begira finding deliver: {}", e.as_str());
+                1
+            }
+        }
+    }
+}
+
+/// Parsea la clave de causa de BEG-013 en la forma
+/// `regla:R|componente:C|variante:V` (variante vacía = sin
+/// variante). Sin los tres campos no hay clave: la causa queda
+/// incierta en el llamador.
+fn parse_cause_key(raw: &str) -> Option<repetition::FindingKey> {
+    let mut rule: Option<String> = None;
+    let mut component: Option<String> = None;
+    let mut variant: Option<String> = None;
+    for part in raw.split('|') {
+        let (k, v) = part.split_once(':')?;
+        match k {
+            "regla" => rule = Some(v.to_string()),
+            "componente" => component = Some(v.to_string()),
+            "variante" => {
+                variant = if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                }
+            }
+            _ => return None,
+        }
+    }
+    let rule = rule?;
+    let component = component?;
+    if rule.is_empty() || component.trim().is_empty() {
+        return None;
+    }
+    Some(repetition::FindingKey::Shared {
+        rule,
+        component,
+        variant,
+    })
 }
 
 /// `begira turn` (BEG-022): cliente del turno de escritura único y
