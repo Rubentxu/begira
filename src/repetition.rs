@@ -175,6 +175,8 @@ impl AttemptObservation {
             Attribution::Autonomous => None,
             Attribution::Assisted => Some(HelpKind::Assisted),
             Attribution::Delegated => Some(HelpKind::Delegated),
+            // Origen incierto (BEG-041): no consta ayuda alguna.
+            Attribution::Uncertain => None,
         };
         AttemptObservation {
             id: format!("{}:{}", intention, record.step_id),
@@ -1500,6 +1502,8 @@ mod tests {
             evidence_present: vec![EvidenceKind::Screen],
             evidence_satisfied: true,
             hints_emitted_before: 1,
+            turn_generation: None,
+            turn_seq: None,
         };
         let obs = AttemptObservation::from_uat_record(
             &record,

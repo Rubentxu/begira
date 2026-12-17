@@ -44,6 +44,12 @@
 //! que congela el tramo autónomo (en silencio no emite nada) y
 //! `GET /uat/report` separa éxito, fallo y falta de evidencia por
 //! canal. Sin `--pty`, las rutas `/uat*` responden 409 igual.
+//! BEG-041: la petición de ayuda incorpora antes todos los
+//! eventos pendientes (el corte no depende de una lectura previa
+//! del informe) y la atribución delegada exige el recibo del
+//! turno —efecto reconciliado aplicado— enlazado al paso;
+//! pedir sin ejecutar no acredita al agente y lo observado sin
+//! actor probado queda incierto.
 //!
 //! Los hallazgos locales (BEG-025, `findings.rs`) viven también
 //! aquí: `GET /findings/preview` previsualiza un paso del informe
@@ -596,6 +602,14 @@ impl Inner {
             .reconcile(Instant::now(), token, generation, seq, applied);
         match result {
             Ok((view, events)) => {
+                // BEG-041: el recibo aplicado es la prueba que
+                // puede acreditar un paso delegado en el UAT.
+                if applied {
+                    let mut slot = self.uat.lock().unwrap();
+                    if let Some(run) = slot.as_mut() {
+                        run.note_turn_effect_applied(generation, seq);
+                    }
+                }
                 self.record_turn_events(events);
                 (200, "OK", view.to_json())
             }
@@ -1393,6 +1407,32 @@ impl Inner {
         self.uat_get()
     }
 
+    /// Incorpora TODOS los eventos pendientes al recorrido: la
+    /// guía acredita como máximo un paso por evaluación, así que
+    /// se reevalúa con la misma pantalla hasta que ningún paso
+    /// nuevo se acredita. La petición de ayuda lo usa antes de
+    /// congelar el corte, para que este no dependa de que alguien
+    /// haya leído antes `/uat` o `/uat/report` (BEG-041, AC#1);
+    /// el informe y los hallazgos lo usan para que la primera
+    /// lectura ya refleje todo lo ocurrido.
+    fn uat_evaluate_all(&self, run: &mut UatRun) {
+        let (events, next_cursor) = self.guide_events(run.cursor());
+        let lines = self.guide_lines();
+        let mut view = run.evaluate(&lines, &events, next_cursor);
+        let mut accredited = view.records.len();
+        for _ in 0..run.case().steps.len() {
+            if view.status == "completed" || view.status == "abandoned" {
+                break;
+            }
+            let cursor = run.cursor();
+            view = run.evaluate(&lines, &[], cursor);
+            if view.records.len() == accredited {
+                break;
+            }
+            accredited = view.records.len();
+        }
+    }
+
     /// Evalúa el recorrido contra pantalla y avisos (como la guía)
     /// y devuelve la vista con el registro de atribución.
     fn uat_get(&self) -> Result<String, UatError> {
@@ -1408,8 +1448,10 @@ impl Inner {
         Ok(run.evaluate(&lines, &events, next_cursor).to_json())
     }
 
-    /// Pide ayuda (`assisted`/`delegated`): congela el tramo
-    /// autónomo y emite la pista o la delegación, salvo en silencio,
+    /// Pide ayuda (`assisted`/`delegated`): incorpora antes todos
+    /// los eventos pendientes, congela el tramo autónomo y emite
+    /// la pista o registra la petición delegada (BEG-041: pedir
+    /// delegación no ejecuta ni acredita nada), salvo en silencio,
     /// donde no se emite nada y el bloqueo queda registrado.
     fn uat_help(&self, target: &str) -> Result<String, UatError> {
         if self.screen.is_none() {
@@ -1422,6 +1464,7 @@ impl Inner {
             let Some(run) = slot.as_mut() else {
                 return Err(UatError::NotStarted);
             };
+            self.uat_evaluate_all(run);
             match run.request_help(kind) {
                 Some(outcome) => outcome,
                 None => return Err(UatError::Finished),
@@ -1438,8 +1481,10 @@ impl Inner {
         Ok(outcome.view.to_json())
     }
 
-    /// Evalúa una vez y devuelve el informe por canal, con el
-    /// tramo autónomo inicial conservado (BEG-008, AC#3).
+    /// Incorpora todo lo pendiente y devuelve el informe por
+    /// canal, con el tramo autónomo inicial conservado (BEG-008,
+    /// AC#3; BEG-041: la primera lectura ya incluye el corte y
+    /// repetirla no reatribuye lo acreditado).
     fn uat_report(&self) -> Result<String, UatError> {
         if self.screen.is_none() {
             return Err(UatError::NotPty);
@@ -1448,14 +1493,12 @@ impl Inner {
         let Some(run) = slot.as_mut() else {
             return Err(UatError::NotStarted);
         };
-        let (events, next_cursor) = self.guide_events(run.cursor());
-        let lines = self.guide_lines();
-        let _ = run.evaluate(&lines, &events, next_cursor);
+        self.uat_evaluate_all(run);
         Ok(run.report().to_json())
     }
 
-    /// Previsualiza el hallazgo de un paso (BEG-025, AC#1): evalúa
-    /// el recorrido una vez, como el informe, y compone paso, canal,
+    /// Previsualiza el hallazgo de un paso (BEG-025, AC#1): incorpora
+    /// lo pendiente como el informe y compone paso, canal,
     /// build, criterio, hechos, hipótesis pendientes y reproducción.
     /// Nunca incluye líneas de pantalla: solo su conteo. Sin PTY o
     /// sin recorrido UAT iniciado: 409 declarado.
@@ -1469,9 +1512,7 @@ impl Inner {
             let Some(run) = slot.as_mut() else {
                 return Err(FindingHttpError::UatNotStarted);
             };
-            let (events, next_cursor) = self.guide_events(run.cursor());
-            let lines = self.guide_lines();
-            let _ = run.evaluate(&lines, &events, next_cursor);
+            self.uat_evaluate_all(run);
             run.report()
         };
         let mark_count = self.evidence.lock().unwrap().marks().len();
@@ -1503,9 +1544,7 @@ impl Inner {
             let Some(run) = slot.as_mut() else {
                 return Err(FindingHttpError::UatNotStarted);
             };
-            let (events, next_cursor) = self.guide_events(run.cursor());
-            let lines = self.guide_lines();
-            let _ = run.evaluate(&lines, &events, next_cursor);
+            self.uat_evaluate_all(run);
             run.report()
         };
         let marks = {

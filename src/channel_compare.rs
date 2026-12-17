@@ -151,6 +151,8 @@ impl ChannelAttempt {
         let coherent = match record.channel {
             UatChannel::Agent => canal == ChannelKind::Agent,
             UatChannel::Operator => canal == ChannelKind::Mouse || canal == ChannelKind::Keyboard,
+            // Origen incierto (BEG-041): ningún canal es coherente.
+            UatChannel::Uncertain => false,
         };
         if !coherent {
             return Err(CompareError::ChannelMismatch);
@@ -997,6 +999,8 @@ mod tests {
             evidence_present: vec![EvidenceKind::Screen],
             evidence_satisfied: true,
             hints_emitted_before: 0,
+            turn_generation: None,
+            turn_seq: None,
         };
         let teclado = ChannelAttempt::from_uat_record(
             &record,

@@ -1136,6 +1136,8 @@ mod tests {
                 evidence_present: vec![EvidenceKind::Screen],
                 evidence_satisfied: false,
                 hints_emitted_before: 0,
+                turn_generation: None,
+                turn_seq: None,
             }],
             preserved_through: None,
             autonomous_prefix: Vec::new(),
@@ -1149,6 +1151,8 @@ mod tests {
             hints_emitted: 0,
             actions_emitted: 0,
             blocked_help_requests: 0,
+            delegated_requests: 0,
+            delegated_pending: false,
             minimum_evidence_met: false,
         }
     }

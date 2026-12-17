@@ -15,13 +15,23 @@
 //!   de ayuda. Es el intento original de la persona.
 //! - `assisted`: tras pedir ayuda de tipo pista, la persona sigue
 //!   ejecutando (canal `operator`).
-//! - `delegated`: tras pedir ayuda delegada, ejecuta el agente
-//!   (canal `agent`; en `serve`, el único camino de escritura del
-//!   agente es el turno revocable de BEG-022).
+//! - `delegated`: ejecuta el agente **con recibo**: solo se
+//!   acredita si hay un efecto de turno reconciliado aplicado
+//!   (BEG-022, notificado con [`UatRun::note_turn_effect_applied`])
+//!   pendiente de consumir al acreditar el paso; el registro
+//!   enlaza entonces paso, generación y secuencia del turno.
+//!   Pedir la delegación no acredita nada por sí solo: sin
+//!   ejecución no suma acciones (`actions_emitted` a cero) ni
+//!   atribuye el paso al agente, y el efecto observado sin actor
+//!   probado queda `uncertain` (canal `uncertain`), nunca asignado
+//!   al agente por defecto.
 //! Pedir ayuda **congela el tramo autónomo**: [`UatRun::request_help`]
 //! captura la lista de pasos autónomos ya acreditados
 //! (`autonomous_prefix`/`preserved_through`) y ningún registro
 //! posterior la altera, aunque el recorrido se complete con ayuda.
+//! En `serve`, la petición incorpora antes los eventos pendientes
+//! (evaluación completa) para que el corte no dependa de que
+//! alguien haya leído el informe previamente (BEG-041).
 //!
 //! Silencio: en un caso `silent` no se emite ninguna pista ni
 //! ninguna acción. Las vistas ocultan propuesta e pista, pedir
@@ -36,13 +46,17 @@
 //! líneas que acrediten, o sin la evidencia mínima declarada: un
 //! hueco a mitad de recorrido jamás cuenta como éxito). El informe
 //! conserva los registros paso a paso, el tramo autónomo inicial y
-//! los contadores por canal (`operator`/`agent`).
+//! los contadores por canal (`operator`/`agent`/`uncertain`).
 //!
-//! Límites declarados: la atribución nace de lo declarado en las
-//! peticiones de ayuda al supervisor (mismo socket `0600` que el
-//! resto de rutas); este módulo no comprueba quién tecleó de verdad
-//! —la entrada nunca entra en Begira, como en BEG-004— y nada de lo
-//! que registra certifica por sí solo un recorrido humano.
+//! Límites declarados: autónomo/asistido nacen de lo declarado en
+//! las peticiones de ayuda al supervisor (mismo socket `0600` que
+//! el resto de rutas), mientras que `delegated` exige además el
+//! recibo de turno anotado por `serve` (efecto reconciliado
+//! aplicado, BEG-041) y lo acredita solo para el siguiente paso
+//! acreditado; este módulo no comprueba quién tecleó fuera del
+//! turno —la entrada local nunca entra en Begira, como en
+//! BEG-004— y nada de lo que registra certifica por sí solo un
+//! recorrido humano.
 
 // Parte de la superficie (getters del informe) la ejercitan los
 // tests internos y `serve`; se acota el silencio a este módulo,
@@ -63,6 +77,9 @@ pub enum Channel {
     Operator,
     /// El agente (vía el turno revocable de BEG-022).
     Agent,
+    /// Efecto observado sin actor probado (BEG-041): no se
+    /// asigna ni a la persona ni al agente por defecto.
+    Uncertain,
 }
 
 impl Channel {
@@ -70,9 +87,12 @@ impl Channel {
         match self {
             Channel::Operator => "operator",
             Channel::Agent => "agent",
+            Channel::Uncertain => "uncertain",
         }
     }
 
+    /// Vocabulario declarable al crear el caso: el canal
+    /// `uncertain` es solo del registro, nunca se declara.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "operator" => Some(Channel::Operator),
@@ -83,13 +103,17 @@ impl Channel {
 }
 
 /// Atribución de un paso acreditado según la ayuda pedida hasta ese
-/// momento. La transición es de una sola dirección: una vez pedida
-/// ayuda, ningún paso posterior vuelve a `Autonomous`.
+/// momento y, para `Delegated`, el recibo de turno que lo acredita
+/// (BEG-041). La transición es de una sola dirección: una vez
+/// pedida ayuda, ningún paso posterior vuelve a `Autonomous`.
+/// `Uncertain` conserva el origen de un efecto acreditado sin
+/// actor probado tras una petición delegada sin recibo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attribution {
     Autonomous,
     Assisted,
     Delegated,
+    Uncertain,
 }
 
 impl Attribution {
@@ -98,6 +122,7 @@ impl Attribution {
             Attribution::Autonomous => "autonomous",
             Attribution::Assisted => "assisted",
             Attribution::Delegated => "delegated",
+            Attribution::Uncertain => "uncertain",
         }
     }
 
@@ -106,6 +131,7 @@ impl Attribution {
         match self {
             Attribution::Autonomous | Attribution::Assisted => Channel::Operator,
             Attribution::Delegated => Channel::Agent,
+            Attribution::Uncertain => Channel::Uncertain,
         }
     }
 
@@ -114,6 +140,7 @@ impl Attribution {
             "autonomous" => Some(Attribution::Autonomous),
             "assisted" => Some(Attribution::Assisted),
             "delegated" => Some(Attribution::Delegated),
+            "uncertain" => Some(Attribution::Uncertain),
             _ => None,
         }
     }
@@ -308,6 +335,9 @@ impl UatStartError {
 /// con su atribución y la evidencia presente al acreditarlo. Si la
 /// evidencia mínima no se cumplía, el resultado es `no_evidence`
 /// (conservado como tal; nunca se asciende a éxito en silencio).
+/// En un paso `delegated`, `turn_generation`/`turn_seq` enlazan el
+/// registro con el recibo del turno que lo acreditó (BEG-041);
+/// en el resto son `null`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UatRecord {
     pub step_id: &'static str,
@@ -317,6 +347,15 @@ pub struct UatRecord {
     pub evidence_present: Vec<EvidenceKind>,
     pub evidence_satisfied: bool,
     pub hints_emitted_before: u64,
+    pub turn_generation: Option<u64>,
+    pub turn_seq: Option<u64>,
+}
+
+fn opt_u64(v: &Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
 }
 
 impl UatRecord {
@@ -328,7 +367,7 @@ impl UatRecord {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"step_id\":{},\"channel\":{},\"attribution\":{},\"outcome\":{},\"evidence_present\":[{}],\"evidence_satisfied\":{},\"hints_emitted_before\":{}}}",
+            "{{\"step_id\":{},\"channel\":{},\"attribution\":{},\"outcome\":{},\"evidence_present\":[{}],\"evidence_satisfied\":{},\"hints_emitted_before\":{},\"turn_generation\":{},\"turn_seq\":{}}}",
             quoted(self.step_id),
             quoted(self.channel.as_str()),
             quoted(self.attribution.as_str()),
@@ -336,6 +375,8 @@ impl UatRecord {
             evidence,
             self.evidence_satisfied,
             self.hints_emitted_before,
+            opt_u64(&self.turn_generation),
+            opt_u64(&self.turn_seq),
         )
     }
 }
@@ -384,6 +425,11 @@ pub struct UatView {
     pub hints_emitted: u64,
     pub actions_emitted: u64,
     pub blocked_help_requests: u64,
+    /// Peticiones de delegación registradas (BEG-041): la petición
+    /// sola no acredita; las acciones acreditadas van en
+    /// `actions_emitted`.
+    pub delegated_requests: u64,
+    pub delegated_pending: bool,
 }
 
 impl UatView {
@@ -397,7 +443,7 @@ impl UatView {
             None => "null".to_string(),
         };
         format!(
-            "{{\"case\":{},\"status\":{},\"verdict\":{},\"verdict_reason\":{},\"step_id\":{},\"proposal\":{},\"hint\":{},\"attribution\":{},\"records\":[{}],\"preserved_through\":{},\"autonomous_prefix\":[{}],\"hints_emitted\":{},\"actions_emitted\":{},\"blocked_help_requests\":{}}}",
+            "{{\"case\":{},\"status\":{},\"verdict\":{},\"verdict_reason\":{},\"step_id\":{},\"proposal\":{},\"hint\":{},\"attribution\":{},\"records\":[{}],\"preserved_through\":{},\"autonomous_prefix\":[{}],\"hints_emitted\":{},\"actions_emitted\":{},\"blocked_help_requests\":{},\"delegated_requests\":{},\"delegated_pending\":{}}}",
             self.case.to_json(),
             json_string(&self.status),
             json_string(&self.verdict),
@@ -412,11 +458,14 @@ impl UatView {
             self.hints_emitted,
             self.actions_emitted,
             self.blocked_help_requests,
+            self.delegated_requests,
+            self.delegated_pending,
         )
     }
 }
 
-/// Resultado de pedir ayuda: qué se emitió (o se bloqueó en
+/// Resultado de pedir ayuda: qué se emitió (pista asistida) o se
+/// registró sin emitir (petición delegada, BEG-041; o bloqueo en
 /// silencio) y la vista resultante. `None` en el recorrido cuando
 /// ya está en estado terminal.
 #[derive(Clone, Debug)]
@@ -494,6 +543,10 @@ pub struct UatReport {
     pub hints_emitted: u64,
     pub actions_emitted: u64,
     pub blocked_help_requests: u64,
+    /// Peticiones de delegación registradas (BEG-041), separadas
+    /// de las acciones acreditadas con recibo.
+    pub delegated_requests: u64,
+    pub delegated_pending: bool,
     /// Hay al menos un registro y todos acreditaron la evidencia mínima.
     pub minimum_evidence_met: bool,
 }
@@ -525,7 +578,7 @@ impl UatReport {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"case\":{},\"status\":{},\"steps\":[{}],\"records\":[{}],\"preserved_through\":{},\"autonomous_prefix\":[{}],\"by_channel\":[{}],\"hints_emitted\":{},\"actions_emitted\":{},\"blocked_help_requests\":{},\"minimum_evidence_met\":{}}}",
+            "{{\"case\":{},\"status\":{},\"steps\":[{}],\"records\":[{}],\"preserved_through\":{},\"autonomous_prefix\":[{}],\"by_channel\":[{}],\"hints_emitted\":{},\"actions_emitted\":{},\"blocked_help_requests\":{},\"delegated_requests\":{},\"delegated_pending\":{},\"minimum_evidence_met\":{}}}",
             self.case.to_json(),
             json_string(&self.status),
             steps,
@@ -536,6 +589,8 @@ impl UatReport {
             self.hints_emitted,
             self.actions_emitted,
             self.blocked_help_requests,
+            self.delegated_requests,
+            self.delegated_pending,
             self.minimum_evidence_met,
         )
     }
@@ -557,16 +612,27 @@ struct Observation {
 pub struct UatRun {
     case: CaseDef,
     guide: Guide,
+    /// Modo base sin delegación pendiente: `Autonomous` hasta la
+    /// primera pista y `Assisted` después. `Delegated` nunca es el
+    /// modo base: se acredita paso a paso solo con recibo.
     mode: Attribution,
     records: Vec<UatRecord>,
     observations: BTreeMap<&'static str, Observation>,
     hints_emitted: u64,
+    /// Acciones delegadas acreditadas con recibo (BEG-041).
     actions_emitted: u64,
     blocked_help_requests: u64,
     preserved_through: Option<&'static str>,
     autonomous_prefix: Vec<&'static str>,
     help_captured: bool,
     seen_notice: bool,
+    /// Hay una petición delegada sin acreditar aún: lo que se
+    /// observe sin recibo conserva origen incierto.
+    delegated_pending: bool,
+    delegated_requests: u64,
+    /// Recibos de turno aplicados aún no consumidos, en orden:
+    /// `(generación, secuencia)` de `note_turn_effect_applied`.
+    turn_receipts: Vec<(u64, u64)>,
 }
 
 impl UatRun {
@@ -613,6 +679,9 @@ impl UatRun {
             autonomous_prefix: Vec::new(),
             help_captured: false,
             seen_notice: false,
+            delegated_pending: false,
+            delegated_requests: 0,
+            turn_receipts: Vec::new(),
         })
     }
 
@@ -651,6 +720,24 @@ impl UatRun {
             .all(|req| present.contains(req))
     }
 
+    /// Atribución que recibiría un paso acreditado ahora mismo:
+    /// `delegated` solo con un recibo de turno en cola; con
+    /// delegación pedida y sin recibo, `uncertain`; en otro caso,
+    /// el modo base. En silencio manda el modo base (la ayuda
+    /// está bloqueada y ningún recibo se anota).
+    fn effective_attribution(&self) -> Attribution {
+        if self.case.silent {
+            return self.mode;
+        }
+        if !self.turn_receipts.is_empty() {
+            return Attribution::Delegated;
+        }
+        if self.delegated_pending {
+            return Attribution::Uncertain;
+        }
+        self.mode
+    }
+
     fn build_view(&self, gv: &GuideView, hint: Option<String>) -> UatView {
         UatView {
             case: self.case.clone(),
@@ -660,13 +747,15 @@ impl UatRun {
             step_id: gv.step_id,
             proposal: if self.case.silent { None } else { gv.proposal },
             hint: if self.case.silent { None } else { hint },
-            attribution: self.mode,
+            attribution: self.effective_attribution(),
             records: self.records.clone(),
             preserved_through: self.preserved_through,
             autonomous_prefix: self.autonomous_prefix.clone(),
             hints_emitted: self.hints_emitted,
             actions_emitted: self.actions_emitted,
             blocked_help_requests: self.blocked_help_requests,
+            delegated_requests: self.delegated_requests,
+            delegated_pending: self.delegated_pending,
         }
     }
 
@@ -694,20 +783,39 @@ impl UatRun {
             } else {
                 OutcomeKind::NoEvidence
             };
+            // BEG-041: `delegated` solo con recibo de turno en
+            // cola, que se consume con este paso y suma una acción
+            // acreditada. Con delegación pedida y sin recibo, el
+            // efecto conserva origen incierto. En silencio no hay
+            // recibos ni delegación: manda el modo base.
+            let (attribution, turn_generation, turn_seq) = if self.case.silent {
+                (self.mode, None, None)
+            } else if let Some((generation, seq)) = self.turn_receipts.first().copied() {
+                self.turn_receipts.remove(0);
+                self.actions_emitted += 1;
+                (Attribution::Delegated, Some(generation), Some(seq))
+            } else if self.delegated_pending {
+                (Attribution::Uncertain, None, None)
+            } else {
+                (self.mode, None, None)
+            };
+            let channel = attribution.channel();
             self.records.push(UatRecord {
                 step_id: done,
-                channel: self.mode.channel(),
-                attribution: self.mode,
+                channel,
+                attribution,
                 outcome,
                 evidence_present: present,
                 evidence_satisfied: satisfied,
                 hints_emitted_before: self.hints_emitted,
+                turn_generation,
+                turn_seq,
             });
             self.observations.insert(
                 done,
                 Observation {
                     outcome,
-                    channel: self.mode.channel(),
+                    channel,
                     reason: if satisfied {
                         "condition_met".to_string()
                     } else {
@@ -718,15 +826,16 @@ impl UatRun {
         }
         if !self.guide.is_terminal() {
             if let Some(current) = view.step_id {
+                let observed_channel = self.effective_attribution().channel();
                 let observed = match view.verdict {
                     "not_satisfied" => Some(Observation {
                         outcome: OutcomeKind::Failure,
-                        channel: self.mode.channel(),
+                        channel: observed_channel,
                         reason: view.verdict_reason.to_string(),
                     }),
                     "pending" => Some(Observation {
                         outcome: OutcomeKind::NoEvidence,
-                        channel: self.mode.channel(),
+                        channel: observed_channel,
                         reason: view.verdict_reason.to_string(),
                     }),
                     _ => None,
@@ -739,13 +848,28 @@ impl UatRun {
         self.build_view(&view, None)
     }
 
+    /// Anota el recibo de un efecto de turno reconciliado como
+    /// aplicado (BEG-041): es la única prueba que puede acreditar
+    /// un paso como `delegated`, y se consume al acreditar el
+    /// siguiente paso. En silencio se ignora (cero emisiones) y
+    /// en estado terminal no acredita nada.
+    pub fn note_turn_effect_applied(&mut self, generation: u64, seq: u64) {
+        if self.case.silent || self.guide.is_terminal() {
+            return;
+        }
+        self.turn_receipts.push((generation, seq));
+    }
+
     /// Pide ayuda del tipo indicado. La primera petición no
     /// bloqueada **congela el tramo autónomo** (prefix y último
-    /// paso autónomo) y cambia la atribución de los pasos
-    /// siguientes: asistida si la persona sigue ejecutando con una
-    /// pista, delegada si ejecuta el agente. En silencio no se
-    /// emite nada (ni pista ni acción), la atribución no cambia y
-    /// el bloqueo queda contado. `None` si el recorrido ya terminó.
+    /// paso autónomo). La pista cambia el modo base a asistido.
+    /// La delegación solo queda registrada como petición
+    /// pendiente (`delegated_requests`): no cambia el modo ni
+    /// suma acción alguna hasta que un recibo de turno acredite
+    /// un paso (BEG-041); lo observado sin recibo mientras tanto
+    /// conserva origen incierto. En silencio no se emite nada
+    /// (ni pista ni acción), la atribución no cambia y el
+    /// bloqueo queda contado. `None` si el recorrido ya terminó.
     pub fn request_help(&mut self, kind: HelpKind) -> Option<HelpOutcome> {
         if self.guide.is_terminal() {
             return None;
@@ -774,6 +898,7 @@ impl UatRun {
         match kind {
             HelpKind::Assisted => {
                 self.mode = Attribution::Assisted;
+                self.delegated_pending = false;
                 let gv = self.guide.hint()?;
                 self.hints_emitted += 1;
                 let hint = gv.hint.clone();
@@ -786,13 +911,17 @@ impl UatRun {
                 })
             }
             HelpKind::Delegated => {
-                self.mode = Attribution::Delegated;
-                self.actions_emitted += 1;
+                // BEG-041: pedir no ejecuta. La petición queda
+                // contada y pendiente; ninguna acción se suma ni
+                // paso alguno se acredita al agente hasta que un
+                // recibo de turno lo pruebe paso a paso.
+                self.delegated_requests += 1;
+                self.delegated_pending = true;
                 let gv = self.guide.view_now("help_requested", "delegated");
                 let view = self.build_view(&gv, None);
                 Some(HelpOutcome {
                     kind,
-                    emitted: true,
+                    emitted: false,
                     hint: None,
                     view,
                 })
@@ -845,7 +974,7 @@ impl UatRun {
             };
             steps.push(outcome);
         }
-        let by_channel = [Channel::Operator, Channel::Agent]
+        let by_channel = [Channel::Operator, Channel::Agent, Channel::Uncertain]
             .iter()
             .map(|channel| {
                 let mine: Vec<&StepOutcome> =
@@ -879,6 +1008,8 @@ impl UatRun {
             hints_emitted: self.hints_emitted,
             actions_emitted: self.actions_emitted,
             blocked_help_requests: self.blocked_help_requests,
+            delegated_requests: self.delegated_requests,
+            delegated_pending: self.delegated_pending,
             minimum_evidence_met: !self.records.is_empty()
                 && self.records.iter().all(|r| r.evidence_satisfied),
         }
@@ -1094,15 +1225,24 @@ mod tests {
         let help = r
             .request_help(HelpKind::Delegated)
             .expect("recorrido activo");
-        assert!(help.emitted);
+        // BEG-041: pedir delegación no ejecuta nada. La petición
+        // queda registrada y pendiente; sin recibo de turno no
+        // hay acción sumada ni atribución delegada vigente.
+        assert!(!help.emitted, "la petición sola no emite acción");
         assert_eq!(help.hint, None, "delegar no emite pista");
         assert_eq!(help.view.preserved_through, None, "sin tramo autónomo previo");
         assert!(help.view.autonomous_prefix.is_empty());
-        assert_eq!(help.view.actions_emitted, 1);
-        assert_eq!(help.view.attribution, Attribution::Delegated);
-        // El agente ejecuta los tres pasos (vía turno en `serve`).
+        assert_eq!(help.view.actions_emitted, 0);
+        assert_eq!(help.view.delegated_requests, 1);
+        assert!(help.view.delegated_pending);
+        assert_eq!(help.view.attribution, Attribution::Uncertain);
+        // El agente ejecuta los tres pasos vía turno: cada efecto
+        // reconciliado aplicado es el recibo de su paso.
+        r.note_turn_effect_applied(7, 1);
         complete_step1(&mut r);
+        r.note_turn_effect_applied(7, 2);
         complete_step2(&mut r);
+        r.note_turn_effect_applied(7, 3);
         complete_step3(&mut r);
         let report = r.report();
         assert_eq!(report.total(OutcomeKind::Success), 3);
@@ -1116,14 +1256,102 @@ mod tests {
             "{:?}",
             report.records
         );
+        // Cada registro delegado enlaza paso, turno y efecto.
+        for (i, rec) in report.records.iter().enumerate() {
+            assert_eq!(rec.turn_generation, Some(7), "{rec:?}");
+            assert_eq!(rec.turn_seq, Some(i as u64 + 1), "{rec:?}");
+        }
+        let json = report.to_json();
+        assert!(json.contains("\"turn_generation\":7"), "{json}");
+        assert!(json.contains("\"turn_seq\":3"), "{json}");
         assert!(report.autonomous_prefix.is_empty());
         assert_eq!(report.preserved_through, None);
         let agent = report.channel_report(Channel::Agent).unwrap();
         assert_eq!(agent.success, 3);
         let operator = report.channel_report(Channel::Operator).unwrap();
         assert_eq!(operator.success, 0, "ningún éxito autónomo del operador");
-        assert_eq!(report.actions_emitted, 1);
+        assert_eq!(report.actions_emitted, 3, "una acción acreditada por recibo");
+        assert_eq!(report.delegated_requests, 1);
         assert_eq!(report.hints_emitted, 0);
+    }
+
+    #[test]
+    fn petition_without_execution_credits_no_agent() {
+        // BEG-041: pedir delegación sin ejecución no suma
+        // acciones ni acredita al agente; el efecto observado
+        // sin actor probado conserva origen incierto, y un
+        // recibo posterior solo acredita su propio paso.
+        let mut r = run(CaseOptions::default());
+        complete_step1(&mut r);
+        let help = r
+            .request_help(HelpKind::Delegated)
+            .expect("recorrido activo");
+        assert!(!help.emitted);
+        assert_eq!(help.view.actions_emitted, 0);
+        assert_eq!(help.view.delegated_requests, 1);
+        assert_eq!(help.view.preserved_through, Some("confirm-folder"));
+        assert_eq!(help.view.autonomous_prefix, vec!["confirm-folder"]);
+        // El segundo paso se observa sin turno: incierto.
+        complete_step2(&mut r);
+        let report = r.report();
+        assert_eq!(report.records[1].attribution, Attribution::Uncertain);
+        assert_eq!(report.records[1].channel, Channel::Uncertain);
+        assert_eq!(report.records[1].turn_generation, None);
+        assert_eq!(report.records[1].turn_seq, None);
+        assert_eq!(report.actions_emitted, 0, "sin ejecución no hay acciones");
+        assert_eq!(
+            report.channel_report(Channel::Agent).unwrap().success,
+            0,
+            "el agente no recibe el paso sin recibo"
+        );
+        assert_eq!(
+            report.channel_report(Channel::Uncertain).unwrap().success,
+            1
+        );
+        assert_eq!(
+            report.channel_report(Channel::Operator).unwrap().success,
+            1,
+            "solo el tramo autónomo previo"
+        );
+        let step = report.step_outcome("confirm-manifest").unwrap();
+        assert_eq!(step.attribution, Some(Attribution::Uncertain));
+        assert_eq!(step.channel, Channel::Uncertain);
+        // Reevaluar sin novedades no reatribuye lo acreditado.
+        let attributed: Vec<(Attribution, Channel)> = report
+            .records
+            .iter()
+            .map(|rec| (rec.attribution, rec.channel))
+            .collect();
+        let _ = r.evaluate(&lines(&[]), &[], 4);
+        let again = r.report();
+        let attributed2: Vec<(Attribution, Channel)> = again
+            .records
+            .iter()
+            .map(|rec| (rec.attribution, rec.channel))
+            .collect();
+        assert_eq!(attributed, attributed2);
+        assert_eq!(again.actions_emitted, 0);
+        // Con recibo real, el tercer paso sí es delegado y el
+        // enlace turno-paso-efecto queda en su registro.
+        r.note_turn_effect_applied(9, 1);
+        complete_step3(&mut r);
+        let report = r.report();
+        assert_eq!(report.records[2].attribution, Attribution::Delegated);
+        assert_eq!(report.records[2].channel, Channel::Agent);
+        assert_eq!(report.records[2].turn_generation, Some(9));
+        assert_eq!(report.records[2].turn_seq, Some(1));
+        assert_eq!(report.actions_emitted, 1);
+        assert_eq!(
+            report.channel_report(Channel::Agent).unwrap().success,
+            1,
+            "solo el paso con recibo"
+        );
+        assert_eq!(
+            report.records[1].attribution,
+            Attribution::Uncertain,
+            "el paso sin recibo no se reatribuye a posteriori"
+        );
+        assert_eq!(report.preserved_through, Some("confirm-folder"));
     }
 
     #[test]
@@ -1153,6 +1381,8 @@ mod tests {
         assert_eq!(report.hints_emitted, 0);
         assert_eq!(report.actions_emitted, 0);
         assert_eq!(report.blocked_help_requests, 2);
+        assert_eq!(report.delegated_requests, 0, "en silencio ni se registra");
+        assert!(!report.delegated_pending);
         assert_eq!(report.preserved_through, None);
         // La atribución no cambió: lo acreditado sigue siendo autónomo.
         complete_step1(&mut r);
