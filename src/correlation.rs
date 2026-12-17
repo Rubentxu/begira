@@ -584,6 +584,20 @@ impl Correlator {
         entry.declarations += 1;
     }
 
+    /// Pérdidas declaradas agregadas (BEG-031: el resumen de
+    /// presión las expone junto a las de la cola y los demás
+    /// almacenes, sin contenido). Orden: operaciones, hechos,
+    /// sin atribuir, violaciones, instancias.
+    pub fn dropped_counts(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.dropped_operations,
+            self.dropped_facts,
+            self.dropped_unattributed,
+            self.dropped_violations,
+            self.dropped_instances,
+        )
+    }
+
     pub fn declared_capabilities(&self, instance: &InstanceId) -> Option<ProducerCapabilities> {
         self.declared.get(instance).map(|d| d.capabilities)
     }

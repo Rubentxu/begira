@@ -222,6 +222,19 @@ pub enum Route {
     /// revalida una invitación presentada por el proxy remoto en
     /// cada petición. Solo socket local: jamás por el transporte.
     RemoteValidate,
+    /// BEG-031: resumen local de presión de la sesión acompañada
+    /// (`GET /pressure`): espera del origen, evaluación, llamadas
+    /// de herramienta y modelo separados, cola acotada y pérdidas
+    /// declaradas de cada almacén.
+    Pressure,
+    /// `POST /pressure/pause?source=pty`: pausa el consumo de la
+    /// fuente indicada sin reiniciar la sesión (`pty` es hoy la
+    /// única con consumidor cableado; el resto se rechaza
+    /// declarado como `source_not_queued`).
+    PressurePause,
+    /// `POST /pressure/resume?source=pty`: reanuda la fuente; lo
+    /// retenido se consume una sola vez.
+    PressureResume,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -277,6 +290,9 @@ impl Request {
             "/remote/invite" => Some(Route::RemoteInvite),
             "/remote/invites" => Some(Route::RemoteInvites),
             "/remote/validate" => Some(Route::RemoteValidate),
+            "/pressure" => Some(Route::Pressure),
+            "/pressure/pause" => Some(Route::PressurePause),
+            "/pressure/resume" => Some(Route::PressureResume),
             _ => None,
         }
     }
@@ -297,6 +313,7 @@ impl Request {
             | Some(Route::FindingPreview)
             | Some(Route::Findings)
             | Some(Route::FindingExport)
+            | Some(Route::Pressure)
             | Some(Route::Turn) => self.method == "GET",
             Some(Route::FindingItem) => self.method == "GET" || self.method == "DELETE",
             Some(Route::FindingSave) => self.method == "POST",
@@ -318,7 +335,9 @@ impl Request {
             | Some(Route::TurnEffect)
             | Some(Route::TurnReconcile)
             | Some(Route::TurnReturn)
-            | Some(Route::TurnRevoke) => self.method == "POST",
+            | Some(Route::TurnRevoke)
+            | Some(Route::PressurePause)
+            | Some(Route::PressureResume) => self.method == "POST",
             None => false,
         }
     }
