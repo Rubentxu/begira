@@ -226,6 +226,12 @@ impl Inner {
         self.evidence.lock().unwrap().discard_mark(id)
     }
 
+    /// Detalle congelado de una marca (BEG-020): el mismo JSON que
+    /// devolvió el `POST /mark` que la creó, sin congelar nada nuevo.
+    fn mark_json(&self, id: u64) -> Option<String> {
+        self.evidence.lock().unwrap().get_mark(id).map(|m| m.to_json())
+    }
+
     fn marks_json(&self) -> String {
         let evidence = self.evidence.lock().unwrap();
         render_marks_json(&evidence.marks())
@@ -787,6 +793,21 @@ fn respond(
             (200, "OK", REVOKED_JSON.to_string())
         }
         Some(Route::Mark) if req.method == "POST" => (200, "OK", inner.freeze_mark().to_json()),
+        Some(Route::Mark) if req.method == "GET" => match parse_id_param(&req.target) {
+            Ok(Some(id)) => match inner.mark_json(id) {
+                Some(json) => (200, "OK", json),
+                None => (
+                    404,
+                    "Not Found",
+                    format!("{{\"error\":\"mark_not_found\",\"id\":{id}}}"),
+                ),
+            },
+            Ok(None) | Err(()) => (
+                400,
+                "Bad Request",
+                "{\"error\":\"bad_request\"}".to_string(),
+            ),
+        },
         Some(Route::Mark) => match parse_id_param(&req.target) {
             Ok(Some(id)) if inner.discard_mark(id) => {
                 (200, "OK", format!("{{\"discarded\":true,\"id\":{id}}}"))

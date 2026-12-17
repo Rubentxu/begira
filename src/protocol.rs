@@ -95,7 +95,8 @@ pub enum Route {
     Wait,
     Revoke,
     /// `POST /mark` congela la ventana de evidencia; `DELETE /mark?id=N`
-    /// descarta la marca N (BEG-005).
+    /// descarta la marca N (BEG-005); `GET /mark?id=N` devuelve el
+    /// detalle congelado de la marca N (solo lectura, BEG-020).
     Mark,
     /// `GET /marks` lista las marcas congeladas (resúmenes).
     Marks,
@@ -176,7 +177,7 @@ impl Request {
                 self.method == "GET"
             }
             Some(Route::Revoke) => self.method == "DELETE" || self.method == "POST",
-            Some(Route::Mark) => self.method == "POST" || self.method == "DELETE",
+            Some(Route::Mark) => self.method == "POST" || self.method == "DELETE" || self.method == "GET",
             Some(Route::Marks) | Some(Route::Evidence) | Some(Route::DomainOperations)
             | Some(Route::Guide) => self.method == "GET",
             Some(Route::Resize)
@@ -378,9 +379,11 @@ mod tests {
         let r = parse_request_head("DELETE /mark?id=3 HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(r.route(), Some(Route::Mark));
         assert!(r.method_allowed());
-        let r = parse_request_head("GET /mark HTTP/1.1\r\n\r\n").unwrap();
+        let r = parse_request_head("GET /mark?id=3 HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(r.route(), Some(Route::Mark));
-        assert!(!r.method_allowed());
+        // BEG-020: GET /mark?id=N es el detalle de solo lectura que
+        // consume el servidor MCP; sin `id` el servidor responde 400.
+        assert!(r.method_allowed());
         let r = parse_request_head("GET /marks HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(r.route(), Some(Route::Marks));
         assert!(r.method_allowed());

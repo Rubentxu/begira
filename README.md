@@ -156,6 +156,31 @@ El recorrido de referencia, `locate-project`, distingue explícitamente: carpeta
 
 Límites declarados: hoy existe un solo recorrido (`locate-project`: carpeta → manifiesto → toolchain). Los marcadores de contradicción del manifiesto cubren el error de `ls` en C y es_ES; la condición exacta (línea completa) no depende del idioma. Si la pantalla es pequeña y las líneas acreditadas ruedan fuera de la vista, la guía deja de verlas: hay que volver a dejar la evidencia en pantalla, como haría mirar la terminal.
 
+## Agente externo en solo lectura por MCP (BEG-020)
+
+`begira mcp --socket RUTA` es un servidor MCP por stdio (JSON-RPC 2.0 por líneas) que ofrece a un agente externo ya en marcha **solo el contexto de una operación**: la sesión de Begira fijada al arrancar el servidor. El cliente que lo lanza es el propio agente (su configuración `mcpServers` ejecuta este comando); Begira no hereda herramientas del sistema ni del entorno, y el servidor no acepta ninguna ruta, sesión ni destino como argumento en tiempo de ejecución.
+
+Protocolo declarado: MCP `2025-06-18` (la negociación de `initialize` acepta también `2025-03-26` y `2024-11-05`; ante otra versión se responde con la declarada). Ciclo de vida: `initialize` → `notifications/initialized` → `tools/list` / `tools/call`, con `ping` en cualquier momento. Ejemplo mínimo de configuración en un cliente MCP:
+
+```json
+{
+  "mcpServers": {
+    "begira": {
+      "command": "/ruta/a/begira",
+      "args": ["mcp", "--socket", "/ruta/al/socket.sock"]
+    }
+  }
+}
+```
+
+Herramientas expuestas (todas `get_*`/`list_*`, anunciadas `readOnlyHint: true`): `begira_get_status` (estado), `begira_get_changes` (eventos desde un cursor `since`, reutilizando la retención de BEG-003), `begira_get_screen` (pantalla o diff por generación si hay PTY, BEG-002), `begira_get_evidence` (resumen de la ventana de BEG-005), `begira_list_marks`, `begira_get_mark` (detalle congelado de una marca) y `begira_get_domain_operations` (correlación de BEG-015). No hay ningún verbo de actuación: nada ejecuta, escribe en la terminal, crea/descarta marcas, redimensiona, revoca ni controla la sesión; eso sigue siendo del operador por el socket y los subcomandos CLI.
+
+Sin suscripciones: las novedades se recuperan pidiendo desde el cursor (`next_cursor` de cada respuesta). Cada resultado serializa como máximo **65536 bytes** de texto; si no cabe, se recortan elementos por el final declarando `budget.truncated` y `budget.omitted_items`, y en `begira_get_changes` el cursor devuelto retrocede al último evento entregado (recuperar lo omitido es repetir la llamada desde ahí). Los huecos propios de la sesión (truncamientos y pérdidas de BEG-003/BEG-005) viajan en `data` tal como los declara el supervisor. La identidad de la sesión queda fijada al arrancar (instancia de la evidencia): si la referencia caduca —sesión revocada, socket retirado o sustituido por otra sesión— cada herramienta responde `session_unavailable` en vez de datos de otra sesión. Sin PTY, `begira_get_changes` y `begira_get_screen` responden el error declarado `pty_not_enabled`.
+
+Todo texto procedente de la aplicación observada (pantalla, salida, evidencia) entra y sale como dato JSON escapado: aunque pida más permisos o contenga instrucciones, jamás se interpreta ni se ejecuta. La guía de `instructions` del handshake lo declara igual, pero la garantía es estructural: el servidor solo sabe leer siete rutas GET de un socket.
+
+Límites declarados: una instancia de `begira mcp` sirve una única sesión (otro agente/sesión necesita otro proceso); el recorte por presupuesto de pantalla pierde filas declaradamente (en cambios por cursor no pierde ninguno: solo reparte en varias llamadas). El contraste del DoD (handshake, cursor, marca, dos ámbitos, referencia caducada y contenido engañoso) se hizo con un arnés cliente propio por stdio (`tests/mcp_stdio.rs`), porque esta máquina no tiene instalado ningún SDK de cliente MCP; el arnés ejerce el bucle de alambre real contra procesos `serve` y `mcp` reales.
+
 ## Estado
 
 Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix), la ventana de evidencia en memoria, el consumo en lectura de una sesión de Shoulder ya compartida y compartir solo la pestaña elegida del navegador ya funcionan (con el contraste en Chrome real de esta última pendiente de sesión gráfica); el resto está por construir.

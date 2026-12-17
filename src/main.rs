@@ -11,12 +11,14 @@
 //! Subcomandos: run, serve (interno), status, wait, revoke, mark,
 //! evidence, discard, screen, resize, events, guide, shoulder, tab-host (BEG-007,
 //! anfitrión Native Messaging), ext-producer (BEG-015, productor externo
-//! de hechos de dominio), help, version.
+//! de hechos de dominio), mcp (BEG-020, servidor MCP de solo lectura
+//! por stdio para un agente externo), help, version.
 
 mod client;
 mod correlation;
 mod evidence;
 mod guide;
+mod mcp;
 mod notice;
 mod protocol;
 mod pty;
@@ -37,7 +39,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|shoulder|tab-host|ext-producer|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|shoulder|tab-host|ext-producer|mcp|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -67,6 +69,9 @@ fn main() {
         // BEG-015: productor externo de hechos de dominio (proceso
         // separado del supervisor que correlaciona; guion por stdin).
         Some("ext-producer") => cmd_ext_producer(&args[1..]),
+        // BEG-020: servidor MCP de solo lectura por stdio, ligado a
+        // un único socket fijado al arrancar (`--socket` obligatorio).
+        Some("mcp") => cmd_mcp(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -166,6 +171,15 @@ fn print_help() {
          \x20                                 (éxito visible + rechazo, o las dos\n\
          \x20                                 terminaciones); sin identificador =\n\
          \x20                                 hecho conservado sin atribuir.\n\
+         \n\
+         begira mcp --socket RUTA          Servidor MCP de solo lectura por stdio
+         \x20                                (BEG-020, protocolo 2025-06-18) para la
+         \x20                                única sesión de RUTA, fijada al arrancar:
+         \x20                                estado, cambios desde cursor, pantalla,
+         \x20                                evidencia, marcas y operaciones de dominio.
+         \x20                                Sin verbos de actuación; el texto de la
+         \x20                                aplicación es solo un dato. Lo lanza el
+         \x20                                cliente MCP del agente (stdio), no a mano.
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
@@ -377,6 +391,40 @@ fn parse_client_socket(args: &[String]) -> Result<ClientArgs, String> {
             rows,
         }),
         None => Err("falta --socket RUTA (la ruta la imprime `begira run` al iniciar)".to_string()),
+    }
+}
+
+/// `begira mcp --socket RUTA` (BEG-020): servidor MCP de solo
+/// lectura por stdio ligado a una única sesión. Sin `--socket` no
+/// hay sesión que fijar: error de uso.
+fn cmd_mcp(args: &[String]) -> i32 {
+    let mut socket: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => socket = Some(PathBuf::from(v)),
+                    None => {
+                        eprintln!("begira mcp: --socket necesita una ruta");
+                        return 2;
+                    }
+                }
+            }
+            other => {
+                eprintln!("begira mcp: argumento no reconocido: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    match socket {
+        Some(socket) => mcp::run_stdio(&socket),
+        None => {
+            eprintln!("begira mcp: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)");
+            2
+        }
     }
 }
 
