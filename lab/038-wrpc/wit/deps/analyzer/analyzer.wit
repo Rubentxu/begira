@@ -1,0 +1,112 @@
+// BEG-038 — Contrato WIT del ensayo wRPC entre dos procesos.
+//
+// Es la traducción tipada y transportable del contrato local de
+// referencia de Begira: el lote TSV de `src/clipping.rs`
+// (`begira.clipping/1`, BEG-034) y su resumen canónico. Los tipos
+// espejan 1:1 los structs de ese módulo para que la equivalencia se
+// pueda demostrar byte a byte: el servidor reconstruye el `Batch`
+// local, ejecuta la MISMA regla (`clipping::evaluate`) y devuelve el
+// resumen; el cliente lo convierte de vuelta y lo renderiza con la
+// MISMA `render_tsv` local.
+//
+// La versión del paquete (`@0.1.0`) es la versión de contrato que
+// negocia el cliente vía `contract-version` (espejo del handshake de
+// BEG-033/BEG-034): si el servidor declara otra, el cliente se niega
+// a invocar `analyze`.
+
+package begira-lab:analyzer@0.1.0;
+
+interface types {
+    /// Medida declarada (ancho en milli-unidades enteras, unidad,
+    /// escala en permil). Ausencia = `option::none` (fuente ausente).
+    record measurement {
+        width-milli: u64,
+        units: string,
+        scale-permille: u32,
+    }
+
+    /// Entrada de evidencia: identidad, posición en la secuencia y
+    /// medida/caja. Sin campo de texto, como en el contrato local.
+    record entry {
+        seq: u64,
+        object-id: string,
+        measured: option<measurement>,
+        available: option<measurement>,
+    }
+
+    /// Lote de UNA evidencia (el servidor jamás mezcla lotes: la API
+    /// es sin estado entre invocaciones).
+    record batch {
+        evidence-id: string,
+        declared-complete: bool,
+        entries: list<entry>,
+    }
+
+    /// Vocabulario cerrado de veredictos (espejo de `VerdictKind`).
+    enum verdict-kind {
+        recorte-confirmado,
+        sin-recorte,
+        no-afirmable,
+    }
+
+    /// Razón tipada de no-afirmación (espejo de `Reason`).
+    enum reason {
+        falta-fuente,
+        escala-distinta,
+        hueco-relevante,
+    }
+
+    /// Veredicto por objeto, sin anchos (referencia acotada).
+    record verdict {
+        object-id: string,
+        kind: verdict-kind,
+        units: option<string>,
+        reason: option<reason>,
+    }
+
+    /// Resumen acotado que devuelve el servidor (espejo de
+    /// `clipping::Summary`): revisión, identidad, veredictos y
+    /// contadores. Ni anchos, ni seqs, ni texto.
+    record summary {
+        rule-revision: string,
+        contract-version: u32,
+        evidence-id: string,
+        verdicts: list<verdict>,
+        confirmed: u32,
+        sin-recorte: u32,
+        no-afirmable: u32,
+    }
+
+    /// Errores declarados del servidor: vocabulario cerrado, sin
+    /// texto libre del cliente en la respuesta.
+    enum analyze-error {
+        /// Lote tipado inválido (unidad fuera del vocabulario,
+        /// escala cero, ids no permitidos...).
+        invalid-batch,
+        /// Lote sobre el límite de tamaño del contrato.
+        too-large,
+        /// El servidor declina por versión de contrato.
+        incompatible-version,
+    }
+}
+
+interface rules {
+    use types.{analyze-error, batch, summary};
+
+    /// Versión de contrato que el servidor declara servir (1 = el
+    /// paquete `@0.1.0` de este fichero). Negociación previa a
+    /// cualquier `analyze`: espejo del handshake local.
+    contract-version: func() -> u32;
+
+    /// Recibe UN lote tipado y devuelve SOLO el resumen acotado o
+    /// un error declarado. Función pura: sin efectos, sin estado.
+    analyze: func(batch: batch) -> result<summary, analyze-error>;
+}
+
+world client {
+    import rules;
+}
+
+world server {
+    export rules;
+}

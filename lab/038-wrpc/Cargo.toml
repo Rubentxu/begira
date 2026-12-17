@@ -1,0 +1,33 @@
+[package]
+name = "begira-lab-038-wrpc"
+version = "0.1.0"
+edition = "2021"
+description = "BEG-038: ensayo aislado de wRPC real entre dos procesos (servidor Unix + cliente) frente a la llamada local de BEG-033/BEG-034. NO es dependencia del producto Begira."
+license = "MIT"
+
+# Laboratorio deliberadamente fuera del crate principal: el producto
+# sigue sin dependencias nuevas (wasmtime de BEG-033 es la única) y
+# este paquete ni se publica ni lo enlaza `begira`.
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util"] }
+# Versión exacta: 0.19.0-rc.3 es una release candidate; fijarla evita
+# que un `cargo update` futuro cuele una estable distinta a mitad del
+# ensayo. `default-features = false` como en los ejemplos oficiales
+# (sin wasmtime/http integrados: aquí solo transporte núcleo + UDS).
+wrpc = { version = "=0.19.0-rc.3", default-features = false }
+
+[[bin]]
+name = "beg038-servidor"
+path = "src/bin/servidor.rs"
+
+[[bin]]
+name = "beg038-cliente"
+path = "src/bin/cliente.rs"
+
+[[bin]]
+name = "beg038-medir"
+path = "src/bin/medir.rs"
+
+[profile.release]
+opt-level = 2
