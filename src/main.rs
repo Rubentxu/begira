@@ -9,7 +9,8 @@
 //! lo expira sin matar al comando.
 //!
 //! Subcomandos: run, serve (interno), status, wait, revoke, mark,
-//! evidence, discard, help, version.
+//! evidence, discard, screen, resize, shoulder, tab-host (BEG-007,
+//! anfitrión Native Messaging), help, version.
 
 mod client;
 mod evidence;
@@ -18,6 +19,7 @@ mod pty;
 mod screen;
 mod serve;
 mod shoulder;
+mod tabhost;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -31,7 +33,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|shoulder|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|shoulder|tab-host|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -53,6 +55,9 @@ fn main() {
         Some("screen") => cmd_screen(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
+        // BEG-007: anfitrión Native Messaging (stdio con frames LE+JSON)
+        // para la extensión de la pestaña elegida. Sin argumentos.
+        Some("tab-host") => tabhost::run_stdio(),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -109,6 +114,12 @@ fn print_help() {
          \x20                                 original (sin peticiones al servidor).\n\
          \x20                                 Transporte Unix: --unix-socket RUTA + --url\n\
          \x20                                 http://shoulder/TOKEN (o --token TOKEN).\n\
+         \n\
+         begira tab-host                   Anfitrión Native Messaging para la extensión\n\
+         \x20                                 de la pestaña elegida (BEG-007): lee frames\n\
+         \x20                                 LE+JSON de stdin y responde por stdout.\n\
+         \x20                                 Lo lanza Chromium; no se invoca a mano.\n\
+         \x20                                 Instalación: extension/install-host.sh\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
