@@ -21,6 +21,8 @@
 
 #[allow(dead_code)]
 mod ax;
+#[allow(dead_code)]
+mod atspi;
 mod acp;
 mod channel_compare;
 mod client;
