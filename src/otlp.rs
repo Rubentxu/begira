@@ -54,6 +54,16 @@
 //!   (`duplicates`) y la traza no se marca parcial por ello solo.
 //!   Límite: si la retransmisión trajera tiempos distintos, manda
 //!   la primera recibida y el contador lo declara.
+//! - **Procedencia y ámbito OBI** (BEG-030, `obi.rs`): el
+//!   atributo cerrado `begira.source` (`obi`/`sdk`) se conserva
+//!   solo como enum saneado por tramo. Las mediciones OBI solo se
+//!   almacenan si su `service.name` es el servicio objetivo
+//!   declarado explícitamente (`--obi-service`); las demás se
+//!   omiten antes de almacenar (contadas en el acuse, en el
+//!   estado `GET /v1/obi/status` y por traza si esta se conserva).
+//!   La explicación expone conteos por procedencia y el
+//!   solapamiento OBI∩SDK fusionado; la duración explicada sigue
+//!   siendo la unión medida, sin doble conteo.
 //!
 //! Todo vive en memoria mientras viva el supervisor (como la
 //! ventana de evidencia y el correlador). Sin dependencias: el
@@ -69,6 +79,7 @@ use std::path::Path;
 
 use crate::correlation::OperationId;
 use crate::evidence::{json_string, InstanceId};
+use crate::obi::{ObiConfig, ObiCounters, Provenance};
 
 /// Tope de bytes de una carga OTLP/JSON aceptada.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -437,6 +448,9 @@ pub struct SanitizedSpan {
     pub start_ns: u64,
     pub end_ns: u64,
     pub links: Vec<SanitizedLink>,
+    /// Procedencia saneada (BEG-030): enum cerrado derivado de
+    /// `begira.source`; `Unknown` conserva las cargas BEG-029.
+    pub provenance: Provenance,
 }
 
 impl SanitizedSpan {
@@ -454,6 +468,12 @@ pub struct IngestReport {
     pub dropped_spans: u64,
     pub dropped: DropCounters,
     pub trace_ids: Vec<String>,
+    /// Mediciones OBI en ámbito efectivamente almacenadas
+    /// (subconjunto de `accepted`; BEG-030).
+    pub obi_accepted: u64,
+    /// Mediciones OBI omitidas por ámbito, antes de almacenar
+    /// (BEG-030): otro servicio o sin declaración `--obi-service`.
+    pub obi_out_of_scope: u64,
 }
 
 impl IngestReport {
@@ -465,13 +485,15 @@ impl IngestReport {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"accepted\":true,\"accepted_spans\":{},\"duplicates\":{},\"invalid_dropped\":{},\"dropped_spans\":{},\"dropped\":{},\"traces\":[{}]}}",
+            "{{\"accepted\":true,\"accepted_spans\":{},\"duplicates\":{},\"invalid_dropped\":{},\"dropped_spans\":{},\"dropped\":{},\"traces\":[{}],\"obi_accepted\":{},\"obi_out_of_scope\":{}}}",
             self.accepted,
             self.duplicates,
             self.invalid_dropped,
             self.dropped_spans,
             self.dropped.to_json(),
             traces,
+            self.obi_accepted,
+            self.obi_out_of_scope,
         )
     }
 }
@@ -568,6 +590,11 @@ struct TraceData {
     /// Motivos declarados en la ingesta, en orden de aparición.
     hints: Vec<&'static str>,
     domain_link: Option<(InstanceId, OperationId)>,
+    /// Mediciones OBI omitidas por ámbito con este `traceId`
+    /// (BEG-030). Solo se aplica si la traza llega a existir por
+    /// tramos conservados; las trazas solo omitidas nunca se
+    /// crean y quedan declaradas en el contador global.
+    obi_omitted: u64,
 }
 
 impl TraceData {
@@ -579,6 +606,7 @@ impl TraceData {
             dropped: DropCounters::default(),
             hints: Vec::new(),
             domain_link: None,
+            obi_omitted: 0,
         }
     }
 
@@ -599,6 +627,10 @@ pub struct TraceStore {
     order: Vec<String>,
     evicted_traces: u64,
     dropped_total: DropCounters,
+    /// Ámbito OBI declarado al arrancar (BEG-030). Por defecto,
+    /// sin ámbito: ninguna medición OBI está permitida.
+    obi_config: ObiConfig,
+    obi_counters: ObiCounters,
 }
 
 /// Vista del enlace a una operación de BEG-015 ya resuelta por el
@@ -631,6 +663,27 @@ impl DomainLinkView {
 impl TraceStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Almacén con el ámbito OBI declarado explícitamente
+    /// (BEG-030): solo ese servicio objetivo admite mediciones
+    /// OBI; sin declaración la ingesta OBI se omite entera.
+    pub fn new_with_obi(config: ObiConfig) -> Self {
+        Self {
+            obi_config: config,
+            ..Self::default()
+        }
+    }
+
+    /// Estado del adaptador OBI (BEG-030): configurado o no,
+    /// productor separado detectado por evidencia de entrega,
+    /// contadores de aceptadas y omitidas.
+    pub fn obi_status_json(&self) -> String {
+        crate::obi::status_json(&self.obi_config, &self.obi_counters)
+    }
+
+    fn obi_summary_json(&self) -> String {
+        crate::obi::summary_json(&self.obi_config, &self.obi_counters)
     }
 
     pub fn dropped_total(&self) -> DropCounters {
@@ -685,7 +738,13 @@ impl TraceStore {
             dropped_spans: 0,
             dropped: DropCounters::default(),
             trace_ids: Vec::new(),
+            obi_accepted: 0,
+            obi_out_of_scope: 0,
         };
+        // Omitidas OBI por traza en esta carga (BEG-030): se
+        // aplican a las trazas conservadas al terminar; una
+        // traza solo omitida nunca se crea (solo contador global).
+        let mut obi_omitted_by_trace: HashMap<String, u64> = HashMap::new();
         let mut span_total = 0usize;
         for resource_span in resource_spans {
             // Recurso: solo `service.name` puede retenerse.
@@ -746,8 +805,19 @@ impl TraceStore {
                     if span_total > MAX_SPANS {
                         return Err(());
                     }
-                    self.ingest_span(span, service.as_deref(), scope_name.as_deref(), &mut report);
+                    self.ingest_span(
+                        span,
+                        service.as_deref(),
+                        scope_name.as_deref(),
+                        &mut report,
+                        &mut obi_omitted_by_trace,
+                    );
                 }
+            }
+        }
+        for (trace_id, omitted) in &obi_omitted_by_trace {
+            if let Some(trace) = self.traces.get_mut(trace_id) {
+                trace.obi_omitted += omitted;
             }
         }
         report.trace_ids.sort();
@@ -762,6 +832,7 @@ impl TraceStore {
         service: Option<&str>,
         scope_name: Option<&str>,
         report: &mut IngestReport,
+        obi_omitted_by_trace: &mut HashMap<String, u64>,
     ) {
         let mut counters = DropCounters::default();
         // Campos desconocidos y metadatos fuera de la lista cerrada.
@@ -848,13 +919,29 @@ impl TraceStore {
             },
             None => "unnamed".to_string(),
         };
-        // Atributos del tramo: solo el enlace de dominio BEG-015.
+        // Atributos del tramo: solo el enlace de dominio BEG-015
+        // y la procedencia cerrada BEG-030.
         let attrs = span.get("attributes").and_then(Json::as_arr);
+        // Procedencia (BEG-030): primer `begira.source` válido
+        // manda; valor ajeno o ausente = `unknown` (compatible
+        // con BEG-029) y la ocurrencia cuenta como descartada.
+        let provenance = attr_string(attrs, "begira.source")
+            .and_then(Provenance::from_attr_value)
+            .unwrap_or(Provenance::Unknown);
+        let mut source_seen = false;
         let mut domain_instance: Option<InstanceId> = None;
         let mut domain_operation: Option<OperationId> = None;
         if let Some(list) = attrs {
             for attr in list {
                 match attr.get("key").and_then(Json::as_str) {
+                    Some("begira.source") => {
+                        if !source_seen && provenance != Provenance::Unknown {
+                            source_seen = true;
+                        } else {
+                            source_seen = true;
+                            counters.attributes += 1;
+                        }
+                    }
                     Some("begira.instance") => {
                         match attr_string(Some(list), "begira.instance")
                             .and_then(|s| InstanceId::new(s).ok())
@@ -911,6 +998,20 @@ impl TraceStore {
             }
         }
 
+        // Ámbito OBI (BEG-030): solo está permitida la medición
+        // OBI del servicio objetivo declarado. La omitida no se
+        // almacena ni crea su traza; se cuenta en el acuse, en
+        // el contador global y por traza si esta se conserva.
+        // Su saneamiento ya calculado solo suma al total del
+        // acuse (nunca al de una traza que no la conserva).
+        if provenance == Provenance::Obi && !self.obi_config.admits(service) {
+            report.obi_out_of_scope += 1;
+            self.obi_counters.out_of_scope += 1;
+            *obi_omitted_by_trace.entry(trace_id.clone()).or_insert(0) += 1;
+            report.dropped.add(&counters);
+            return;
+        }
+
         let sanitized = SanitizedSpan {
             trace_id: trace_id.clone(),
             span_id: span_id.clone(),
@@ -922,6 +1023,7 @@ impl TraceStore {
             start_ns,
             end_ns,
             links,
+            provenance,
         };
         let trace = self.trace_mut(&trace_id);
         trace.dropped.add(&counters);
@@ -955,6 +1057,12 @@ impl TraceStore {
         trace.span_index.insert(span_id.clone(), trace.spans.len());
         trace.spans.push(sanitized);
         report.accepted += 1;
+        if provenance == Provenance::Obi {
+            // Evidencia de detección del productor separado
+            // (BEG-030): solo cuenta lo efectivamente almacenado.
+            report.obi_accepted += 1;
+            self.obi_counters.accepted += 1;
+        }
         if !report.trace_ids.contains(&trace_id) {
             report.trace_ids.push(trace_id);
         }
@@ -1037,6 +1145,7 @@ pub enum Segment {
         name: String,
         start: u64,
         end: u64,
+        provenance: Provenance,
     },
     Gap {
         start: u64,
@@ -1070,13 +1179,20 @@ impl Segment {
 
     fn to_json(&self) -> String {
         match self {
-            Segment::SpanSelf { span_id, name, start, end } => format!(
-                "{{\"kind\":\"span\",\"span_id\":{},\"name\":{},\"start_ns\":{},\"end_ns\":{},\"duration_ns\":{}}}",
+            Segment::SpanSelf {
+                span_id,
+                name,
+                start,
+                end,
+                provenance,
+            } => format!(
+                "{{\"kind\":\"span\",\"span_id\":{},\"name\":{},\"start_ns\":{},\"end_ns\":{},\"duration_ns\":{},\"provenance\":{}}}",
                 json_string(span_id),
                 json_string(name),
                 start,
                 end,
                 end - start,
+                json_string(provenance.as_str()),
             ),
             Segment::Gap { start, end, after, before } => {
                 let list = |ids: &[String]| {
@@ -1147,6 +1263,24 @@ pub struct Explanation {
     pub dropped: DropCounters,
     pub domain_link: Option<DomainLinkView>,
     pub span_count: usize,
+    /// Tramos conservados por procedencia (BEG-030).
+    pub obi_count: usize,
+    pub sdk_count: usize,
+    pub unknown_count: usize,
+    /// Solapamiento OBI∩SDK fusionado (BEG-030): unión de las
+    /// intersecciones entre tramos OBI y SDK de cualquier
+    /// relación. Es el tiempo que la suma ingenua contaría dos
+    /// veces; `measured_union_ns` ya lo cuenta una sola.
+    pub cross_provenance_overlap_ns: u64,
+    /// Suma ingenua de duraciones de tramos conservados, solo
+    /// como contraste declarado (BEG-030): nunca es la duración
+    /// explicada, que es la unión medida.
+    pub sum_span_durations_ns: u64,
+    /// Mediciones OBI omitidas por ámbito de esta traza
+    /// (BEG-030). Declaradas aquí; no marcan parcialidad porque
+    /// la omisión es la política de ámbito, no una pérdida del
+    /// productor dentro del ámbito permitido.
+    pub obi_out_of_scope_omitted: u64,
 }
 
 impl Explanation {
@@ -1157,6 +1291,10 @@ impl Explanation {
     fn longest_json(&self) -> String {
         match &self.longest {
             None => "null".to_string(),
+            // Sin `provenance` aquí a propósito: el formato de
+            // `longest` es contrato BEG-029 intacto; la
+            // procedencia del tramo más largo se declara en su
+            // segmento y en su fila de `spans` (BEG-030).
             Some(Segment::SpanSelf { span_id, name, .. }) => format!(
                 "{{\"kind\":\"span\",\"span_id\":{},\"name\":{},\"duration_ns\":{}}}",
                 json_string(span_id),
@@ -1223,7 +1361,7 @@ impl Explanation {
             .map(|d| d.to_json())
             .unwrap_or_else(|| "null".to_string());
         format!(
-            "{{\"trace_id\":{},\"partial\":{},\"partial_reasons\":[{}],\"envelope_ns\":{},\"measured_union_ns\":{},\"gap_total_ns\":{},\"overlap_total_ns\":{},\"longest\":{},\"segments\":[{}],\"spans\":[{}],\"overlaps\":[{}],\"links\":[{}],\"duplicates\":[{}],\"dropped\":{},\"domain_link\":{},\"span_count\":{}}}",
+            "{{\"trace_id\":{},\"partial\":{},\"partial_reasons\":[{}],\"envelope_ns\":{},\"measured_union_ns\":{},\"gap_total_ns\":{},\"overlap_total_ns\":{},\"longest\":{},\"segments\":[{}],\"spans\":[{}],\"overlaps\":[{}],\"links\":[{}],\"duplicates\":[{}],\"dropped\":{},\"domain_link\":{},\"span_count\":{},\"provenance_counts\":{{\"obi\":{},\"sdk\":{},\"unknown\":{}}},\"cross_provenance_overlap_ns\":{},\"sum_span_durations_ns\":{},\"obi_out_of_scope_omitted\":{}}}",
             json_string(&self.trace_id),
             self.is_partial(),
             reasons,
@@ -1240,6 +1378,12 @@ impl Explanation {
             self.dropped.to_json(),
             domain,
             self.span_count,
+            self.obi_count,
+            self.sdk_count,
+            self.unknown_count,
+            self.cross_provenance_overlap_ns,
+            self.sum_span_durations_ns,
+            self.obi_out_of_scope_omitted,
         )
     }
 
@@ -1326,6 +1470,7 @@ impl TraceStore {
                     name: span.name.clone(),
                     start: piece.start,
                     end: piece.end,
+                    provenance: span.provenance,
                 });
             }
         }
@@ -1450,13 +1595,14 @@ impl TraceStore {
                 .collect::<Vec<_>>()
                 .join(",");
             spans_json.push(format!(
-                "{{\"span_id\":{},\"parent_span_id\":{},\"name\":{},\"service\":{},\"scope_name\":{},\"kind\":{},\"start_ns\":{},\"end_ns\":{},\"duration_ns\":{},\"overlap_with_parent_ns\":{},\"children\":[{}]}}",
+                "{{\"span_id\":{},\"parent_span_id\":{},\"name\":{},\"service\":{},\"scope_name\":{},\"kind\":{},\"provenance\":{},\"start_ns\":{},\"end_ns\":{},\"duration_ns\":{},\"overlap_with_parent_ns\":{},\"children\":[{}]}}",
                 json_string(&span.span_id),
                 parent,
                 json_string(&span.name),
                 service,
                 scope,
                 json_string(&span.kind),
+                json_string(span.provenance.as_str()),
                 span.start_ns,
                 span.end_ns,
                 span.duration_ns(),
@@ -1542,6 +1688,39 @@ impl TraceStore {
             }
         }
 
+        // Reconciliación por procedencia (BEG-030): conteos,
+        // suma ingenua solo como contraste y solapamiento
+        // OBI∩SDK fusionado (unión de intersecciones entre pares
+        // OBI×SDK de cualquier relación ancestro/descendiente).
+        // La duración explicada sigue siendo `measured_union_ns`:
+        // el tiempo común se declara aquí, no se suma dos veces.
+        let mut obi_count = 0usize;
+        let mut sdk_count = 0usize;
+        let mut unknown_count = 0usize;
+        let mut sum_span_durations_ns: u64 = 0;
+        for span in spans {
+            match span.provenance {
+                Provenance::Obi => obi_count += 1,
+                Provenance::Sdk => sdk_count += 1,
+                Provenance::Unknown => unknown_count += 1,
+            }
+            sum_span_durations_ns = sum_span_durations_ns.saturating_add(span.duration_ns());
+        }
+        let mut cross_intervals: Vec<Interval> = Vec::new();
+        for obi_span in spans.iter().filter(|s| s.provenance == Provenance::Obi) {
+            for sdk_span in spans.iter().filter(|s| s.provenance == Provenance::Sdk) {
+                let start = obi_span.start_ns.max(sdk_span.start_ns);
+                let end = obi_span.end_ns.min(sdk_span.end_ns);
+                if end > start {
+                    cross_intervals.push(Interval { start, end });
+                }
+            }
+        }
+        let cross_provenance_overlap_ns: u64 = merge_intervals(cross_intervals)
+            .iter()
+            .map(|i| i.end - i.start)
+            .sum();
+
         Some(Explanation {
             trace_id: trace_id.to_string(),
             partial_reasons: reasons,
@@ -1558,6 +1737,12 @@ impl TraceStore {
             dropped: trace.dropped,
             domain_link,
             span_count: spans.len(),
+            obi_count,
+            sdk_count,
+            unknown_count,
+            cross_provenance_overlap_ns,
+            sum_span_durations_ns,
+            obi_out_of_scope_omitted: trace.obi_omitted,
         })
     }
 
@@ -1582,11 +1767,12 @@ impl TraceStore {
             }
         }
         format!(
-            "{{\"traces\":[{}],\"trace_count\":{},\"evicted_traces\":{},\"dropped_total\":{},\"format\":\"otlp_json\",\"endpoint\":\"POST /v1/traces\"}}",
+            "{{\"traces\":[{}],\"trace_count\":{},\"evicted_traces\":{},\"dropped_total\":{},\"format\":\"otlp_json\",\"endpoint\":\"POST /v1/traces\",\"obi\":{}}}",
             parts.join(","),
             self.traces.len(),
             self.evicted_traces,
             self.dropped_total.to_json(),
+            self.obi_summary_json(),
         )
     }
 }
@@ -2031,5 +2217,207 @@ mod tests {
         );
         let list = store.render_list_json(&|_, _| None);
         assert!(list.contains("\"evicted_traces\":44"), "list={list}");
+    }
+
+    fn source_extra(source: &str) -> String {
+        format!(
+            ",\"attributes\":[{{\"key\":\"begira.source\",\"value\":{{\"stringValue\":\"{source}\"}}}}]"
+        )
+    }
+
+    fn obi_store() -> TraceStore {
+        TraceStore::new_with_obi(
+            ObiConfig::new(Some("svc-obi".to_string()), Some("stub".to_string())).unwrap(),
+        )
+    }
+
+    #[test]
+    fn obi_scope_admits_only_declared_service() {
+        let mut store = obi_store();
+        // En ámbito: OBI del servicio declarado se almacena.
+        let body = payload(
+            &[span_json(
+                TRACE_A,
+                "00000000000000a1",
+                None,
+                "GET /ok",
+                0,
+                100,
+                &source_extra("obi"),
+            )],
+            "svc-obi",
+        );
+        let report = store.ingest_json(body.as_bytes()).unwrap();
+        assert_eq!(report.accepted, 1);
+        assert_eq!(report.obi_accepted, 1);
+        assert_eq!(report.obi_out_of_scope, 0);
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.obi_count, 1);
+        assert_eq!(explanation.sdk_count, 0);
+        assert!(!explanation.is_partial(), "{:?}", explanation.partial_reasons);
+        assert!(
+            explanation
+                .to_json()
+                .contains("\"provenance\":\"obi\""),
+            "{}",
+            explanation.to_json()
+        );
+        assert!(store.obi_status_json().contains("\"producer_detected\":true"));
+
+        // Fuera de ámbito: OBI de otro servicio se omite antes
+        // de almacenar; su traza ni siquiera se crea.
+        let body = payload(
+            &[span_json(
+                TRACE_B,
+                "00000000000000b1",
+                None,
+                "GET /other",
+                0,
+                100,
+                &source_extra("obi"),
+            )],
+            "svc-other",
+        );
+        let report = store.ingest_json(body.as_bytes()).unwrap();
+        assert_eq!(report.accepted, 0);
+        assert_eq!(report.obi_out_of_scope, 1);
+        assert!(store.explain(TRACE_B, None).is_none());
+        let status = store.obi_status_json();
+        assert!(status.contains("\"omitted_out_of_scope_spans\":1"), "{status}");
+
+        // Mezcla en una traza conservada: lo omitido queda
+        // declarado por traza sin marcar parcialidad.
+        let sdk = span_json(
+            TRACE_A,
+            "00000000000000a2",
+            None,
+            "sdk-child",
+            10,
+            20,
+            &source_extra("sdk"),
+        );
+        store.ingest_json(payload(&[sdk], "svc-obi").as_bytes()).unwrap();
+        let late_other = span_json(
+            TRACE_A,
+            "00000000000000a3",
+            None,
+            "other",
+            30,
+            40,
+            &source_extra("obi"),
+        );
+        let report = store
+            .ingest_json(payload(&[late_other], "svc-other").as_bytes())
+            .unwrap();
+        assert_eq!(report.obi_out_of_scope, 1);
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.obi_out_of_scope_omitted, 1);
+        assert_eq!(explanation.sdk_count, 1);
+    }
+
+    #[test]
+    fn obi_without_declaration_is_omitted_and_sdk_untouched() {
+        // Sin --obi-service nada OBI está permitido, pero las
+        // cargas heredadas sin marcador siguen entrando.
+        let mut store = TraceStore::new();
+        let body = payload(
+            &[span_json(
+                TRACE_A,
+                "00000000000000a1",
+                None,
+                "obi-sin-declarar",
+                0,
+                10,
+                &source_extra("obi"),
+            )],
+            "svc-obi",
+        );
+        let report = store.ingest_json(body.as_bytes()).unwrap();
+        assert_eq!(report.accepted, 0);
+        assert_eq!(report.obi_out_of_scope, 1);
+        assert!(store.explain(TRACE_A, None).is_none());
+        assert!(store
+            .obi_status_json()
+            .contains("\"state\":\"not_configured\""));
+
+        let legacy = payload(
+            &[span_json(TRACE_A, "00000000000000a1", None, "legacy", 0, 10, "")],
+            "svc-obi",
+        );
+        let report = store.ingest_json(legacy.as_bytes()).unwrap();
+        assert_eq!(report.accepted, 1);
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.unknown_count, 1);
+        assert_eq!(explanation.dropped.attributes, 0);
+    }
+
+    #[test]
+    fn obi_sdk_overlap_reconciled_without_double_counting() {
+        // OBI [0,100] y SDK [10,60] sin relación padre/hijo: la
+        // unión medida es 100, la suma ingenua 150 y el
+        // solapamiento OBI∩SDK 50, declarado una sola vez.
+        let mut store = obi_store();
+        let obi = span_json(
+            TRACE_A,
+            "00000000000000a1",
+            None,
+            "obi-server",
+            0,
+            100,
+            &source_extra("obi"),
+        );
+        let sdk = span_json(
+            TRACE_A,
+            "00000000000000a2",
+            None,
+            "sdk-internal",
+            10,
+            60,
+            &source_extra("sdk"),
+        );
+        let body_a = payload(&[obi], "svc-obi");
+        let body_b = payload(&[sdk], "svc-obi");
+        store.ingest_json(body_a.as_bytes()).unwrap();
+        store.ingest_json(body_b.as_bytes()).unwrap();
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.envelope_ns, 100);
+        assert_eq!(explanation.measured_union_ns, 100);
+        assert_eq!(explanation.sum_span_durations_ns, 150);
+        assert_eq!(explanation.cross_provenance_overlap_ns, 50);
+        assert_eq!(explanation.obi_count, 1);
+        assert_eq!(explanation.sdk_count, 1);
+        // El solapamiento entre procedencias también aparece en
+        // el solapamiento general entre tramos no emparentados.
+        assert_eq!(explanation.overlap_total_ns, 50);
+        let json = explanation.to_json();
+        assert!(
+            json.contains("\"cross_provenance_overlap_ns\":50"),
+            "json={json}"
+        );
+        assert!(json.contains("\"measured_union_ns\":100"), "json={json}");
+    }
+
+    #[test]
+    fn invalid_source_value_is_unknown_and_counted() {
+        let mut store = obi_store();
+        let body = payload(
+            &[span_json(
+                TRACE_A,
+                "00000000000000a1",
+                None,
+                "raro",
+                0,
+                10,
+                &source_extra("ebpf-obi"),
+            )],
+            "svc-obi",
+        );
+        let report = store.ingest_json(body.as_bytes()).unwrap();
+        assert_eq!(report.accepted, 1);
+        assert_eq!(report.obi_accepted, 0);
+        assert_eq!(report.dropped.attributes, 1);
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.unknown_count, 1);
+        assert!(!explanation.to_json().contains("ebpf-obi"));
     }
 }

@@ -26,6 +26,7 @@ mod guide;
 mod mcp;
 mod mcpclient;
 mod notice;
+mod obi;
 mod otlp;
 mod pipelinek;
 mod process;
@@ -51,7 +52,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|mcp|remote|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -95,6 +96,9 @@ fn main() {
         // BEG-029: emisor externo OTLP/JSON (proceso separado del
         // supervisor que ingiere y explica; una carga por línea).
         Some("otlp-producer") => cmd_otlp_producer(&args[1..]),
+        // BEG-030: estado del adaptador OBI (declaración,
+        // productor separado detectado, límite explicado).
+        Some("obi-status") => cmd_client(&args[1..], "GET", "/v1/obi/status"),
         // BEG-020: servidor MCP de solo lectura por stdio, ligado a
         // un único socket fijado al arrancar (`--socket` obligatorio).
         Some("mcp") => cmd_mcp(&args[1..]),
@@ -123,7 +127,7 @@ fn print_help() {
     println!(
         "begira {} — compartir la espera de un comando local (socket Unix, solo lectura)\n\
          \n\
-         begira run [--socket RUTA] [--retain-secs N] [--pty] [--cols N] [--rows N] [--end-pattern TEXTO] [--prompt-pattern TEXTO] [--silence-ms N] -- <comando> [argumentos...]\n\
+         begira run [--socket RUTA] [--retain-secs N] [--pty] [--cols N] [--rows N] [--end-pattern TEXTO] [--prompt-pattern TEXTO] [--silence-ms N] [--obi-service NOMBRE] [--obi-producer ETIQUETA] -- <comando> [argumentos...]\n\
          \x20   Ejecuta el comando en un supervisor desacoplado, imprime una única\n\
          \x20   instrucción de descubrimiento local y espera su resultado.\n\
          \x20   El primer plano sale con el código del comando (128+señal si muere por señal).\n\
@@ -284,6 +288,19 @@ fn print_help() {
          \x20                                 en GET /v1/traces/explain?trace_id=ID;\n\
          \x20                                 listado en GET /v1/traces.\n\
          \n\
+         begira obi-status --socket RUTA   Estado del adaptador OBI (BEG-030):\n\
+         \x20                                servicio objetivo declarado con\n\
+         \x20                                --obi-service (+ --obi-producer) al\n\
+         \x20                                arrancar run, productor OBI separado\n\
+         \x20                                detectado solo por entregas en ámbito\n\
+         \x20                                (begira.source=obi) por POST /v1/traces,\n\
+         \x20                                omitidas de otros servicios, y el límite\n\
+         \x20                                explicado sin sonda o sin permiso.\n\
+         \x20                                Begira no instala sondas de kernel ni\n\
+         \x20                                eleva privilegios; sin productor, la\n\
+         \x20                                sesión sigue intacta. GET /v1/obi/status\n\
+         \x20                                (curl) equivale a este subcomando.\n\
+         \n\
          begira mcp --socket RUTA          Servidor MCP de solo lectura por stdio
          \x20                                (BEG-020, protocolo 2025-06-18) para la
          \x20                                única sesión de RUTA, fijada al arrancar:
@@ -366,6 +383,7 @@ fn print_help() {
          \x20   curl --unix-socket RUTA http://localhost/domain/operations\n\
          \x20   curl -X POST --unix-socket RUTA -H 'Content-Type: application/json' --data-binary @traza.json http://localhost/v1/traces\n\
          \x20   curl --unix-socket RUTA 'http://localhost/v1/traces/explain?trace_id=ID'\n\
+         \x20   curl --unix-socket RUTA http://localhost/v1/obi/status\n\
          \n\
          begira remote invite  --socket RUTA --recipient ID [--ttl-secs N|--ttl-ms N]\n\
          begira remote invites --socket RUTA\n\
@@ -412,6 +430,8 @@ struct RunArgs {
     end_pattern: Option<String>,
     prompt_pattern: Option<String>,
     silence_ms: u64,
+    obi_service: Option<String>,
+    obi_producer: Option<String>,
     cmd: Vec<String>,
 }
 
@@ -426,6 +446,8 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
         end_pattern: None,
         prompt_pattern: None,
         silence_ms: notice::DEFAULT_SILENCE_MS,
+        obi_service: None,
+        obi_producer: None,
         cmd: Vec::new(),
     };
     let mut i = 0;
@@ -492,6 +514,28 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
                 }
                 out.silence_ms = n;
             }
+            "--obi-service" | "--obi-producer" => {
+                let flag = args[i].clone();
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} necesita un valor"))?
+                    .clone();
+                // BEG-030: declaración explícita y única del
+                // ámbito OBI (un servicio objetivo); la
+                // validación completa la hace `ObiConfig` abajo.
+                if flag == "--obi-service" {
+                    if out.obi_service.is_some() {
+                        return Err("--obi-service repetido: un solo servicio objetivo".to_string());
+                    }
+                    out.obi_service = Some(v);
+                } else {
+                    if out.obi_producer.is_some() {
+                        return Err("--obi-producer repetido".to_string());
+                    }
+                    out.obi_producer = Some(v);
+                }
+            }
             "--cols" | "--rows" => {
                 let flag = args[i].clone();
                 i += 1;
@@ -510,12 +554,15 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
             }
             other => {
                 return Err(format!(
-                    "argumento no reconocido antes de --: {other}\nuso: begira run [--socket RUTA] [--retain-secs N] -- <comando> [...]"
+                    "argumento no reconocido antes de --: {other}\nuso: begira run [--socket RUTA] [--retain-secs N] [--obi-service NOMBRE] [--obi-producer ETIQUETA] -- <comando> [...]"
                 ))
             }
         }
         i += 1;
     }
+    // BEG-030: la declaración OBI se valida completa aquí para
+    // que `run` y `serve` fallen igual ante un ámbito inválido.
+    obi::ObiConfig::new(out.obi_service.clone(), out.obi_producer.clone())?;
     Ok(out)
 }
 
@@ -1313,6 +1360,14 @@ fn cmd_run(args: &[String]) -> i32 {
     supervisor
         .arg("--silence-ms")
         .arg(parsed.silence_ms.to_string());
+    // BEG-030: la declaración OBI explícita viaja al supervisor;
+    // sin ella el supervisor nace sin ámbito y nada OBI se admite.
+    if let Some(service) = &parsed.obi_service {
+        supervisor.arg("--obi-service").arg(service);
+    }
+    if let Some(label) = &parsed.obi_producer {
+        supervisor.arg("--obi-producer").arg(label);
+    }
     supervisor
         .arg("--")
         .args(&parsed.cmd)
@@ -1449,11 +1504,24 @@ fn cmd_serve(args: &[String]) -> i32 {
         parsed.prompt_pattern.clone(),
         parsed.silence_ms,
     );
+    // Validada ya en `parse_run_args`; se reconstruye el valor
+    // tipado para el supervisor (sin declaración: sin ámbito).
+    let obi_config = match obi::ObiConfig::new(
+        parsed.obi_service.clone(),
+        parsed.obi_producer.clone(),
+    ) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("begira serve: {e}");
+            return 2;
+        }
+    };
     match serve::run(
         &socket,
         Duration::from_secs(parsed.retain_secs),
         pty_size,
         notice_config,
+        obi_config,
         &parsed.cmd,
     ) {
         Ok(code) => code,
