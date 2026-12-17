@@ -1,0 +1,52 @@
+Sonda BEG-018: superficies de sincronización/persistencia de NextDraw en esta versión
+Repo (solo lectura): /var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw
+Commit: 60dc89f25a1f430cf86c593614f4002df0d032c6
+Fecha: 2026-12-17T21:58:03+01:00
+
+PREGUNTA: ¿existen onDelta / whenSaved como recibo natural, y qué funciones solicitan escritura?
+
+== 1. onDelta: AUSENTE ==
+Comando: grep -rni "ondelta" client/ crates/nextdraw-core/src/ crates/nextdraw-wasm/src/ docs/ index.html embed.html (excl. tests)
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/docs/RESEARCH-excalidraw.md:2603:cualquier variante, `rotationDeltaAt` normalizaba a (-π, π] y
+Nota: los únicos parecidos son variables ajenas (selectionDelta en un test, rotationDeltaAt en RESEARCH).
+
+== 2. whenSaved: AUSENTE ==
+Comando: grep -rni "whensav" client/ docs/
+(sin resultados: ninguna función whenSaved ni variante)
+
+== 3. whenIdle: EXISTE y SÍ solicita escritura ==
+client/idle.mjs (createIdleWaiter): tras el frame pintado llama a save() antes de resolver.
+client/create-app.mjs (handle): save = () => { persistScheduler.request(sessionNow()); persistScheduler.flush(); }
+96:                        save();
+366:            persistScheduler.request(sessionNow());
+367:            persistScheduler.flush();
+Superficie pública: window.__app.whenIdle (client/index.js, client/embed-page.mjs). destroy() también vacía lo debido (flush) al salir.
+389:        whenIdle,
+
+== 4. Recibo natural de persistencia: options.onChange ==
+client/create-app.mjs: @param {(document) => void} [options.onChange] called... every time a change is persisted.
+65: * @param {(document: object) => void} [options.onChange] called with the
+client/autosave.mjs (commit, rama outcome.written): tabWatch.announce(revision) y onChange(JSON.parse(session.toJson())) — solo tras escribir; si la escritura falla no se dispara.
+114:        if (outcome.written) {
+132:                    onChange(JSON.parse(session.toJson()));
+client/embed-page.mjs: onChange: (document_) => { window.__events.push(document_); } — patrón de anfitrión de prueba.
+41:        window.__events.push(document_);
+client/index.js (página demo): createNextDrawApp(document.body, {}) — sin oyente, sin recibos.
+
+== 5. Pintado y exportación: sin eventos en la página ==
+grep dispatchEvent/CustomEvent en client/*.mjs (sin tests): solo gestos internos del canvas y el evento nextdraw-mounted de la página embebible; ningún evento de frame pintado ni de exportación.
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/client/dom-fake.mjs:876:    dispatchEvent(type, extra = {}) {
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/client/dom-fake.mjs:952:        this.dispatchEvent("click");
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/client/dom-fake.mjs:957:        return this.dispatchEvent("keydown", { key, ...extra });
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/client/dom-fake.mjs:963:        this.dispatchEvent("input", { type: "input" });
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/client/dom-fake.mjs:1447:    dispatchEvent(type, extra = {}) {
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/client/embed-page.mjs:44:window.dispatchEvent(new Event("nextdraw-mounted"));
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/client/gesture-pipeline.mjs:1166:                    canvas.dispatchEvent(road);
+/var/mnt/DiscoAgentic/Proyectos/10-rust/NextDraw/client/gesture-pipeline.mjs:1168:                    canvas.dispatchEvent("dblclick", at);
+La exportación (exportSvg/exportPng en client/export.mjs) no emite evento: nadie la anuncia en la página.
+
+== 6. Revisión del documento ==
+crates/nextdraw-wasm/src/document.rs: documentRevision() -> String (dígitos; misma forma que el sello BEG-017).
+538:    pub fn document_revision(&self) -> String {
+
+CONCLUSIÓN: en esta versión el recibo natural es onChange; whenIdle provoca la escritura que dice esperar; onDelta y whenSaved no existen. La escucha BEG-018 se construye sobre onChange y jamás llama a whenIdle.

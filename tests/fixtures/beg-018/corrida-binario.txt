@@ -1,0 +1,24 @@
+Corrida BEG-018: adversos contra el binario (doble fiel etiquetado desde la forma pública onChange)
+Fecha: 2026-12-17T21:58:07+01:00
+Binario: begira nextdraw watch (JSON por stdin)
+
+== autoguardado normal: pintado y luego guardado esperado ==
+{"state":"ok","task":"BEG-018","revision":"begira.vigia-guardado/1","receipt_channel":"onChange","version_note":"en esta versión de NextDraw no existen onDelta ni whenSaved: el recibo natural de persistencia es options.onChange (disparado solo tras escribir), y whenIdle() sí solicita escritura (request+flush), por eso nunca se llama","confirmed":true,"reason":"confirmado","saved_receipts":1,"painted_receipts":1,"export_receipts":0,"unclassified_receipts":0,"discarded_receipts":0,"discard_reasons":[],"confirming_stamp":{"instance":"inst-a","document":"doc-a","source":"onChange-embed","revision":"9","view":"100%"},"expected_stamp":{"instance":"inst-a","document":"doc-a","source":"onChange-embed","revision":"9","view":"100%"},"write_calls":0,"when_idle_calls":0,"dropped_fields":[]}
+exit=0
+
+== autoguardado interrumpido: sin recibo ==
+{"state":"ok","task":"BEG-018","revision":"begira.vigia-guardado/1","receipt_channel":"onChange","version_note":"en esta versión de NextDraw no existen onDelta ni whenSaved: el recibo natural de persistencia es options.onChange (disparado solo tras escribir), y whenIdle() sí solicita escritura (request+flush), por eso nunca se llama","confirmed":false,"reason":"sin_recibo","saved_receipts":0,"painted_receipts":0,"export_receipts":0,"unclassified_receipts":0,"discarded_receipts":0,"discard_reasons":[],"confirming_stamp":null,"expected_stamp":{"instance":"inst-a","document":"doc-a","source":"onChange-embed","revision":"9","view":"100%"},"write_calls":0,"when_idle_calls":0,"dropped_fields":[]}
+exit=1
+
+== confirmacion tardia de revision anterior ==
+{"state":"ok","task":"BEG-018","revision":"begira.vigia-guardado/1","receipt_channel":"onChange","version_note":"en esta versión de NextDraw no existen onDelta ni whenSaved: el recibo natural de persistencia es options.onChange (disparado solo tras escribir), y whenIdle() sí solicita escritura (request+flush), por eso nunca se llama","confirmed":false,"reason":"recibos_no_coincidentes","saved_receipts":1,"painted_receipts":0,"export_receipts":0,"unclassified_receipts":0,"discarded_receipts":1,"discard_reasons":["stale_revision"],"confirming_stamp":null,"expected_stamp":{"instance":"inst-a","document":"doc-a","source":"onChange-embed","revision":"9","view":"100%"},"write_calls":0,"when_idle_calls":0,"dropped_fields":[]}
+exit=1
+
+== confirmacion de otro documento ==
+{"state":"ok","task":"BEG-018","revision":"begira.vigia-guardado/1","receipt_channel":"onChange","version_note":"en esta versión de NextDraw no existen onDelta ni whenSaved: el recibo natural de persistencia es options.onChange (disparado solo tras escribir), y whenIdle() sí solicita escritura (request+flush), por eso nunca se llama","confirmed":false,"reason":"recibos_no_coincidentes","saved_receipts":1,"painted_receipts":0,"export_receipts":0,"unclassified_receipts":0,"discarded_receipts":1,"discard_reasons":["foreign_discarded"],"confirming_stamp":null,"expected_stamp":{"instance":"inst-a","document":"doc-a","source":"onChange-embed","revision":"9","view":"100%"},"write_calls":0,"when_idle_calls":0,"dropped_fields":[]}
+exit=1
+
+== pintado/exportacion/sin clasificar con la revision esperada ==
+{"state":"ok","task":"BEG-018","revision":"begira.vigia-guardado/1","receipt_channel":"onChange","version_note":"en esta versión de NextDraw no existen onDelta ni whenSaved: el recibo natural de persistencia es options.onChange (disparado solo tras escribir), y whenIdle() sí solicita escritura (request+flush), por eso nunca se llama","confirmed":false,"reason":"sin_recibo_guardado","saved_receipts":0,"painted_receipts":1,"export_receipts":1,"unclassified_receipts":1,"discarded_receipts":0,"discard_reasons":[],"confirming_stamp":null,"expected_stamp":{"instance":"inst-a","document":"doc-a","source":"onChange-embed","revision":"9","view":"100%"},"write_calls":0,"when_idle_calls":0,"dropped_fields":[]}
+exit=1
+
