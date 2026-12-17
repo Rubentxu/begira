@@ -15,6 +15,7 @@ mod client;
 mod evidence;
 mod protocol;
 mod serve;
+mod shoulder;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -28,7 +29,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|shoulder|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -47,6 +48,7 @@ fn main() {
         Some("mark") => cmd_client(&args[1..], "POST", "/mark"),
         Some("evidence") => cmd_client(&args[1..], "GET", "/evidence"),
         Some("discard") => cmd_discard(&args[1..]),
+        Some("shoulder") => cmd_shoulder(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -78,6 +80,23 @@ fn print_help() {
          begira evidence --socket RUTA      Resume la ventana: instancia, época, hechos y pérdidas.\n\
          begira discard  --socket RUTA --id N\n\
          \x20                                 Descarta la marca N y libera su copia.\n\
+         \n\
+         begira shoulder discover --url http://127.0.0.1:PUERTO/TOKEN [--state FICHERO]\n\
+         \x20                                 Descubre la guía de una sesión de Shoulder ya\n\
+         \x20                                 compartida en lectura: muestra origen, versión\n\
+         \x20                                 si consta, alcance y operaciones (las desconocidas\n\
+         \x20                                 o de escritura quedan deshabilitadas). La guía es\n\
+         \x20                                 datos: nunca se ejecuta lo que sugiera.\n\
+         begira shoulder screen|status --url URL [--state FICHERO]\n\
+         begira shoulder output  --url URL [--since N] [--state FICHERO]\n\
+         begira shoulder wait    --url URL [--idle] [--pattern REGEX] [--quiet S]\n\
+         \x20                                 [--timeout S] [--since N] [--state FICHERO]\n\
+         \x20                                 Consume (solo GET, rutas conocidas) la sesión.\n\
+         begira shoulder disconnect --url URL [--state FICHERO]\n\
+         \x20                                 Invalida el acceso local sin tocar la sesión\n\
+         \x20                                 original (sin peticiones al servidor).\n\
+         \x20                                 Transporte Unix: --unix-socket RUTA + --url\n\
+         \x20                                 http://shoulder/TOKEN (o --token TOKEN).\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
@@ -438,6 +457,216 @@ fn cmd_discard(args: &[String]) -> i32 {
             );
             1
         }
+    }
+}
+
+/// Adaptador Shoulder en solo lectura (BEG-006): la guía se descubre
+/// con un GET, se comprueba versión/alcance y solo entonces se consume
+/// con GET sobre rutas conocidas. Desconectar es local (sin red).
+fn cmd_shoulder(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(|s| s.as_str()) else {
+        eprintln!(
+            "begira shoulder: falta la acción (discover|screen|status|output|wait|disconnect)"
+        );
+        return 2;
+    };
+    if !matches!(
+        sub,
+        "discover" | "guide" | "screen" | "status" | "output" | "wait" | "disconnect"
+    ) {
+        eprintln!("begira shoulder: acción desconocida: {sub} (usa begira help)");
+        return 2;
+    }
+    let mut url: Option<String> = None;
+    let mut unix_socket: Option<PathBuf> = None;
+    let mut token: Option<String> = None;
+    let mut state: Option<PathBuf> = None;
+    let mut since: Option<u64> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut quiet_secs: Option<u64> = None;
+    let mut pattern: Option<String> = None;
+    let mut idle = false;
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let take_value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{flag} necesita un valor"))
+        };
+        match flag {
+            "--url" => match take_value(&mut i) {
+                Ok(v) => url = Some(v),
+                Err(e) => {
+                    eprintln!("begira shoulder: {e}");
+                    return 2;
+                }
+            },
+            "--unix-socket" => match take_value(&mut i) {
+                Ok(v) => unix_socket = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("begira shoulder: {e}");
+                    return 2;
+                }
+            },
+            "--token" => match take_value(&mut i) {
+                Ok(v) => token = Some(v),
+                Err(e) => {
+                    eprintln!("begira shoulder: {e}");
+                    return 2;
+                }
+            },
+            "--state" => match take_value(&mut i) {
+                Ok(v) => state = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("begira shoulder: {e}");
+                    return 2;
+                }
+            },
+            "--pattern" => match take_value(&mut i) {
+                Ok(v) => pattern = Some(v),
+                Err(e) => {
+                    eprintln!("begira shoulder: {e}");
+                    return 2;
+                }
+            },
+            "--since" | "--timeout" | "--quiet" => {
+                let name = flag;
+                match take_value(&mut i) {
+                    Ok(v) => match v.parse::<u64>() {
+                        Ok(n) => match name {
+                            "--since" => since = Some(n),
+                            "--timeout" => timeout_secs = Some(n),
+                            _ => quiet_secs = Some(n),
+                        },
+                        Err(_) => {
+                            eprintln!("begira shoulder: {name} inválido: {v}");
+                            return 2;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("begira shoulder: {e}");
+                        return 2;
+                    }
+                }
+            }
+            "--idle" => idle = true,
+            other => {
+                eprintln!("begira shoulder: argumento no reconocido: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let base = match build_shoulder_base(url.as_deref(), unix_socket, token.as_deref()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("begira shoulder: {e}");
+            return 2;
+        }
+    };
+    let state_path = state.unwrap_or_else(shoulder::default_state_path);
+
+    if sub == "disconnect" {
+        return match shoulder::disconnect_local(&state_path, &base) {
+            Ok(()) => {
+                println!(
+                    "desconectado: acceso local invalidado en {}; la sesión original de Shoulder permanece intacta (sin peticiones al servidor)",
+                    state_path.display()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("begira shoulder disconnect: {e}");
+                1
+            }
+        };
+    }
+
+    // Consumir exige acceso local válido ANTES de cualquier petición.
+    let is_discover = matches!(sub, "discover" | "guide");
+    if !is_discover {
+        if let Err(e) = shoulder::check_local_access(&state_path, &base) {
+            eprintln!("begira shoulder {sub}: {e}");
+            return 1;
+        }
+    }
+    let client = match shoulder::ShoulderClient::discover(base, state_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("begira shoulder {sub}: {e}");
+            return 1;
+        }
+    };
+    if is_discover {
+        print!("{}", client.guide().summary());
+        return 0;
+    }
+    let result = match sub {
+        "screen" => client.screen(),
+        "status" => client.status(),
+        "output" => client.output(since),
+        "wait" => client.wait(&shoulder::WaitParams {
+            idle,
+            pattern,
+            quiet_secs,
+            timeout_secs,
+            since,
+        }),
+        _ => unreachable!(),
+    };
+    match result {
+        Ok(body) => {
+            print!("{body}");
+            if !body.ends_with('\n') {
+                println!();
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("begira shoulder {sub}: {e}");
+            1
+        }
+    }
+}
+
+fn build_shoulder_base(
+    url: Option<&str>,
+    unix_socket: Option<PathBuf>,
+    token: Option<&str>,
+) -> Result<shoulder::ShoulderBase, String> {
+    use shoulder::ShoulderBase;
+    match (unix_socket, url) {
+        (Some(path), Some(u)) => {
+            if u.starts_with("http://shoulder") {
+                let tok = token
+                    .map(|t| t.to_string())
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        ShoulderBase::token_of_shoulder_url(u).map(|s| s.to_string())
+                    })
+                    .map_err(|e| e.to_string())?;
+                ShoulderBase::unix_socket(path, &tok).map_err(|e| e.to_string())
+            } else if let Some(tok) = token {
+                ShoulderBase::unix_socket(path, tok).map_err(|e| e.to_string())
+            } else {
+                Err(
+                    "--unix-socket necesita el token (--token o --url http://shoulder/TOKEN)"
+                        .to_string(),
+                )
+            }
+        }
+        (Some(path), None) => match token {
+            Some(tok) => ShoulderBase::unix_socket(path, tok).map_err(|e| e.to_string()),
+            None => Err("--unix-socket necesita --token TOKEN".to_string()),
+        },
+        (None, Some(u)) => ShoulderBase::parse_url(u).map_err(|e| e.to_string()),
+        (None, None) => Err(
+            "falta --url http://127.0.0.1:PUERTO/TOKEN (o --unix-socket RUTA --token TOKEN)"
+                .to_string(),
+        ),
     }
 }
 
