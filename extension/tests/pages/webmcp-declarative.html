@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BEG-010 · Página de ensayo WebMCP (declarativa + imperativa)</title>
+</head>
+<body>
+  <h1>Ensayo WebMCP — herramienta reemplazable</h1>
+  <p>Superficie detectada: <strong id="superficie">comprobando…</strong></p>
+  <p>Ejecuciones de herramientas: <strong id="contador">0</strong>
+     (descubrir jamás debe mover este contador)</p>
+  <p>Registros imperativos de esta página: <strong id="registros">0</strong></p>
+
+  <!-- Declarativa: el navegador (con WebMCP activo) registra esta
+       herramienta desde el propio formulario. Enviarlo cuenta como
+       ejecución; el descubrimiento de Begira nunca lo envía. -->
+  <form id="busqueda" toolname="buscar" tooldescription="Busca en el catálogo de ensayo">
+    <label>Término <input name="q" toolparamdescription="termino a buscar"></label>
+    <label>Límite <input name="limite" toolparamdescription="máximo de resultados"></label>
+    <button id="btn-buscar" type="submit">Buscar (esto sí ejecuta)</button>
+  </form>
+
+  <p>Controles del ensayo (los usa el arnés CDP, no un agente):</p>
+  <button id="btn-sustituir-imperativa" type="button">Sustituir herramienta imperativa</button>
+  <button id="btn-retirar-imperativa" type="button">Retirar herramienta imperativa</button>
+  <button id="btn-sustituir-declarativa" type="button">Sustituir herramienta declarativa (renombrar)</button>
+  <button id="btn-retirar-declarativa" type="button">Retirar herramienta declarativa</button>
+
+  <script>
+    // Contadores visibles de la propia página: la prueba de que el
+    // descubrimiento no ejecutó nada es este número mirando a cero.
+    window.__begiraEnsayo = { executions: 0, registered: 0 };
+    var contadorEl = document.getElementById("contador");
+    var registrosEl = document.getElementById("registros");
+    var superficieEl = document.getElementById("superficie");
+    function pintar() {
+      contadorEl.textContent = String(window.__begiraEnsayo.executions);
+      registrosEl.textContent = String(window.__begiraEnsayo.registered);
+    }
+    function contar() {
+      window.__begiraEnsayo.executions += 1;
+      pintar();
+    }
+
+    document.getElementById("busqueda").addEventListener("submit", function (e) {
+      e.preventDefault();
+      contar();
+    });
+
+    // Imperativa: solo si el navegador expone la superficie real
+    // (Chrome con --enable-features=WebMCP). Sin superficie, la
+    // página lo declara y no registra nada.
+    var mc = document.modelContext || null;
+    superficieEl.textContent = mc ? "document.modelContext" : "sin superficie WebMCP";
+    var ctrlSaludar = null;
+
+    async function registrarSaludar(descripcion) {
+      if (!mc || typeof mc.registerTool !== "function") return false;
+      var ctrl = new AbortController();
+      await mc.registerTool(
+        {
+          name: "saludar",
+          description: descripcion,
+          inputSchema: {
+            type: "object",
+            properties: { nombre: { type: "string", description: "a quién saludar" } },
+          },
+          annotations: { readOnlyHint: true },
+          execute: async function () {
+            contar();
+            return { ok: true };
+          },
+        },
+        { signal: ctrl.signal },
+      );
+      ctrlSaludar = ctrl;
+      window.__begiraEnsayo.registered += 1;
+      pintar();
+      return true;
+    }
+    registrarSaludar("Saluda (ensayo BEG-010)").catch(function () { /* sin superficie */ });
+
+    document.getElementById("btn-sustituir-imperativa").addEventListener("click", async function () {
+      if (ctrlSaludar) ctrlSaludar.abort();
+      await registrarSaludar("Saluda SUSTITUIDA (ensayo BEG-010)").catch(function () {});
+    });
+    document.getElementById("btn-retirar-imperativa").addEventListener("click", function () {
+      if (ctrlSaludar) ctrlSaludar.abort();
+      ctrlSaludar = null;
+    });
+    document.getElementById("btn-sustituir-declarativa").addEventListener("click", function () {
+      document.getElementById("busqueda").setAttribute("toolname", "buscar2");
+    });
+    document.getElementById("btn-retirar-declarativa").addEventListener("click", function () {
+      document.getElementById("busqueda").removeAttribute("toolname");
+    });
+    pintar();
+  </script>
+</body>
+</html>
