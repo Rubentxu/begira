@@ -41,6 +41,9 @@
 //! `started_seq` queda `null` y solo correlaciona el `command_id`).
 //! El silencio solo cierra un ciclo abierto, una vez; tras un indicio
 //! el ciclo queda cerrado y cualquier salida posterior abre otro.
+//! Excepción (BEG-046): un ciclo abierto por `133;C` no lo cierra el
+//! silencio —la marca es suficiente y su `D` puede llegar tarde—;
+//! el silencio solo cierra ciclos inferidos sin marca.
 //! El prompt inicial no genera evento; ver el prompt de nuevo sin
 //! `D` (comando silencioso o vacío) es un indicio `prompt_return`.
 //! Los patrones son literales sobre el texto extraído de la salida
@@ -355,7 +358,12 @@ impl Tracker {
     /// usa el hilo de silencio para dormir sin temporizador en
     /// reposo en vez de despertar cada 50 ms para nada (BEG-031).
     pub fn silence_deadline_ms(&self) -> Option<u64> {
-        if self.closed || self.current.is_none() || !self.has_activity {
+        // Un ciclo abierto por `133;C` ya tiene marca suficiente: su
+        // `D` oficial puede llegar tarde y el silencio no debe
+        // despertar para cerrarlo (BEG-046). Sin `C` previa, el plazo
+        // del indicio de silencio sigue siendo el de siempre.
+        let cyc = self.current?;
+        if self.closed || !self.has_activity || cyc.started_seq.is_some() {
             return None;
         }
         Some(self.last_activity_ms.saturating_add(self.config.silence_ms))
@@ -537,10 +545,13 @@ impl Tracker {
     /// Reloj explícito: si un ciclo abierto lleva `silence_ms` sin
     /// actividad, se cierra una vez como indicio de silencio. Fuera
     /// de un ciclo abierto el silencio no dice nada (una shell en
-    /// espera también calla) y no genera evento.
+    /// espera también calla) y no genera evento. Un ciclo abierto
+    /// por `133;C` tampoco se cierra por silencio (BEG-046): la
+    /// marca es suficiente y su `D` tardío debe enlazar con el
+    /// comienzo, no nacer huérfano tras un indicio.
     pub fn tick(&mut self, now_ms: u64) -> Vec<NoticeEvent> {
         let mut emitted = Vec::new();
-        if self.current.is_some()
+        if matches!(self.current, Some(cyc) if cyc.started_seq.is_none())
             && self.has_activity
             && now_ms >= self.last_activity_ms.saturating_add(self.config.silence_ms)
         {
@@ -1174,6 +1185,61 @@ mod tests {
         assert_eq!(got.events[0].code, Some(4));
         // Cursor futuro: error declarado.
         assert_eq!(store.wait_since(99, Some(Duration::from_millis(1))), Err(1));
+    }
+
+    #[test]
+    fn late_d_after_silence_links_with_c_single_certain_close() {
+        // BEG-046: C a t=1000, cinco segundos sin salida y D tardío.
+        // El silencio no debe cerrar ni olvidar la identidad abierta:
+        // el D enlaza con su C y produce exactamente un cierre cierto.
+        let mut t = Tracker::new(cfg());
+        let started = t.feed_bytes(osc("C").as_bytes(), 1_000);
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert_eq!(started[0].kind, EventKind::CommandStarted);
+        // Aún no van los 5 s; y al vencerlos tampoco hay cierre.
+        assert!(t.tick(5_999).is_empty());
+        assert!(
+            t.tick(6_000).is_empty(),
+            "el silencio no cierra un ciclo con C"
+        );
+        assert!(
+            t.tick(61_000).is_empty(),
+            "la identidad persiste tras el silencio"
+        );
+        assert_eq!(t.head(), 1, "solo sigue el comienzo retenido");
+        assert!(finished(&t).is_empty());
+        // D tardío con código 7: enlaza con el C original.
+        let out = t.feed_bytes(osc("D;7").as_bytes(), 62_000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        let fin = &out[0];
+        assert_eq!(fin.kind, EventKind::CommandFinished);
+        assert_eq!(fin.certainty, Certainty::Certain);
+        assert_eq!(fin.origin, Origin::Osc133D);
+        assert_eq!(fin.code, Some(7));
+        assert_eq!(fin.command_id, started[0].command_id);
+        assert_eq!(fin.started_seq, Some(started[0].seq));
+        assert_eq!(finished(&t).len(), 1, "exactamente un cierre en total");
+        // Releer por cursor: idempotente desde 0, vacío avanzando.
+        let b0 = t.batch_since(0).unwrap();
+        assert_eq!(t.batch_since(0).unwrap(), b0);
+        let b2 = t.batch_since(b0.next_cursor).unwrap();
+        assert!(b2.events.is_empty());
+        assert_eq!(b2.next_cursor, b0.next_cursor);
+    }
+
+    #[test]
+    fn silence_without_marks_remains_indication() {
+        // Contraste BEG-046 (AC3): sin marcas, el silencio sigue
+        // siendo un indicio sin código, distinto del cierre cierto.
+        let mut t = Tracker::new(cfg());
+        t.feed_bytes(b"salida", 1_000);
+        let out = t.tick(6_000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].certainty, Certainty::Indication);
+        assert_eq!(out[0].origin, Origin::Silence);
+        assert_eq!(out[0].code, None);
+        assert_eq!(out[0].started_seq, None);
+        assert!(t.tick(60_000).is_empty(), "sin repetir el indicio");
     }
 
     #[test]
