@@ -14,8 +14,11 @@
 //! anfitrión Native Messaging), ext-producer (BEG-015, productor externo
 //! de hechos de dominio), mcp (BEG-020, servidor MCP de solo lectura
 //! por stdio para un agente externo), mcp-query (BEG-021, cliente MCP
-//! de un recurso externo autorizado), help, version.
+//! de un recurso externo autorizado), acp (BEG-023, cliente ACP v1 de
+//! un agente configurado, con cancelación y presentación de turnos),
+//! help, version.
 
+mod acp;
 mod client;
 mod correlation;
 mod evidence;
@@ -83,6 +86,10 @@ fn main() {
         // BEG-021: cliente MCP de solo lectura frente a un servidor
         // externo elegido explícitamente (comando tras `--`).
         Some("mcp-query") => cmd_mcp_query(&args[1..]),
+        // BEG-023: cliente ACP v1 frente a un agente configurado
+        // explícitamente (comando tras `--`), con presentación de
+        // turnos y cancelación sin nuevo turno automático.
+        Some("acp") => cmd_acp(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -230,6 +237,32 @@ fn print_help() {
          \x20                                servidor caído: hecho declarado, salida 1,\n\
          \x20                                sesión intacta. Begira nunca se conecta a\n\
          \x20                                sí misma ni pide catálogos ajenos.\n\
+         \n\
+         begira acp --prompt TEXTO [--cwd DIR] [--socket RUTA]\n\
+         \x20                                [--with-mcp-context]\n\
+         \x20                                [--permission deny|allow-once]\n\
+         \x20                                [--cancel-after-ms N] [--timeout-ms N]\n\
+         \x20                                -- <comando del agente> [...]\n\
+         \x20                                Cliente ACP v1 (BEG-023) de UN turno\n\
+         \x20                                frente al agente declarado tras --\n\
+         \x20                                (sin descubrimiento): negocia\n\
+         \x20                                capacidades (protocolVersion 1) y\n\
+         \x20                                presenta JSONL por clases:\n\
+         \x20                                proposal, permission_request (nunca\n\
+         \x20                                auto-aprobada; por defecto se deniega)\n\
+         \x20                                y result. --cancel-after-ms envía\n\
+         \x20                                session/cancel y no inicia ningún\n\
+         \x20                                turno nuevo. Contexto MCP acotado\n\
+         \x20                                solo con declaración mutua\n\
+         \x20                                (--socket --with-mcp-context + agente\n\
+         \x20                                compatible); jamás MCP-sobre-ACP.\n\
+         \x20                                Si el agente declara capacidades\n\
+         \x20                                externas, se indica el límite y no\n\
+         \x20                                se ofrece como observador estricto.\n\
+         \x20                                Agente incompatible: degradación\n\
+         \x20                                declarada, sin sesión a medias.\n\
+         \x20                                Salida: 0 turno, 3 cancelado,\n\
+         \x20                                1 degradado/no disponible, 2 uso.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
@@ -608,6 +641,115 @@ fn cmd_mcp_query(args: &[String]) -> i32 {
     } else {
         1
     }
+}
+
+/// `begira acp` (BEG-023): cliente ACP v1 de **un** turno frente al
+/// agente configurado explícitamente tras `--` (nada se descubre).
+/// Imprime JSONL por clases (`proposal`, `permission_request`,
+/// `result`, negociación y resumen final). Sin MCP context salvo
+/// petición de la persona con `--socket --with-mcp-context` y
+/// declaración compatible del agente. Salida: 0 turno completado,
+/// 3 cancelado, 1 degradado/no disponible (HTTP intacta), 2 uso.
+fn cmd_acp(args: &[String]) -> i32 {
+    let usage = "uso: begira acp --prompt TEXTO [--cwd DIR] [--socket RUTA] \
+                 [--with-mcp-context] [--permission deny|allow-once] \
+                 [--cancel-after-ms N] [--timeout-ms N] -- <comando del agente> [argumentos...]";
+    let mut prompt: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = None;
+    let mut with_mcp_context = false;
+    let mut permission = acp::PermissionPolicy::Deny;
+    let mut cancel_after_ms: Option<u64> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut command: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                command = args[i + 1..].to_vec();
+                break;
+            }
+            "--prompt" | "--cwd" | "--socket" | "--permission" | "--cancel-after-ms"
+            | "--timeout-ms" => {
+                let flag = args[i].clone();
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("begira acp: {flag} necesita un valor\n{usage}");
+                    return 2;
+                };
+                match flag.as_str() {
+                    "--prompt" => prompt = Some(v.clone()),
+                    "--cwd" => cwd = Some(PathBuf::from(v)),
+                    "--socket" => socket = Some(PathBuf::from(v)),
+                    "--permission" => {
+                        match acp::PermissionPolicy::parse(v) {
+                            Some(p) => permission = p,
+                            None => {
+                                eprintln!("begira acp: --permission inválido: {v} (deny|allow-once)\n{usage}");
+                                return 2;
+                            }
+                        }
+                    }
+                    "--cancel-after-ms" => match v.parse::<u64>() {
+                        Ok(n) if n >= 1 => cancel_after_ms = Some(n),
+                        _ => {
+                            eprintln!("begira acp: --cancel-after-ms inválido: {v}\n{usage}");
+                            return 2;
+                        }
+                    },
+                    "--timeout-ms" => match v.parse::<u64>() {
+                        Ok(n) if n >= 1 => timeout_ms = Some(n),
+                        _ => {
+                            eprintln!("begira acp: --timeout-ms inválido: {v}\n{usage}");
+                            return 2;
+                        }
+                    },
+                    _ => unreachable!("flag ya clasificado"),
+                }
+            }
+            "--with-mcp-context" => with_mcp_context = true,
+            other => {
+                eprintln!("begira acp: argumento no reconocido: {other}\n{usage}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(prompt_text) = prompt.filter(|p| !p.is_empty()) else {
+        eprintln!("begira acp: falta --prompt TEXTO no vacío\n{usage}");
+        return 2;
+    };
+    if command.is_empty() {
+        eprintln!("begira acp: falta el comando del agente tras `--`\n{usage}");
+        return 2;
+    }
+    if with_mcp_context && socket.is_none() {
+        eprintln!("begira acp: --with-mcp-context necesita --socket RUTA (la sesión cuyo contexto se ofrece)\n{usage}");
+        return 2;
+    }
+    let cwd = match cwd {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => match std::env::current_dir() {
+            Ok(base) => base.join(p),
+            Err(_) => p,
+        },
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let cfg = acp::AcpConfig {
+        command,
+        cwd,
+        prompt_text,
+        socket,
+        with_mcp_context,
+        permission,
+        cancel_after: cancel_after_ms.map(Duration::from_millis),
+        timeout: Duration::from_millis(timeout_ms.unwrap_or(acp::DEFAULT_TIMEOUT_MS)),
+    };
+    let report = acp::run_turn(&cfg);
+    for line in &report.lines {
+        println!("{line}");
+    }
+    report.exit_code
 }
 
 /// `begira ext-producer` (BEG-015): productor externo de hechos de
