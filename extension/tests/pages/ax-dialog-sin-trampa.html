@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BEG-009 · Diálogo sin trampa de tabulación</title>
+<style>[hidden]{display:none!important}</style>
+</head>
+<body>
+  <h1>Ensayo BEG-009 — diálogo sin trampa</h1>
+  <p>El diálogo no contiene la tabulación: pulsar Tab desde su
+     último control sigue al control que hay detrás. El arnés debe
+     detectar la salida del diálogo esperado.</p>
+
+  <button id="detras-suelto" type="button">Control detrás del diálogo</button>
+  <button id="abrir-suelto" type="button">Abrir diálogo sin trampa</button>
+
+  <div id="dlg-suelto" role="dialog" aria-modal="true" aria-label="Diálogo sin trampa" hidden>
+    <h2>Diálogo sin trampa</h2>
+    <button id="dlg-suelto-primero" type="button">Primero</button>
+    <button id="dlg-suelto-cerrar" type="button">Cerrar</button>
+  </div>
+
+  <script>
+    window.__begiraAxEnsayo = { ready: true };
+    var dlg = document.getElementById("dlg-suelto");
+
+    document.getElementById("abrir-suelto").addEventListener("click", function () {
+      dlg.hidden = false;
+      document.getElementById("dlg-suelto-primero").focus();
+    });
+
+    document.getElementById("dlg-suelto-cerrar").addEventListener("click", function () {
+      dlg.hidden = true;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BEG-009 · Panel de QA operable por teclado</title>
+<style>
+  #panel { border: 1px solid #555; padding: 6px; max-width: 420px; }
+  #panel [role="option"] { padding: 2px 6px; }
+  #panel [aria-selected="true"] { background: #dde7ff; }
+</style>
+</head>
+<body>
+  <h1>Panel de QA — inspección AX</h1>
+  <p>Navegar este panel con flechas, Inicio/Fin y Enter no mueve el
+     foco de la página observada: la selección anunciada es
+     <code>aria-activedescendant</code>, sin <code>focus()</code>
+     sobre las opciones.</p>
+  <div id="panel" role="listbox" tabindex="0"
+       aria-label="Resultados de inspección AX"></div>
+  <p>Activado: <strong id="activado">—</strong></p>
+  <p>Ausencia declarada: sin lector de pantalla real en este arnés;
+     no se afirma locución.</p>
+
+  <script src="../../ax-inspect.js"></script>
+  <script>
+    window.__begiraAxEnsayo = { ready: true };
+    window.__activaciones = [];
+    var panelEl = document.getElementById("panel");
+    var nav = window.__begiraAxFactory.createPanelNavigator(
+      panelEl,
+      [{ label: "(sin datos todavía)" }],
+      function (row, index) {
+        window.__activaciones.push({ index: index, label: row && row.label });
+        document.getElementById("activado").textContent =
+          index + ": " + String((row && row.label) || "");
+      }
+    );
+    window.__begiraPanel = nav;
+  </script>
+</body>
+</html>

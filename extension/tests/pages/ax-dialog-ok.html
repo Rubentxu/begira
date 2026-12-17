@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BEG-009 · Modal correcto (devuelve el foco)</title>
+<style>[hidden]{display:none!important}</style>
+</head>
+<body>
+  <h1>Ensayo BEG-009 — diálogo correcto</h1>
+  <p>Al cerrar, el foco vuelve al botón de origen y la tabulación
+     no sale del diálogo mientras está abierto.</p>
+
+  <a id="enlace-ok" href="#ensayo">Enlace de ensayo</a>
+
+  <form id="form-ensayo">
+    <label>Acepto las condiciones <input id="aceptar" type="checkbox"></label>
+    <button id="btn-deshabilitado" type="button" disabled>Botón deshabilitado</button>
+  </form>
+
+  <button id="abrir-ok" type="button">Abrir diálogo correcto</button>
+
+  <button id="sin-nombre" type="button" aria-label="">
+    <svg aria-hidden="true" width="12" height="12"><rect width="12" height="12"></rect></svg>
+  </button>
+
+  <div id="dlg-ok" role="dialog" aria-modal="true" aria-label="Diálogo correcto" hidden>
+    <h2>Diálogo correcto</h2>
+    <button id="dlg-ok-accion" type="button">Confirmar</button>
+    <button id="dlg-ok-cerrar" type="button">Cerrar</button>
+  </div>
+
+  <script>
+    window.__begiraAxEnsayo = { ready: true };
+    var origen = null;
+    var dlg = document.getElementById("dlg-ok");
+    var primero = document.getElementById("dlg-ok-accion");
+    var ultimo = document.getElementById("dlg-ok-cerrar");
+
+    document.getElementById("abrir-ok").addEventListener("click", function () {
+      origen = document.getElementById("abrir-ok");
+      dlg.hidden = false;
+      primero.focus();
+    });
+
+    // Trampa mínima: Tab no sale del diálogo abierto.
+    dlg.addEventListener("keydown", function (e) {
+      if (e.key !== "Tab") return;
+      if (e.shiftKey && document.activeElement === primero) {
+        e.preventDefault();
+        ultimo.focus();
+      } else if (!e.shiftKey && document.activeElement === ultimo) {
+        e.preventDefault();
+        primero.focus();
+      }
+    });
+
+    document.getElementById("dlg-ok-cerrar").addEventListener("click", function () {
+      dlg.hidden = true;
+      // Retorno correcto: el foco vuelve al control de origen.
+      (origen || document.getElementById("abrir-ok")).focus();
+    });
+  </script>
+</body>
+</html>

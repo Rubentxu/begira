@@ -1,0 +1,109 @@
+== BEG-009 evidencia CDP ==
+fecha=2026-12-17T21:17:39+01:00
+comando: node extension/tests/run-ax-chrome.mjs http://127.0.0.1:18011 9231 con-ax
+browser=Chrome/159.0.8154.107 mode=con-ax
+insp-abrir-ok={"id":"abrir-ok","tag":"BUTTON","role":"button","name":"Abrir diálogo correcto","nameSource":"contents","states":{"focused":true,"disabled":false,"checked":null,"expanded":null,"selected":null},"context":{"formId":"","formName":"","containerRole":"","containerLabel":""}}
+PASS AC1 abrir-ok: rol button — button
+PASS AC1 abrir-ok: nombre calculado — Abrir diálogo correcto
+PASS AC1 abrir-ok: nameSource contents — contents
+PASS AC1 abrir-ok: focused
+PASS AC1 abrir-ok: árbol AX legible
+PASS AC1 abrir-ok: existe nodo AX focalizado — {"role":"button","name":"Abrir diálogo correcto"}
+PASS AC1 abrir-ok: rol DOM=AX — dom=button ax=button
+PASS AC1 abrir-ok: nombre DOM=AX — dom="Abrir diálogo correcto" ax="Abrir diálogo correcto"
+insp-aceptar={"id":"aceptar","tag":"INPUT","role":"checkbox","name":"Acepto las condiciones","nameSource":"label","states":{"focused":true,"disabled":false,"checked":false,"expanded":null,"selected":null},"context":{"formId":"form-ensayo","formName":"","containerRole":"","containerLabel":""}}
+PASS AC1 aceptar: rol checkbox — checkbox
+PASS AC1 aceptar: nombre desde <label> — "Acepto las condiciones"
+PASS AC1 aceptar: checked=false inicial
+PASS AC1 aceptar: contexto formulario — {"formId":"form-ensayo","formName":"","containerRole":"","containerLabel":""}
+PASS AC1 aceptar: árbol AX legible
+PASS AC1 aceptar: existe nodo AX focalizado — {"role":"checkbox","name":"Acepto las condiciones"}
+PASS AC1 aceptar: rol DOM=AX — dom=checkbox ax=checkbox
+PASS AC1 aceptar: nombre DOM=AX — dom="Acepto las condiciones" ax="Acepto las condiciones"
+PASS AC1 aceptar: checked=true tras clic — {"focused":true,"disabled":false,"checked":true,"expanded":null,"selected":null}
+insp-sin-nombre={"id":"sin-nombre","tag":"BUTTON","role":"button","name":null,"nameSource":"none","states":{"focused":true,"disabled":false,"checked":null,"expanded":null,"selected":null},"context":{"formId":"","formName":"","containerRole":"","containerLabel":""}}
+PASS AC1 sin-nombre: name=null declarado — {"id":"sin-nombre","tag":"BUTTON","role":"button","name":null,"nameSource":"none","states":{"focused":true,"disabled":false,"checked":null,"expanded":null,"selected":null},"context":{"formId":"","formName":"","containerRole":"","containerLabel":""}}
+PASS AC1 sin-nombre: rol button igualmente — button
+PASS AC1 sin-nombre: árbol AX legible
+PASS AC1 sin-nombre: existe nodo AX focalizado — {"role":"button","name":""}
+PASS AC1 sin-nombre: rol DOM=AX — dom=button ax=button
+PASS AC1 sin-nombre: nombre DOM=AX — dom="" ax=""
+PASS AC1 deshabilitado: disabled=true — {"focused":false,"disabled":true,"checked":null,"expanded":null,"selected":null}
+PASS AC1 deshabilitado: AX lo marca disabled — {"name":"disabled","value":{"type":"boolean","value":true}}
+tab-before=["enlace-ok","aceptar","abrir-ok","sin-nombre"]
+PASS AC1 tabulación incluye orden esperado — ["enlace-ok","aceptar","abrir-ok","sin-nombre"]
+PASS AC1 Tab real avanza al siguiente control — sin-nombre
+PASS AC2 diálogo correcto: nodo AX role=dialog — dialog
+PASS AC2 dentro del diálogo: árbol AX legible
+PASS AC2 dentro del diálogo: existe nodo AX focalizado — {"role":"button","name":"Confirmar"}
+PASS AC2 dentro del diálogo: rol DOM=AX — dom=button ax=button
+PASS AC2 dentro del diálogo: nombre DOM=AX — dom="Confirmar" ax="Confirmar"
+seq-ok=["dlg-ok-cerrar","dlg-ok-accion","dlg-ok-cerrar"]
+PASS AC2 diálogo correcto: Tab no escapa — {"escapes":false,"escapedAt":null,"index":-1,"sequence":["dlg-ok-cerrar","dlg-ok-accion","dlg-ok-cerrar"]}
+verdict-ok={"originId":"abrir-ok","afterCloseId":"abrir-ok","returnsFocus":true,"tabOrderPreserved":true}
+PASS AC2 correcto: el foco vuelve al origen — afterClose=abrir-ok
+PASS AC2 correcto: orden de tabulación conservado — ["enlace-ok","aceptar","abrir-ok","sin-nombre"]
+PASS AC2 roto dentro: árbol AX legible
+PASS AC2 roto dentro: existe nodo AX focalizado — {"role":"button","name":"Confirmar"}
+PASS AC2 roto dentro: rol DOM=AX — dom=button ax=button
+PASS AC2 roto dentro: nombre DOM=AX — dom="Confirmar" ax="Confirmar"
+verdict-roto={"originId":"abrir-roto","afterCloseId":"btn-destino-roto","returnsFocus":false,"tabOrderPreserved":true}
+PASS AC2 roto: detectado que NO vuelve al origen — afterClose=btn-destino-roto
+PASS AC2 roto: hallazgo declarado sin enmascarar — returnsFocus=false es el resultado esperado del ensayo roto
+seq-sin-trampa=["dlg-suelto-primero","dlg-suelto-cerrar",""]
+PASS AC2 sin-trampa: la salida del diálogo se detecta — {"escapes":true,"escapedAt":"","index":2,"sequence":["dlg-suelto-primero","dlg-suelto-cerrar",""]}
+panel={"state":{"index":1,"count":3},"desc":"ax-row-1","activaciones":[{"index":1,"label":"checkbox · Acepto las condiciones"}],"panelActiveAntes":"panel","panelActiveDespues":"panel","observadoAntes":"abrir-ok","observadoDespues":"abrir-ok"}
+PASS AC3 panel: flechas mueven la selección anunciada — {"index":1,"count":3}
+PASS AC3 panel: Enter activa sin mover foco — [{"index":1,"label":"checkbox · Acepto las condiciones"}]
+PASS AC3 panel: su propio foco no se mueve — panel→panel
+PASS AC3 panel: foco de la página observada intacto — abrir-ok→abrir-ok
+PASS AX presente en este modo (contraste realizado)
+declaraciones: lector-real=ausente locucion=no-afirmada perfil=qa-aislado debugger-en-pestana-cotidiana=no
+PASS locución no afirmada en ninguna comprobación — solo rol/nombre/estado/foco y árbol AX
+verdict=PASS
+exit=0
+
+comando: node extension/tests/run-ax-chrome.mjs http://127.0.0.1:18011 9231 sin-ax
+browser=Chrome/159.0.8154.107 mode=sin-ax
+insp-abrir-ok={"id":"abrir-ok","tag":"BUTTON","role":"button","name":"Abrir diálogo correcto","nameSource":"contents","states":{"focused":true,"disabled":false,"checked":null,"expanded":null,"selected":null},"context":{"formId":"","formName":"","containerRole":"","containerLabel":""}}
+PASS AC1 abrir-ok: rol button — button
+PASS AC1 abrir-ok: nombre calculado — Abrir diálogo correcto
+PASS AC1 abrir-ok: nameSource contents — contents
+PASS AC1 abrir-ok: focused
+SIN-AX AC1 abrir-ok: contraste AX omitido (declarado)
+insp-aceptar={"id":"aceptar","tag":"INPUT","role":"checkbox","name":"Acepto las condiciones","nameSource":"label","states":{"focused":true,"disabled":false,"checked":false,"expanded":null,"selected":null},"context":{"formId":"form-ensayo","formName":"","containerRole":"","containerLabel":""}}
+PASS AC1 aceptar: rol checkbox — checkbox
+PASS AC1 aceptar: nombre desde <label> — "Acepto las condiciones"
+PASS AC1 aceptar: checked=false inicial
+PASS AC1 aceptar: contexto formulario — {"formId":"form-ensayo","formName":"","containerRole":"","containerLabel":""}
+SIN-AX AC1 aceptar: contraste AX omitido (declarado)
+PASS AC1 aceptar: checked=true tras clic — {"focused":true,"disabled":false,"checked":true,"expanded":null,"selected":null}
+insp-sin-nombre={"id":"sin-nombre","tag":"BUTTON","role":"button","name":null,"nameSource":"none","states":{"focused":true,"disabled":false,"checked":null,"expanded":null,"selected":null},"context":{"formId":"","formName":"","containerRole":"","containerLabel":""}}
+PASS AC1 sin-nombre: name=null declarado — {"id":"sin-nombre","tag":"BUTTON","role":"button","name":null,"nameSource":"none","states":{"focused":true,"disabled":false,"checked":null,"expanded":null,"selected":null},"context":{"formId":"","formName":"","containerRole":"","containerLabel":""}}
+PASS AC1 sin-nombre: rol button igualmente — button
+SIN-AX AC1 sin-nombre: contraste AX omitido (declarado)
+PASS AC1 deshabilitado: disabled=true — {"focused":false,"disabled":true,"checked":null,"expanded":null,"selected":null}
+SIN-AX AC1 deshabilitado: contraste AX omitido (declarado)
+tab-before=["enlace-ok","aceptar","abrir-ok","sin-nombre"]
+PASS AC1 tabulación incluye orden esperado — ["enlace-ok","aceptar","abrir-ok","sin-nombre"]
+PASS AC1 Tab real avanza al siguiente control — sin-nombre
+seq-ok=["dlg-ok-cerrar","dlg-ok-accion","dlg-ok-cerrar"]
+PASS AC2 diálogo correcto: Tab no escapa — {"escapes":false,"escapedAt":null,"index":-1,"sequence":["dlg-ok-cerrar","dlg-ok-accion","dlg-ok-cerrar"]}
+verdict-ok={"originId":"abrir-ok","afterCloseId":"abrir-ok","returnsFocus":true,"tabOrderPreserved":true}
+PASS AC2 correcto: el foco vuelve al origen — afterClose=abrir-ok
+PASS AC2 correcto: orden de tabulación conservado — ["enlace-ok","aceptar","abrir-ok","sin-nombre"]
+verdict-roto={"originId":"abrir-roto","afterCloseId":"btn-destino-roto","returnsFocus":false,"tabOrderPreserved":true}
+PASS AC2 roto: detectado que NO vuelve al origen — afterClose=btn-destino-roto
+PASS AC2 roto: hallazgo declarado sin enmascarar — returnsFocus=false es el resultado esperado del ensayo roto
+seq-sin-trampa=["dlg-suelto-primero","dlg-suelto-cerrar",""]
+PASS AC2 sin-trampa: la salida del diálogo se detecta — {"escapes":true,"escapedAt":"","index":2,"sequence":["dlg-suelto-primero","dlg-suelto-cerrar",""]}
+panel={"state":{"index":1,"count":3},"desc":"ax-row-1","activaciones":[{"index":1,"label":"checkbox · Acepto las condiciones"}],"panelActiveAntes":"panel","panelActiveDespues":"panel","observadoAntes":"abrir-ok","observadoDespues":"abrir-ok"}
+PASS AC3 panel: flechas mueven la selección anunciada — {"index":1,"count":3}
+PASS AC3 panel: Enter activa sin mover foco — [{"index":1,"label":"checkbox · Acepto las condiciones"}]
+PASS AC3 panel: su propio foco no se mueve — panel→panel
+PASS AC3 panel: foco de la página observada intacto — abrir-ok→abrir-ok
+PASS sin-ax: AX ausente (simulado) declarado sin datos fingidos — error=ausente-simulado: corrida sin consulta AX
+declaraciones: lector-real=ausente locucion=no-afirmada perfil=qa-aislado debugger-en-pestana-cotidiana=no
+PASS locución no afirmada en ninguna comprobación — solo rol/nombre/estado/foco y árbol AX
+verdict=PASS
+exit=0
