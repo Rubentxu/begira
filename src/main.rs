@@ -25,6 +25,7 @@ mod clipping;
 mod clipping_engine_check;
 mod correlation;
 mod evidence;
+mod findings;
 mod guide;
 mod mcp;
 mod mcpclient;
@@ -56,7 +57,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|uat|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -82,6 +83,9 @@ fn main() {
         Some("events") => cmd_events(&args[1..]),
         Some("guide") => cmd_guide(&args[1..]),
         Some("uat") => cmd_uat(&args[1..]),
+        // BEG-025: hallazgos locales — previsualizar, guardar solo
+        // los fragmentos elegidos, listar, exportar y borrar.
+        Some("finding") => cmd_finding(&args[1..]),
         // BEG-022: turno de escritura único y revocable (único
         // camino de teclas a la PTY, revalidado antes de cada efecto).
         Some("turn") => cmd_turn(&args[1..]),
@@ -135,7 +139,7 @@ fn print_help() {
     println!(
         "begira {} — compartir la espera de un comando local (socket Unix, solo lectura)\n\
          \n\
-         begira run [--socket RUTA] [--retain-secs N] [--pty] [--cols N] [--rows N] [--end-pattern TEXTO] [--prompt-pattern TEXTO] [--silence-ms N] [--obi-service NOMBRE] [--obi-producer ETIQUETA] -- <comando> [argumentos...]\n\
+         begira run [--socket RUTA] [--retain-secs N] [--pty] [--cols N] [--rows N] [--end-pattern TEXTO] [--prompt-pattern TEXTO] [--silence-ms N] [--obi-service NOMBRE] [--obi-producer ETIQUETA] [--findings-dir DIR] -- <comando> [argumentos...]\n\
          \x20   Ejecuta el comando en un supervisor desacoplado, imprime una única\n\
          \x20   instrucción de descubrimiento local y espera su resultado.\n\
          \x20   El primer plano sale con el código del comando (128+señal si muere por señal).\n\
@@ -188,6 +192,19 @@ fn print_help() {
          \x20                                 Sin opciones evalúa el paso actual; --help pide ayuda\n\
          \x20                                 (conserva el tramo autónomo); --report separa éxito,\n\
          \x20                                 fallo y falta de evidencia por canal.\n\
+         begira finding --socket RUTA preview [--step ID]\n\
+         \x20                                 Hallazgo local (BEG-025, --findings-dir): previsualiza\n\
+         \x20                                 paso, canal, build, criterio, hechos, hipótesis y\n\
+         \x20                                 reproducción, sin texto de pantalla.\n\
+         begira finding --socket RUTA save --fragments LISTA [--step ID]\n\
+         \x20                                 Guarda SOLO los fragmentos elegidos (criterio, hechos,\n\
+         \x20                                 hipotesis, reproduccion, marcas, pantalla); sin esta\n\
+         \x20                                 elección explícita no se guarda nada. `pantalla` es\n\
+         \x20                                 texto libre y solo entra si se elige.\n\
+         begira finding --socket RUTA list | show --id ID [--format json|md] | delete --id ID\n\
+         \x20                                 Lista (resúmenes), exporta el informe local (JSON o\n\
+         \x20                                 Markdown, sin publicar nada) y borra sin tocar a los\n\
+         \x20                                 demás. Sobrevive al reinicio del supervisor.\n\
          \n\
          begira turn --socket RUTA grant --holder H --action A --rev N [--ttl-ms T]\n\
          \x20                                 Cede UN único turno revocable (--pty): arriendo\n\
@@ -435,7 +452,7 @@ fn print_help() {
          \x20                                 La lista local `remote invites` es el indicador visible\n\
          \x20                                 del destinatario (nunca muestra el token).\n\
          \n\
-         begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
+         begira serve --socket RUTA [--retain-secs N] [--findings-dir DIR] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
         env!("CARGO_PKG_VERSION")
     );
@@ -454,6 +471,7 @@ struct RunArgs {
     silence_ms: u64,
     obi_service: Option<String>,
     obi_producer: Option<String>,
+    findings_dir: Option<PathBuf>,
     cmd: Vec<String>,
 }
 
@@ -470,6 +488,7 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
         silence_ms: notice::DEFAULT_SILENCE_MS,
         obi_service: None,
         obi_producer: None,
+        findings_dir: None,
         cmd: Vec::new(),
     };
     let mut i = 0;
@@ -536,6 +555,16 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
                 }
                 out.silence_ms = n;
             }
+            "--findings-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--findings-dir necesita un directorio".to_string())?;
+                if out.findings_dir.is_some() {
+                    return Err("--findings-dir repetido: un solo directorio de datos".to_string());
+                }
+                out.findings_dir = Some(PathBuf::from(v));
+            }
             "--obi-service" | "--obi-producer" => {
                 let flag = args[i].clone();
                 i += 1;
@@ -576,7 +605,7 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
             }
             other => {
                 return Err(format!(
-                    "argumento no reconocido antes de --: {other}\nuso: begira run [--socket RUTA] [--retain-secs N] [--obi-service NOMBRE] [--obi-producer ETIQUETA] -- <comando> [...]"
+                    "argumento no reconocido antes de --: {other}\nuso: begira run [--socket RUTA] [--retain-secs N] [--obi-service NOMBRE] [--obi-producer ETIQUETA] [--findings-dir DIR] -- <comando> [...]"
                 ))
             }
         }
@@ -1390,6 +1419,11 @@ fn cmd_run(args: &[String]) -> i32 {
     if let Some(label) = &parsed.obi_producer {
         supervisor.arg("--obi-producer").arg(label);
     }
+    // BEG-025: el directorio de hallazgos elegido viaja al
+    // supervisor; sin él, `serve` aplica el de datos por defecto.
+    if let Some(dir) = &parsed.findings_dir {
+        supervisor.arg("--findings-dir").arg(dir);
+    }
     supervisor
         .arg("--")
         .args(&parsed.cmd)
@@ -1504,6 +1538,28 @@ fn cmd_run(args: &[String]) -> i32 {
     }
 }
 
+/// Directorio de datos local por defecto para los hallazgos
+/// (BEG-025): `$XDG_DATA_HOME/begira/findings`, o
+/// `$HOME/.local/share/begira/findings`, o el temporal del sistema
+/// si no hay hogar declarado. Nunca toca rutas del socket.
+fn default_findings_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("begira").join("findings");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("begira")
+                .join("findings");
+        }
+    }
+    std::env::temp_dir().join("begira").join("findings")
+}
+
 fn cmd_serve(args: &[String]) -> i32 {
     let parsed = match parse_run_args(args, false) {
         Ok(p) => p,
@@ -1538,12 +1594,17 @@ fn cmd_serve(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let findings_dir = parsed
+        .findings_dir
+        .clone()
+        .unwrap_or_else(default_findings_dir);
     match serve::run(
         &socket,
         Duration::from_secs(parsed.retain_secs),
         pty_size,
         notice_config,
         obi_config,
+        &findings_dir,
         &parsed.cmd,
     ) {
         Ok(code) => code,
@@ -1950,6 +2011,106 @@ fn cmd_uat(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!(
                 "begira uat: no se pudo contactar el servidor en {}: {e}",
+                socket.display()
+            );
+            1
+        }
+    }
+}
+
+/// `begira finding` (BEG-025): cliente de los hallazgos locales.
+/// Verbos: `preview` (con `--step` opcional), `save` (exige
+/// `--fragments LISTA`; sin elección explícita no envía nada),
+/// `list`, `show --id ID [--format json|md]` y `delete --id ID`.
+/// Imprime el cuerpo del supervisor (JSON o Markdown); sale 0 solo
+/// con HTTP 200 (1 en error del servidor, 2 en uso).
+fn cmd_finding(args: &[String]) -> i32 {
+    let usage = "uso: begira finding --socket RUTA <preview|save|list|show|delete> [opciones]";
+    let Some(verb) = args
+        .iter()
+        .map(|s| s.as_str())
+        .find(|a| matches!(*a, "preview" | "save" | "list" | "show" | "delete"))
+    else {
+        eprintln!("begira finding: falta el verbo (preview|save|list|show|delete)\n{usage}");
+        return 2;
+    };
+    fn find_opt(args: &[String], name: &str) -> Option<String> {
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == name {
+                return Some(args[i + 1].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+    let Some(socket) = find_opt(args, "--socket").map(PathBuf::from) else {
+        eprintln!("begira finding: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)\n{usage}");
+        return 2;
+    };
+    let step = find_opt(args, "--step");
+    let (method, target) = match verb {
+        "preview" => {
+            let mut t = "/findings/preview".to_string();
+            if let Some(step) = &step {
+                t.push_str(&format!("?step={}", guide::percent_encode(step)));
+            }
+            ("GET", t)
+        }
+        "save" => {
+            let Some(fragments) = find_opt(args, "--fragments") else {
+                eprintln!("begira finding save: sin --fragments no se guarda nada (elección explícita requerida)\n{usage}");
+                return 2;
+            };
+            let mut t = format!(
+                "/findings/save?fragments={}",
+                guide::percent_encode(&fragments)
+            );
+            if let Some(step) = &step {
+                t.push_str(&format!("&step={}", guide::percent_encode(step)));
+            }
+            ("POST", t)
+        }
+        "list" => ("GET", "/findings".to_string()),
+        "show" => {
+            let Some(id) = find_opt(args, "--id") else {
+                eprintln!("begira finding show: falta --id IDENTIDAD\n{usage}");
+                return 2;
+            };
+            let format = find_opt(args, "--format").unwrap_or_else(|| "json".to_string());
+            (
+                "GET",
+                format!(
+                    "/findings/export?id={}&format={}",
+                    guide::percent_encode(&id),
+                    guide::percent_encode(&format)
+                ),
+            )
+        }
+        "delete" => {
+            let Some(id) = find_opt(args, "--id") else {
+                eprintln!("begira finding delete: falta --id IDENTIDAD\n{usage}");
+                return 2;
+            };
+            (
+                "DELETE",
+                format!("/findings/item?id={}", guide::percent_encode(&id)),
+            )
+        }
+        _ => unreachable!("verbo validado arriba"),
+    };
+    match client::request(&socket, method, &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira finding: no se pudo contactar el servidor en {}: {e}",
                 socket.display()
             );
             1
