@@ -1,0 +1,27 @@
+# Workspace propio: este invitado vive dentro del árbol del producto
+# pero se construye aparte (wasm32), nunca como miembro suyo.
+[workspace]
+
+[package]
+name = "begira-analyzer-guest"
+version = "0.1.0"
+edition = "2021"
+description = "Reglas WASM de prueba para el anfitrión BEG-033 (no producto)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["valid"]
+valid = []
+incompatible = []
+cpu-loop = []
+mem-bomb = []
+importer = []
+oversize = []
+bad-code = []
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

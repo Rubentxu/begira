@@ -36,6 +36,7 @@ mod serve;
 mod shoulder;
 mod tabhost;
 mod turn;
+mod wasmrules;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -103,6 +104,9 @@ fn main() {
         // explícitamente (comando tras `--`), con presentación de
         // turnos y cancelación sin nuevo turno automático.
         Some("acp") => cmd_acp(&args[1..]),
+        // BEG-033: anfitrión wasmtime de una regla WASM acotada sobre
+        // el lote filtrado de una sesión; solo hallazgos tipados.
+        Some("wasm-rules") => cmd_wasm_rules(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -325,6 +329,22 @@ fn print_help() {
          \x20                                declarada, sin sesión a medias.\n\
          \x20                                Salida: 0 turno, 3 cancelado,\n\
          \x20                                1 degradado/no disponible, 2 uso.\n\
+         \n\
+         begira wasm-rules --component FICHERO.wasm --session ID\n\
+         \x20                                --op OPERACION:DUR_MS:ok|error [...]\n\
+         \x20                                [--fuel N] [--timeout-ms N]\n\
+         \x20                                [--max-memory-bytes N] [--max-response-bytes N]\n\
+         \x20                                Anfitrión wasmtime (BEG-033) de UNA regla\n\
+         \x20                                WASM sobre el lote filtrado de la sesión\n\
+         \x20                                indicada: valida la versión del contrato\n\
+         \x20                                (wit/analyzer.wit), deniega toda\n\
+         \x20                                importación (red/archivos/actuación) y\n\
+         \x20                                acota CPU (fuel), tiempo (epoch),\n\
+         \x20                                memoria y respuesta. Salida JSON:\n\
+         \x20                                {{\"state\":\"ok\",\"findings\":[...tipados]}}\n\
+         \x20                                o {{\"state\":\"error\",\"kind\":...,}} con\n\
+         \x20                                el motivo declarado (salida 1); la regla\n\
+         \x20                                muere sin tumbar la sesión.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
@@ -2251,6 +2271,148 @@ fn detach(cmd: &mut Command) {
             }
             Ok(())
         });
+    }
+}
+
+/// `begira wasm-rules` (BEG-033): ejecuta una regla WASM sobre el
+/// lote filtrado de una sesión y muestra hallazgos tipados o el error
+/// declarado de la regla. Salida: 0 hallazgos, 1 regla rechazada/
+/// interrumpida (motivo en el JSON), 2 uso.
+fn cmd_wasm_rules(args: &[String]) -> i32 {
+    let usage = "uso: begira wasm-rules --component FICHERO.wasm --session ID \
+                 --op OPERACION:DUR_MS:ok|error [...] [--fuel N] [--timeout-ms N] \
+                 [--max-memory-bytes N] [--max-response-bytes N]";
+    let mut component: Option<PathBuf> = None;
+    let mut session: Option<String> = None;
+    let mut entries: Vec<wasmrules::BatchEntry> = Vec::new();
+    let mut limits = wasmrules::ResourceLimits::default();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i).cloned().ok_or_else(|| format!("{flag} necesita un valor"))
+        };
+        match flag {
+            "--component" => match value(&mut i) {
+                Ok(v) => component = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("begira wasm-rules: {e}\n{usage}");
+                    return 2;
+                }
+            },
+            "--session" => match value(&mut i) {
+                Ok(v) => session = Some(v),
+                Err(e) => {
+                    eprintln!("begira wasm-rules: {e}\n{usage}");
+                    return 2;
+                }
+            },
+            "--op" => {
+                let v = match value(&mut i) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("begira wasm-rules: {e}\n{usage}");
+                        return 2;
+                    }
+                };
+                let parts: Vec<&str> = v.split(':').collect();
+                let parsed = (parts.len() == 3).then(|| {
+                    let duration_ms: u64 = parts[1].parse().ok()?;
+                    let failed = match parts[2] {
+                        "ok" => false,
+                        "error" => true,
+                        _ => return None,
+                    };
+                    Some(wasmrules::BatchEntry {
+                        operation: parts[0].to_string(),
+                        duration_ms,
+                        failed,
+                    })
+                });
+                match parsed.flatten() {
+                    Some(entry) => entries.push(entry),
+                    None => {
+                        eprintln!("begira wasm-rules: --op inválido: {v}\n{usage}");
+                        return 2;
+                    }
+                }
+            }
+            "--fuel" | "--timeout-ms" | "--max-memory-bytes" | "--max-response-bytes" => {
+                let v = match value(&mut i) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("begira wasm-rules: {e}\n{usage}");
+                        return 2;
+                    }
+                };
+                let n: u64 = match v.parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("begira wasm-rules: {flag} inválido: {v}\n{usage}");
+                        return 2;
+                    }
+                };
+                match flag {
+                    "--fuel" => limits.fuel = n,
+                    "--timeout-ms" => limits.epoch_ticks = n,
+                    "--max-memory-bytes" => limits.max_memory_bytes = n as usize,
+                    _ => limits.max_response_bytes = n as usize,
+                }
+            }
+            other => {
+                eprintln!("begira wasm-rules: argumento no reconocido: {other}\n{usage}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let (Some(component), Some(session)) = (component, session) else {
+        eprintln!("begira wasm-rules: faltan --component o --session\n{usage}");
+        return 2;
+    };
+    let report_error = |kind: &str, message: &str| -> i32 {
+        println!(
+            "{{\"state\":\"error\",\"kind\":{},\"message\":{}}}",
+            evidence::json_string(kind),
+            evidence::json_string(message)
+        );
+        1
+    };
+    let wasm_bytes = match std::fs::read(&component) {
+        Ok(bytes) => bytes,
+        Err(e) => return report_error("io", &format!("leer {}: {e}", component.display())),
+    };
+    let batch = match wasmrules::FilteredBatch::for_session(&session, entries) {
+        Ok(batch) => batch,
+        Err(e) => return report_error(e.kind(), &e.to_string()),
+    };
+    let host = match wasmrules::RuleHost::new() {
+        Ok(host) => host,
+        Err(e) => return report_error(e.kind(), &e.to_string()),
+    };
+    match host.run(&wasm_bytes, &batch, &limits) {
+        Ok(findings) => {
+            let rendered: Vec<String> = findings
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{{\"code\":{},\"operation\":{},\"duration_ms\":{}}}",
+                        evidence::json_string(&f.code),
+                        evidence::json_string(&f.operation),
+                        f.duration_ms
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"state\":\"ok\",\"session\":{},\"contract_version\":{},\"findings\":[{}]}}",
+                evidence::json_string(&session),
+                wasmrules::CONTRACT_VERSION,
+                rendered.join(",")
+            );
+            0
+        }
+        Err(e) => report_error(e.kind(), &e.to_string()),
     }
 }
 
