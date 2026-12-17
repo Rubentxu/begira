@@ -1,0 +1,34 @@
+# Rust
+/target/
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# Secretos y material local sensible
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials/
+secrets/
+
+# Estado local de harnesses y herramientas
+.agent/
+.atl/
+.cache/
+.claude/
+.codegraph/
+.goal-compass/
+.pi/
+
+# Editores y sistema operativo
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

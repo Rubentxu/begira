@@ -1,0 +1,37 @@
+# Begira
+
+**Acompáñame mientras trabajo. Déjame intentarlo, ayúdame cuando lo necesite y descubre todo aquello que podríamos mejorar en la aplicación.**
+
+Begira es un núcleo Rust para compartir sesiones de trabajo entre una persona y un agente: terminal guiada que sabe cuándo esperar a que termine una operación, observación de aplicaciones en el navegador y evaluación continua de la experiencia de usuario, sin contaminar el trabajo autónomo de quien está delante.
+
+## La idea
+
+Cuando trabajo en la terminal quiero ayuda para dar el siguiente paso. Cuando evalúo una aplicación necesito descubrir qué ocurre si nadie me ayuda. La decisión central de Begira es que la misma sesión pueda servir para ambas cosas y preservar la frontera entre ellas:
+
+- **Observa** — vigila una condición; sobre un caso de aceptación, activa una UAT silenciosa que no condiciona a la persona.
+- **Guíame** — explica un paso, espera su resultado observable y solo reacciona cuando se le pide ayuda.
+- **Marca esto** — conserva el intervalo anterior de contexto autorizado, sin cambiar el foco.
+- **Ayúdame ahora** — propone una sola acción con su comprobación; puede rechazarse o cederse un turno temporal al agente, siempre reversible.
+
+Los canales se comparan por separado: que una herramienta exista para el agente no prueba que una persona pueda completar el flujo con ratón, teclado o lector de pantalla. Cada afirmación enlaza con una observación o se presenta como hipótesis. La instrumentación profunda (sondas temporales, observabilidad interna de la aplicación) expira por defecto y solo pide la señal adicional que pueda cambiar el diagnóstico.
+
+## Plataforma objetivo
+
+Primera plataforma: **Linux, Wayland y Chromium**. Otras plataformas (Windows con ConPTY/UI Automation, macOS con AXObserver, móvil con UI Automator) son destinos de diseño pendientes de validación, no promesas de paridad.
+
+## Decisiones técnicas
+
+| Pieza | Elección |
+| --- | --- |
+| Núcleo | Rust |
+| Runtime y servidor | Tokio, Axum |
+| Terminales | portable-pty, avt |
+| Interfaz de aplicaciones | CDP, WebMCP, AT-SPI |
+| Interoperabilidad con agentes | MCP, ACP |
+| Observabilidad | OpenTelemetry, eBPF |
+| Analizadores extensibles | Wasmtime, WIT |
+| Persistencia local selectiva | SQLite |
+
+## Estado
+
+Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. Todavía no hay scaffold de código: esta es la primera parada.
