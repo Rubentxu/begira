@@ -268,9 +268,16 @@ fn silent_case_emits_nothing_and_completes_autonomously() {
         );
     }
 
-    // El mismo flujo se ejecuta solo: ninguna vista emitió propuesta.
-    fx.release_all();
-    let (_done, seen) = wait_contains(&fx.socket, "/uat", "\"status\":\"completed\"");
+    // El mismo flujo se ejecuta solo, paso a paso tras cada orden
+    // (la evidencia anterior a un paso no lo acredita, BEG-048):
+    // ninguna vista emitió propuesta.
+    let mut seen = Vec::new();
+    touch_flag(&fx.flags, 1);
+    seen.extend(wait_contains(&fx.socket, "/uat", "\"step_id\":\"confirm-manifest\"").1);
+    touch_flag(&fx.flags, 2);
+    seen.extend(wait_contains(&fx.socket, "/uat", "\"step_id\":\"confirm-toolchain\"").1);
+    touch_flag(&fx.flags, 3);
+    seen.extend(wait_contains(&fx.socket, "/uat", "\"status\":\"completed\"").1);
     for body in &seen {
         assert!(
             !body.contains("\"proposal\":\""),
@@ -342,9 +349,14 @@ fn peticion_delegada_sin_ejecucion_no_acredita_al_agente_over_http() {
     assert!(body.contains("\"preserved_through\":null"), "{body}");
     assert!(body.contains("\"autonomous_prefix\":[]"), "{body}");
 
-    // El hijo ejecuta los tres pasos sin pasar por el turno:
-    // efectos observados sin actor probado, origen incierto.
-    fx.release_all();
+    // El hijo ejecuta los tres pasos sin pasar por el turno,
+    // cada uno tras su orden (BEG-048): efectos observados sin
+    // actor probado, origen incierto.
+    touch_flag(&fx.flags, 1);
+    let _ = wait_contains(&fx.socket, "/uat", "\"step_id\":\"confirm-manifest\"");
+    touch_flag(&fx.flags, 2);
+    let _ = wait_contains(&fx.socket, "/uat", "\"step_id\":\"confirm-toolchain\"");
+    touch_flag(&fx.flags, 3);
     let (report, _seen) =
         wait_contains(&fx.socket, "/uat/report", "\"channel\":\"uncertain\",\"success\":3");
     assert!(
