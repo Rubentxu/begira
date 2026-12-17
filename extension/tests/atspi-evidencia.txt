@@ -1,0 +1,50 @@
+BEG-014 — Evidencia de la corrida real contra el árbol AT-SPI del
+montaje (sesión Wayland KDE de este host; Orca 51.2 instalado pero
+NO usado como confirmación: leer el árbol no es escuchar, y la
+pasada humana con una persona es la garantía pendiente).
+
+Montaje: aplicación GTK de ensayo versionada
+(extension/tests/atspi-ensayo-gtk.py), ventana
+"Begira ensayo AT-SPI BEG-014", botón "Abrir diálogo correcto" con
+foco agarrado al presentar, botón sin etiqueta (sin nombre
+accesible) y una entrada. En el escritorio AT-SPI la aplicación se
+anuncia como "python3" (nombre de programa del proceso).
+
+Comandos (cwd = raíz del worktree):
+  setsid -f python3 extension/tests/atspi-ensayo-gtk.py
+  python3 extension/tests/atspi-adapter.py --app python3 \
+      --window "Begira ensayo AT-SPI BEG-014" --max-nodes 60
+  # cierre del ensayo (kill de su pid verificado por cmdline)
+  python3 extension/tests/atspi-adapter.py --app python3 \
+      --window "Begira ensayo AT-SPI BEG-014" --max-nodes 60
+
+— Corrida 1 (ensayo abierto): exit=0, coverage=active,
+  discarded_other_apps=4 (xembedsniproxy, gmenudbusmenuproxy,
+  kaccess, xdg-desktop-portal-gtk: enumeradas, fuera del sello,
+  sus nodos jamás en el árbol). Árbol leído:
+  frame "Begira ensayo AT-SPI BEG-014";
+  panel name=null; text name=null;
+  button "Abrir diálogo correcto" focused=true;
+  button name=null (el botón sin etiqueta: ausencia declarada);
+  label "Abrir diálogo correcto" (hijo del botón enfocado).
+
+— Corrida 2 (ensayo cerrado): exit=3, coverage=app_gone,
+  chosen_found=false, tree=[] (pérdida registrada, cero datos
+  inventados). apps_seen: las 4 aplicaciones del sistema.
+
+— Corrida 3 (ensayo reabierto, sello con ventana distinta
+  "Ventana que no es"): exit=3, coverage=window-mismatch,
+  chosen_found=true, window_found=false, tree=[].
+
+Tests automáticos separados de la garantía humana (mismo día):
+  python3 extension/tests/atspi_adapter_test.py   -> 7/7 OK
+  node --test extension/tests/atspi-guide.test.mjs -> 6/6 pass
+  cargo test --bin begira atspi                    -> 6/6 pass
+
+Límite del montaje web: Chrome de Flatpak (perfil QA aislado en
+/tmp, puerto CDP 9235/9236) no publicó su árbol en el bus AT-SPI
+de la sesión anfitriona en dos intentos (con y sin
+--talk-name=org.a11y.Bus): el contraste DOM/CDP del mismo montaje
+web no fue ejecutable contra AT-SPI real; el contraste ejecutado
+es fuente GTK declarada ↔ árbol AT-SPI leído (ver informe).
+El árbol AX por CDP de BEG-009 sigue siendo el contraste web.

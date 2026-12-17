@@ -145,6 +145,20 @@ Chrome real headless y modo sin AX declarado. Detalle y límites
 (sin lector real, sin locución) en `tests/ax-informe.md`; salida
 PASS/FAIL guardada en `tests/ax-evidencia.txt`.
 
+## BEG-014 — Adaptador AT-SPI acotado y guía por teclado (pasada humana pendiente)
+
+Superficie solo de pruebas (la extensión en producción no cambia):
+el lector `tests/atspi-adapter.py` lee el árbol AT-SPI real de la
+sesión filtrado por sello exacto (aplicación + ventana), descarta
+y cuenta lo de otras aplicaciones y declara la pérdida de
+cobertura sin inventar datos; `atspi-guide.js` añade pausa (`p`)
+y consulta (`?`) por teclado sin llamar nunca a `focus()` y sin
+repetir anuncios idénticos consecutivos; las reglas puras viven
+en `src/atspi.rs`. Corrida real contra una app GTK de ensayo y
+procedimiento de la pasada humana con Orca (garantía pendiente,
+nunca fingida) en `tests/atspi-informe.md` y
+`tests/atspi-evidencia.txt`.
+
 ## Contraste en Chrome real — PENDIENTE de ejecutar con sesión gráfica
 
 En esta entrega se intentó un smoke headless con el Flatpak
