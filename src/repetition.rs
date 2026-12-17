@@ -428,7 +428,7 @@ impl GroupFacts {
             None => "null".to_string(),
         };
         format!(
-            "{{\"esperas_ms\":[{}],\"espera_maxima_ms\":{},\"respuestas\":[{}],\"operaciones_confirmadas_distintas\":{},\"confirmaciones_sin_operacion\":{},\"intentos_sin_respuesta\":{},\"intentos_aceptados_pendientes\":{},\"secuencia_de_ayuda\":{}}}",
+            "{{\"esperas_ms\":[{}],\"espera_maxima_ms\":{},\"respuestas\":[{}],\"operaciones_confirmadas_distintas\":{},\"confirmaciones_sin_operacion\":{},\"intentos_sin_respuesta\":{},\"intentos_aceptados_pendientes\":{},\"secuencia_de_ayuda\":[{}]}}",
             waits.join(","),
             max_wait,
             responses.join(","),

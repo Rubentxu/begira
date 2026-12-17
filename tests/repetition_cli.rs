@@ -107,6 +107,56 @@ fn confirmaciones_de_negocio_distintas_no_se_fusionan() {
 }
 
 #[test]
+fn secuencia_de_ayuda_siempre_es_una_lista_json_valida() {
+    // Regresión BEG-013: sin peticiones de ayuda la secuencia se
+    // emitía sin corchetes (`"secuencia_de_ayuda":null,null,null}`)
+    // y el informe dejaba de ser JSON parseable. Debe salir siempre
+    // como lista por intento, igual que `esperas_ms` y `respuestas`:
+    // `null` por intento sin ayuda.
+    let sin_ayuda = concat!(
+        "{\"id\":\"a1\",\"intencion\":\"abrir-item\",\"paso\":\"confirmar-apertura\",\"pantalla\":\"lista\",\"espera_observada_ms\":120,\"respuesta\":\"confirmed\",\"operacion\":\"op-1\",\"ayuda\":null,\"reproduccion\":\"repro-a1\",\"inspeccion\":null}\n",
+        "{\"id\":\"a2\",\"intencion\":\"abrir-item\",\"paso\":\"confirmar-apertura\",\"pantalla\":\"lista\",\"espera_observada_ms\":110,\"respuesta\":\"confirmed\",\"operacion\":\"op-1\",\"ayuda\":null,\"reproduccion\":\"repro-a2\",\"inspeccion\":null}\n",
+        "{\"id\":\"a3\",\"intencion\":\"abrir-item\",\"paso\":\"confirmar-apertura\",\"pantalla\":\"ficha\",\"espera_observada_ms\":300,\"respuesta\":\"confirmed\",\"operacion\":\"op-1\",\"ayuda\":null,\"reproduccion\":\"repro-a3\",\"inspeccion\":null}\n",
+    );
+    let out = evaluate(sin_ayuda);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(r#""secuencia_de_ayuda":[null,null,null]"#),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains(r#""secuencia_de_ayuda":null"#),
+        "la secuencia nunca es un escalar suelto: {stdout}"
+    );
+
+    // Con ayuda en algún intento: la secuencia conserva el orden
+    // por intento, con `null` solo donde no la hubo.
+    let mixta = concat!(
+        "{\"id\":\"m1\",\"intencion\":\"pagar\",\"paso\":\"confirmar-pago\",\"pantalla\":\"caja\",\"espera_observada_ms\":800,\"respuesta\":\"confirmed\",\"operacion\":\"pago-1\",\"ayuda\":\"assisted\",\"reproduccion\":\"repro-m1\",\"inspeccion\":null}\n",
+        "{\"id\":\"m2\",\"intencion\":\"pagar\",\"paso\":\"confirmar-pago\",\"pantalla\":\"caja\",\"espera_observada_ms\":850,\"respuesta\":\"confirmed\",\"operacion\":\"pago-1\",\"ayuda\":null,\"reproduccion\":\"repro-m2\",\"inspeccion\":null}\n",
+        "{\"id\":\"m3\",\"intencion\":\"pagar\",\"paso\":\"confirmar-pago\",\"pantalla\":\"caja\",\"espera_observada_ms\":900,\"respuesta\":\"confirmed\",\"operacion\":\"pago-2\",\"ayuda\":\"delegated\",\"reproduccion\":\"repro-m3\",\"inspeccion\":null}\n",
+    );
+    let out = evaluate(mixta);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(r#""secuencia_de_ayuda":["assisted",null,"delegated"]"#),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn entrada_vacia_o_json_invalido_falla_honesta() {
     // Sin intentos o con una línea ilegible: error claro por
     // stderr y salida distinta de cero, sin agrupar en silencio.
