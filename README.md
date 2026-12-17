@@ -102,6 +102,18 @@ El adaptador es de solo lectura estricta: la guía se trata como datos (nunca se
 
 El contraste de esta entrega se hizo contra un servidor stub local que implementa el contrato de la guía en dos variantes (compatible e incompatible) y registra todas las peticiones (cero no-GET); Shoulder no está instalado en esta máquina y el contraste contra una instalación real autorizada queda pendiente.
 
+## Explicar el resultado de una ejecución de PipelineK (BEG-016)
+
+El observador de PipelineK puede terminar con código cero aunque el job haya fallado (`pipelinek events --typed --follow` sale 0 al alcanzar el `RunFinished`, falle o no el job), así que el código del lector no es la fuente de verdad: **el resultado es el `outcome` del `RunFinished` de la ejecución seguida, filtrado por `runId`**.
+
+```bash
+begira pipelinek explain --run <RUNID> --db <journal.db>          # resultado desde el RunFinished
+begira pipelinek follow  --run <RUNID> --db <journal.db>          # avisos en streaming, una vez por evento
+begira pipelinek excerpt --run <RUNID> --db <journal.db> --control-dir <dir>  # consola del paso fallido, bajo demanda
+```
+
+`explain`/`follow` imprimen JSON con `state` (`finished`/`interrupted`), `outcome` (solo del `RunFinished`; `null` sin terminal propio, aunque el lector salga con 0), `reader_exit` como dato separado y los cursores de eventos y consola, independientes. Si el lector cae antes del terminal, el seguimiento queda `interrupted` (código 3); al reanudar con el mismo `--state`, el cursor persistido evita el segundo aviso del mismo evento. El extracto del paso fallido (depurado de escapes y acotado) solo se entrega al pedir `excerpt`. Códigos: 0 éxito confirmado, 1 fallo confirmado u otro error, 2 uso, 3 seguimiento interrumpido. Solo verbos de lectura de PipelineK (`events`, `console`); no relanza jobs. Sin dependencias nuevas: solo `std` (parseo mínimo acotado a los campos necesarios).
+
 ## Avisar del fin de un comando en una shell interactiva (BEG-003)
 
 La shell sobrevive a cada orden, así que su salida no es la señal de fin de un comando. Begira observa pasivamente su salida (sin cambiar su perfil ni escribirle nada) y registra avisos con **origen y certeza** explícitos, entregados desde un cursor sobre los eventos retenidos en la sesión:

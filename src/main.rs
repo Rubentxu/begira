@@ -9,7 +9,8 @@
 //! lo expira sin matar al comando.
 //!
 //! Subcomandos: run, serve (interno), status, wait, revoke, mark,
-//! evidence, discard, screen, resize, events, guide, shoulder, tab-host (BEG-007,
+//! evidence, discard, screen, resize, events, guide, shoulder, pipelinek (BEG-016,
+//! lector de ejecuciones de PipelineK), tab-host (BEG-007,
 //! anfitrión Native Messaging), ext-producer (BEG-015, productor externo
 //! de hechos de dominio), help, version.
 
@@ -18,6 +19,7 @@ mod correlation;
 mod evidence;
 mod guide;
 mod notice;
+mod pipelinek;
 mod protocol;
 mod pty;
 mod screen;
@@ -37,7 +39,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|shoulder|tab-host|ext-producer|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|shoulder|pipelinek|tab-host|ext-producer|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -61,6 +63,10 @@ fn main() {
         Some("screen") => cmd_screen(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
+        // BEG-016: adaptador de lectura de PipelineK (explicar el
+        // resultado de una ejecución desde su RunFinished, no desde
+        // el código de salida del lector).
+        Some("pipelinek") => cmd_pipelinek(&args[1..]),
         // BEG-007: anfitrión Native Messaging (stdio con frames LE+JSON)
         // para la extensión de la pestaña elegida. Sin argumentos.
         Some("tab-host") => tabhost::run_stdio(),
@@ -140,6 +146,30 @@ fn print_help() {
          \x20                                 original (sin peticiones al servidor).\n\
          \x20                                 Transporte Unix: --unix-socket RUTA + --url\n\
          \x20                                 http://shoulder/TOKEN (o --token TOKEN).\n\
+         \n\
+         begira pipelinek explain --run RUNID (--db DB | --events-file FICHERO)\n\
+         \x20                                 [--state FICHERO] [--pipelinek-bin BIN] [--limit N]\n\
+         \x20                                 Explica el resultado de UNA ejecución de PipelineK\n\
+         \x20                                 desde su RunFinished (filtrado por runId), nunca\n\
+         \x20                                 desde el código del lector: imprime JSON con\n\
+         \x20                                 state/outcome/reader_exit y los dos cursores.\n\
+         begira pipelinek follow  --run RUNID (--db DB | --events-file FICHERO)\n\
+         \x20                                 [--state FICHERO] [--pipelinek-bin BIN] [--limit N]\n\
+         \x20                                 Sigue los eventos (--follow) avisando cada evento\n\
+         \x20                                 nuevo una sola vez; si el lector cae antes del\n\
+         \x20                                 terminal, el estado es interrupted y al reanudar\n\
+         \x20                                 el cursor persistido evita el segundo aviso.\n\
+         begira pipelinek excerpt --run RUNID --control-dir DIR\n\
+         \x20                                 (--db DB | --events-file FICHERO)\n\
+         \x20                                 [--op OPERACION | --stage N --step M]\n\
+         \x20                                 [--state FICHERO] [--pipelinek-bin BIN]\n\
+         \x20                                 [--max-lines N] [--max-bytes N]\n\
+         \x20                                 Extracto depurado (sin escapes) de la consola del\n\
+         \x20                                 paso fallido, solo bajo demanda; su cursor es\n\
+         \x20                                 independiente del de eventos.\n\
+         \x20                                 Códigos de pipelinek: 0 éxito confirmado,\n\
+         \x20                                 1 fallo confirmado u otro error, 2 uso,\n\
+         \x20                                 3 seguimiento interrumpido (sin terminal).\n\
          \n\
          begira tab-host                   Anfitrión Native Messaging para la extensión\n\
          \x20                                 de la pestaña elegida (BEG-007): lee frames\n\
@@ -1090,6 +1120,424 @@ fn cmd_shoulder(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `begira pipelinek <explain|follow|excerpt>` (BEG-016): lector de
+/// una ejecución de PipelineK. El resultado se explica desde el
+/// `RunFinished` filtrado por runId; el código del lector viaja como
+/// dato (`reader_exit`) y nunca como veredicto. Sin terminal propio
+/// el seguimiento es interrupted (código 3), salga el lector con 0.
+fn cmd_pipelinek(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(|s| s.as_str()) else {
+        eprintln!("begira pipelinek: falta la acción (explain|follow|excerpt)");
+        return 2;
+    };
+    if !matches!(sub, "explain" | "follow" | "excerpt") {
+        eprintln!("begira pipelinek: acción desconocida: {sub} (usa begira help)");
+        return 2;
+    }
+    let parsed = match parse_pipelinek_args(sub, &args[1..]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("begira pipelinek {sub}: {e}");
+            return 2;
+        }
+    };
+    if sub == "excerpt" && parsed.control_dir.is_none() {
+        eprintln!("begira pipelinek excerpt: falta --control-dir DIR (raíz de control del run)");
+        return 2;
+    }
+    let state_path = parsed
+        .state
+        .clone()
+        .unwrap_or_else(|| pipelinek::default_state_path(&parsed.run_id));
+    let mut tracker = match pipelinek::load_state(&state_path, &parsed.run_id) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("begira pipelinek {sub}: {e}");
+            return 1;
+        }
+    };
+
+    match sub {
+        "explain" => {
+            let (reader_exit, source) = match pipelinek_read_events_once(&parsed, &mut tracker) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("begira pipelinek explain: {e}");
+                    return 1;
+                }
+            };
+            tracker.finish_reader(reader_exit);
+            println!("{}", tracker.explanation(&source));
+            match pipelinek_save(&state_path, &tracker) {
+                Ok(()) => pipelinek_result_code(&tracker),
+                Err(e) => {
+                    eprintln!("begira pipelinek explain: no se pudo guardar el estado: {e}");
+                    1
+                }
+            }
+        }
+        "follow" => {
+            use std::io::Write;
+            let mut save_error: Option<String> = None;
+            let (reader_exit, source) = if let Some(file) = &parsed.events_file {
+                match pipelinek::read_lines_file(file) {
+                    Ok(lines) => {
+                        for line in &lines {
+                            if let pipelinek::Feed::New(event) = tracker.feed_line(line) {
+                                println!("{}", pipelinek::notice_json(&parsed.run_id, &event));
+                                let _ = std::io::stdout().flush();
+                                if save_error.is_none() {
+                                    if let Err(e) = pipelinek_save(&state_path, &tracker) {
+                                        save_error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        (None, "events-file".to_string())
+                    }
+                    Err(e) => {
+                        eprintln!("begira pipelinek follow: {e}");
+                        return 1;
+                    }
+                }
+            } else {
+                let db = parsed.db.as_ref().expect("validado: hay fuente");
+                let limit = parsed.limit.to_string();
+                let cli_args: [&str; 8] = [
+                    "events",
+                    &parsed.run_id,
+                    "--db",
+                    &db.to_string_lossy(),
+                    "--typed",
+                    "--follow",
+                    "--limit",
+                    &limit,
+                ];
+                let mut on_line_save_error: Option<String> = None;
+                let streamed = pipelinek::stream_reader(&parsed.bin, &cli_args, |line| {
+                    if let pipelinek::Feed::New(event) = tracker.feed_line(line) {
+                        println!("{}", pipelinek::notice_json(&parsed.run_id, &event));
+                        let _ = std::io::stdout().flush();
+                        // Cursor persistido tras cada aviso: si este
+                        // proceso muere, reanudar no repite el aviso.
+                        if on_line_save_error.is_none() {
+                            if let Err(e) = pipelinek_save(&state_path, &tracker) {
+                                on_line_save_error = Some(e);
+                            }
+                        }
+                    }
+                });
+                save_error = on_line_save_error;
+                match streamed {
+                    Ok(exit) => (exit, "pipelinek-events-typed-follow".to_string()),
+                    Err(e) => {
+                        eprintln!("begira pipelinek follow: {e}");
+                        return 1;
+                    }
+                }
+            };
+            tracker.finish_reader(reader_exit);
+            println!("{}", tracker.explanation(&source));
+            if let Some(e) = save_error {
+                eprintln!("begira pipelinek follow: no se pudo guardar el estado: {e}");
+                return 1;
+            }
+            match pipelinek_save(&state_path, &tracker) {
+                Ok(()) => pipelinek_result_code(&tracker),
+                Err(e) => {
+                    eprintln!("begira pipelinek follow: no se pudo guardar el estado: {e}");
+                    1
+                }
+            }
+        }
+        "excerpt" => {
+            let control_dir = parsed.control_dir.clone().expect("validado arriba");
+            let (reader_exit, _) = match pipelinek_read_events_once(&parsed, &mut tracker) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("begira pipelinek excerpt: {e}");
+                    return 1;
+                }
+            };
+            tracker.finish_reader(reader_exit);
+            let operation = if let Some(op) = &parsed.op {
+                op.clone()
+            } else if let (Some(stage), Some(step)) = (parsed.stage, parsed.step) {
+                format!("{}-s{stage}-{step}", parsed.run_id)
+            } else {
+                match tracker
+                    .failed_step()
+                    .and_then(|s| s.operation_id(&parsed.run_id))
+                {
+                    Some(op) => op,
+                    None => {
+                        eprintln!(
+                            "begira pipelinek excerpt: ningún paso fallido identificado en los \
+                             eventos; pasa --op OPERACION o --stage N --step M"
+                        );
+                        return 2;
+                    }
+                }
+            };
+            let events_cursor_before = tracker.events_cursor();
+            let console_cursor_before = tracker.console_cursor();
+            let cli_args: [&str; 7] = [
+                "console",
+                "--control-dir",
+                &control_dir.to_string_lossy(),
+                &parsed.run_id,
+                &operation,
+                "--frames",
+                "--format",
+            ];
+            // Ojo: `--format` necesita su valor; se construye aparte
+            // porque el array es de prestados (ver argv completo).
+            let mut argv: Vec<String> = cli_args.iter().map(|s| s.to_string()).collect();
+            argv.push("jsonl".to_string());
+            let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+            let (lines, console_exit) = match pipelinek::run_reader(&parsed.bin, &argv_refs) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("begira pipelinek excerpt: {e}");
+                    return 1;
+                }
+            };
+            if console_exit != Some(0) {
+                // Sin lectura de consola no hay extracto: se declara,
+                // no se fabrica uno desde los eventos.
+                eprintln!(
+                    "begira pipelinek excerpt: pipelinek console terminó con {console_exit:?}; \
+                     no se entrega extracto"
+                );
+                let _ = pipelinek_save(&state_path, &tracker);
+                return 1;
+            }
+            let mut new_frames = Vec::new();
+            for line in &lines {
+                if let pipelinek::ConsoleFeed::New(frame) = tracker.feed_console_line(line) {
+                    new_frames.push(frame);
+                }
+            }
+            let excerpt =
+                pipelinek::depurar_extracto(&new_frames, parsed.max_lines, parsed.max_bytes);
+            let lines_json: Vec<String> = excerpt
+                .lines
+                .iter()
+                .map(|l| evidence::json_string(l))
+                .collect();
+            let (state, outcome, outcome_raw) = match tracker.terminal() {
+                Some(t) => (
+                    "finished",
+                    evidence::json_string(t.outcome.as_str()),
+                    evidence::json_string(&t.outcome_raw),
+                ),
+                None => ("interrupted", "null".to_string(), "null".to_string()),
+            };
+            let console_before = match console_cursor_before {
+                Some(n) => n.to_string(),
+                None => "null".to_string(),
+            };
+            let console_after = match tracker.console_cursor() {
+                Some(n) => n.to_string(),
+                None => "null".to_string(),
+            };
+            let step_json = match tracker.failed_step() {
+                Some(s) => format!(
+                    "{{\"stage_index\":{},\"step_index\":{},\"step_name\":{},\"step_type\":{},\"failure_kind\":{},\"message\":{},\"op_id\":{}}}",
+                    s.stage_index
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "null".into()),
+                    s.step_index,
+                    evidence::json_string(&s.step_name),
+                    evidence::json_string(&s.step_type),
+                    evidence::json_string(&s.failure_kind),
+                    evidence::json_string(&s.message),
+                    match &s.op_id {
+                        Some(op) => evidence::json_string(op),
+                        None => "null".to_string(),
+                    },
+                ),
+                None => "null".to_string(),
+            };
+            println!(
+                "{{\"run_id\":{},\"operation\":{},\"state\":\"{state}\",\"outcome\":{outcome},\"outcome_raw\":{outcome_raw},\"console_reader_exit\":{},\"events_cursor_before\":{events_cursor_before},\"events_cursor\":{},\"console_cursor_before\":{console_before},\"console_cursor\":{console_after},\"frames_new\":{},\"lines\":[{}],\"truncated\":{},\"failed_step\":{step_json}}}",
+                evidence::json_string(&parsed.run_id),
+                evidence::json_string(&operation),
+                console_exit.unwrap_or(-1),
+                tracker.events_cursor(),
+                excerpt.frames_seen,
+                lines_json.join(","),
+                excerpt.truncated,
+            );
+            match pipelinek_save(&state_path, &tracker) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("begira pipelinek excerpt: no se pudo guardar el estado: {e}");
+                    1
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Argumentos de `begira pipelinek <explain|follow|excerpt>` (BEG-016).
+struct PipelinekArgs {
+    run_id: String,
+    db: Option<PathBuf>,
+    events_file: Option<PathBuf>,
+    control_dir: Option<PathBuf>,
+    state: Option<PathBuf>,
+    bin: String,
+    limit: u64,
+    op: Option<String>,
+    stage: Option<i64>,
+    step: Option<i64>,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+fn parse_pipelinek_args(sub: &str, args: &[String]) -> Result<PipelinekArgs, String> {
+    let mut out = PipelinekArgs {
+        run_id: String::new(),
+        db: None,
+        events_file: None,
+        control_dir: None,
+        state: None,
+        bin: "pipelinek".to_string(),
+        limit: pipelinek::DEFAULT_EVENT_LIMIT,
+        op: None,
+        stage: None,
+        step: None,
+        max_lines: pipelinek::DEFAULT_EXCERPT_LINES,
+        max_bytes: pipelinek::DEFAULT_EXCERPT_BYTES,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].clone();
+        let take_value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{flag} necesita un valor"))
+        };
+        match flag.as_str() {
+            "--run" => out.run_id = take_value(&mut i)?,
+            "--db" => out.db = Some(PathBuf::from(take_value(&mut i)?)),
+            "--events-file" => out.events_file = Some(PathBuf::from(take_value(&mut i)?)),
+            "--control-dir" => out.control_dir = Some(PathBuf::from(take_value(&mut i)?)),
+            "--state" => out.state = Some(PathBuf::from(take_value(&mut i)?)),
+            "--pipelinek-bin" => out.bin = take_value(&mut i)?,
+            "--op" => out.op = Some(take_value(&mut i)?),
+            "--limit" | "--stage" | "--step" | "--max-lines" | "--max-bytes" => {
+                let v = take_value(&mut i)?;
+                match flag.as_str() {
+                    "--limit" => {
+                        out.limit = v
+                            .parse()
+                            .map_err(|_| format!("--limit inválido: {v}"))?
+                    }
+                    "--stage" => {
+                        out.stage = Some(
+                            v.parse()
+                                .map_err(|_| format!("--stage inválido: {v}"))?,
+                        )
+                    }
+                    "--step" => {
+                        out.step = Some(
+                            v.parse()
+                                .map_err(|_| format!("--step inválido: {v}"))?,
+                        )
+                    }
+                    "--max-lines" => {
+                        out.max_lines = v
+                            .parse()
+                            .map_err(|_| format!("--max-lines inválido: {v}"))?
+                    }
+                    _ => {
+                        out.max_bytes = v
+                            .parse()
+                            .map_err(|_| format!("--max-bytes inválido: {v}"))?
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "argumento no reconocido para pipelinek {sub}: {other}"
+                ))
+            }
+        }
+        i += 1;
+    }
+    if out.run_id.is_empty() {
+        return Err("falta --run RUNID (la ejecución seguida)".to_string());
+    }
+    pipelinek::validate_run_id(&out.run_id).map_err(|e| e.to_string())?;
+    if out.db.is_some() && out.events_file.is_some() {
+        return Err("usa solo una fuente: --db o --events-file, no las dos".to_string());
+    }
+    if out.db.is_none() && out.events_file.is_none() {
+        return Err("falta la fuente de eventos: --db DB o --events-file FICHERO".to_string());
+    }
+    if out.stage.is_some() != out.step.is_some() {
+        return Err("vienen --stage y --step los dos o ninguno".to_string());
+    }
+    if out.op.is_some() && out.stage.is_some() {
+        return Err("usa --op o --stage/--step, no los dos".to_string());
+    }
+    if out.max_lines == 0 || out.max_bytes == 0 {
+        return Err("--max-lines y --max-bytes deben ser mayores que cero".to_string());
+    }
+    Ok(out)
+}
+
+/// Lee los eventos una vez (fichero o verbo `events` de una pasada)
+/// alimentando el tracker. Devuelve el código del lector y la fuente.
+fn pipelinek_read_events_once(
+    args: &PipelinekArgs,
+    tracker: &mut pipelinek::Tracker,
+) -> Result<(Option<i32>, String), String> {
+    if let Some(file) = &args.events_file {
+        let lines = pipelinek::read_lines_file(file).map_err(|e| e.to_string())?;
+        for line in &lines {
+            tracker.feed_line(line);
+        }
+        return Ok((None, "events-file".to_string()));
+    }
+    let db = args.db.as_ref().expect("validado: hay fuente");
+    let limit = args.limit.to_string();
+    let cli_args: [&str; 7] = [
+        "events",
+        &args.run_id,
+        "--db",
+        &db.to_string_lossy(),
+        "--typed",
+        "--limit",
+        &limit,
+    ];
+    let (lines, exit) =
+        pipelinek::run_reader(&args.bin, &cli_args).map_err(|e| e.to_string())?;
+    for line in &lines {
+        tracker.feed_line(line);
+    }
+    Ok((exit, "pipelinek-events-typed".to_string()))
+}
+
+/// Código de salida de explain/follow: el resultado lo dicta el
+/// `RunFinished`; sin terminal propio es interrupción (3), jamás
+/// el código del lector.
+fn pipelinek_result_code(tracker: &pipelinek::Tracker) -> i32 {
+    match tracker.terminal() {
+        Some(t) if t.outcome.is_success() => 0,
+        Some(_) => 1,
+        None => 3,
+    }
+}
+
+fn pipelinek_save(state_path: &PathBuf, tracker: &pipelinek::Tracker) -> Result<(), String> {
+    pipelinek::save_state(state_path, tracker).map_err(|e| e.to_string())
 }
 
 fn cmd_events(args: &[String]) -> i32 {
