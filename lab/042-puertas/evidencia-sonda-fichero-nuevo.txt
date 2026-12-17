@@ -1,0 +1,9 @@
+Evidencia BEG-042 correccion: sonda extra - fichero *.test.mjs nuevo no declarado en puertas.json (creado solo para la sonda y borrado tras capturar).
+Comando: node lab/042-puertas/run-puertas.mjs --sin-registro
+BEG-042 corrida 1 — nivel=todo binario=presente (/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-042/target/debug/begira)
+  puro: estado=fallida planificadas=42 ejecutadas=0 aprobadas=0 fallidas=0 bloqueadas=0 duracion_ms=1
+    primer fallo útil: fichero=sonda-extra.test.mjs prueba=- detalle=divergencia de ficheros con el manifiesto: ficheros *.test.mjs en disco no declarados=["sonda-extra.test.mjs"]; ficheros declarados ausentes en disco=[]. Si el cambio es intencionado, actualiza extension/tests/puertas.json deliberadamente.
+  integracion: estado=no-ejecutada planificadas=16 ejecutadas=0 aprobadas=0 fallidas=0 bloqueadas=0 duracion_ms=0
+    motivo: no se ejecutó porque el nivel puro falló (la integración se detiene ante el primer fallo útil)
+  se detiene: fallo real (no se hacen más corridas)
+codigo=1

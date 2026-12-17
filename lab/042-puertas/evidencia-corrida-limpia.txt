@@ -1,0 +1,6 @@
+Evidencia BEG-042 correccion: sonda 4 - sondas revertidas, corrida limpia completa con el ejecutor corregido y el binario del worktree (target/debug/begira). Esta corrida real anade su entrada a corridas.jsonl y regenera ultima-corrida.json.
+Comando: node lab/042-puertas/run-puertas.mjs
+BEG-042 corrida 1 — nivel=todo binario=presente (/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-042/target/debug/begira)
+  puro: estado=ok planificadas=42 ejecutadas=42 aprobadas=42 fallidas=0 bloqueadas=0 duracion_ms=2629
+  integracion: estado=ok planificadas=16 ejecutadas=16 aprobadas=16 fallidas=0 bloqueadas=0 duracion_ms=1259
+codigo=0

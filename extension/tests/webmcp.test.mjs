@@ -5,31 +5,19 @@
 // Descubrir jamás ejecuta herramientas: aquí no existe siquiera
 // un camino de ejecución que ejercitar.
 //
-// Ejecutar (desde la raíz del repo):
-//   CARGO_TARGET_DIR="$PWD/target" cargo build
-//   node --test "extension/tests/*.test.mjs"
+// Ejecutar (desde la raíz del repo) con las puertas de BEG-042:
+//   node lab/042-puertas/run-puertas.mjs
+// Fichero mixto: el caso «panel:» es puro; los demás dependen del
+// anfitrión real (ver extension/tests/puertas.json).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { assertHostOnce, resolveBin } from "./host-bin.mjs";
 
 const EXT = fileURLToPath(new URL("../", import.meta.url));
-function resolveBin() {
-  if (process.env.BEGIRA_BIN) return process.env.BEGIRA_BIN;
-  const local = fileURLToPath(new URL("../../target/debug/begira", import.meta.url));
-  if (existsSync(local)) return local;
-  try {
-    const out = execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], {
-      cwd: fileURLToPath(new URL("../../", import.meta.url)),
-      encoding: "utf8",
-    });
-    const candidate = `${JSON.parse(out).target_directory}/debug/begira`;
-    if (existsSync(candidate)) return candidate;
-  } catch { /* cae al error claro de abajo */ }
-  return local;
-}
 const BIN = resolveBin();
 const TAB = { id: 7, url: "https://app.example/work" };
 const PROBE = {
@@ -55,7 +43,7 @@ function loadModule(file) {
 
 class FramedHost {
   constructor() {
-    assert.ok(existsSync(BIN), `binario no encontrado: ${BIN} — ejecuta «cargo build» primero`);
+    assertHostOnce(); // comprobación única por proceso (BEG-042)
     this.child = spawn(BIN, ["tab-host"], { stdio: ["pipe", "pipe", "pipe"] });
     this.child.stderr.on("data", () => {});
     this.buf = Buffer.alloc(0);

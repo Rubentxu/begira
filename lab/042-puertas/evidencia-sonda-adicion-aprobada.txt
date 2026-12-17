@@ -1,0 +1,10 @@
+Evidencia BEG-042 correccion: sonda 2 - test nuevo que pasa anadido a content.test.mjs (fichero puro), no declarado en puertas.json. Debe fallar igual: el manifiesto se actualiza deliberadamente, no en silencio. Sonda revertida tras capturar.
+Comando: node lab/042-puertas/run-puertas.mjs --informe lab/042-puertas/evidencia-sonda-adicion-aprobada.json
+BEG-042 corrida 1 — nivel=todo binario=presente (/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-042/target/debug/begira)
+  puro: estado=fallida planificadas=42 ejecutadas=0 aprobadas=0 fallidas=0 bloqueadas=0 duracion_ms=665
+    primer fallo útil: fichero=content.test.mjs prueba=- detalle=divergencia con el manifiesto en content.test.mjs: nombres descubiertos no declarados=["BEG-042 sonda: test añadido no declarado que pasa"]; nombres declarados no descubiertos=[]. Si el cambio es intencionado, actualiza extension/tests/puertas.json y los conteos esperadas deliberadamente; mientras tanto la corrida no ejecuta el nivel.
+  integracion: estado=no-ejecutada planificadas=16 ejecutadas=0 aprobadas=0 fallidas=0 bloqueadas=0 duracion_ms=0
+    motivo: no se ejecutó porque el nivel puro falló (la integración se detiene ante el primer fallo útil)
+  informe escrito en lab/042-puertas/evidencia-sonda-adicion-aprobada.json
+  se detiene: fallo real (no se hacen más corridas)
+codigo=1

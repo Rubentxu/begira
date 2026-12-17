@@ -1,0 +1,12 @@
+Evidencia BEG-042: caso sin host (binario ausente en directorio temporal vacio; no se compila nada); regenerada con el ejecutor corregido.
+Comando: node lab/042-puertas/run-puertas.mjs --sin-host --informe lab/042-puertas/evidencia-sin-host.json
+BEG-042 corrida 1 — nivel=todo binario=AUSENTE (/tmp/beg042-sin-host-8vulte/begira)
+  puro: estado=ok planificadas=42 ejecutadas=42 aprobadas=42 fallidas=0 bloqueadas=0 duracion_ms=2674
+  integracion: estado=bloqueada planificadas=16 ejecutadas=0 aprobadas=0 fallidas=0 bloqueadas=16 duracion_ms=0
+    motivo: binario no encontrado: /tmp/beg042-sin-host-8vulte/begira — comprobado una vez al inicio; no se lanzó ningún test del nivel. Para ejecutar la integración compila el binario («cargo build») o fija BEGIRA_BIN.
+  informe escrito en lab/042-puertas/evidencia-sin-host.json
+
+real	0m2,770s
+user	0m2,501s
+sys	0m0,744s
+codigo=2
