@@ -103,6 +103,18 @@
 //! ponga al día (salvo con la fuente pausada, donde lo retenido
 //! es intencional).
 //!
+//! BEG-047: retirada no es aplicada. El consumidor confirma cada
+//! entrega con `ack` tras alimentar pantalla y avisos, y el
+//! vaciado espera también ese vuelo a cero; mientras haya una
+//! entrega en proceso —o retenida tras una pausa, o vencido el
+//! plazo— `/screen` no se declara actualizada (`up_to_date:false`,
+//! `pending_apply:N` explícitos). Si la cola perdió bytes, la
+//! continuidad del diferencial queda rota en la marca
+//! (`continuity_broken:true`, contadores `dropped_*` de la cola)
+//! hasta que el cliente tome una instantánea completa como base
+//! fiable: todo diff desde una generación anterior a la pérdida
+//! se sirve como `snapshot_required`.
+//!
 //! El transporte remoto opcional (BEG-036, `remote.rs`) vive fuera
 //! de este proceso: aquí solo se crean, listan, revocan y validan
 //! las invitaciones de solo lectura (ligadas a instancia,
@@ -144,7 +156,7 @@ use crate::protocol::{
 };
 use crate::pressure::{Coalesce, PressureQueue, SourceKind};
 use crate::pty::PtyHandle;
-use crate::screen::{render_diff_json, render_snapshot_json, Screen};
+use crate::screen::{render_diff_json, render_snapshot_json, Diff, Screen};
 use crate::turn::{
     decode_payload, valid_id, valid_token_format, BeginEffect, DeadReason, TurnError,
     TurnEvent, TurnManager, DEFAULT_TTL_MS, MAX_TTL_MS, MIN_TTL_MS,
@@ -194,6 +206,18 @@ enum FindingHttpError {
 
 /// Bytes de replay interno retenidos (salida de la PTY, acotado).
 const REPLAY_CAP: usize = 256 * 1024;
+
+/// Continuidad del diferencial tras pérdidas de la cola
+/// (BEG-047): qué descarte ya quedó reflejado en la pantalla
+/// aplicada y desde qué generación la base anterior no sirve.
+#[derive(Default)]
+struct Continuity {
+    /// `dropped_overflow` de la cola ya reflejado al aplicar.
+    reflected_dropped: u64,
+    /// Generación de pantalla en que se reflejó la última
+    /// pérdida: todo `since` menor debe pedir instantánea.
+    broken_since_gen: Option<u64>,
+}
 
 struct Inner {
     state: Mutex<Shared>,
@@ -256,6 +280,8 @@ struct Inner {
     /// Vueltas del bucle principal de aceptación (BEG-031):
     /// sondeo de 25 ms de la base, contado para declarar su coste.
     accept_wakes: AtomicUsize,
+    /// Continuidad pantalla/marca tras pérdidas (BEG-047).
+    continuity: Mutex<Continuity>,
 }
 
 impl Inner {
@@ -726,6 +752,71 @@ impl Inner {
         {
             self.flush_timeouts.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Refleja en la continuidad cualquier pérdida de la cola que
+    /// ya quedó aplicada en pantalla (BEG-047): desde la
+    /// generación actual, todo diferencial anterior deja de servir
+    /// y la marca exige instantánea hasta recuperar base fiable.
+    /// Se llama tras aplicar y confirmar cada entrega; si una
+    /// pérdida aún no se refleja, la marca falla cerrada
+    /// (`continuity_broken` por pérdida sin reflejar).
+    fn note_delivery_applied(&self) {
+        let dropped = self.pressure.snapshot().dropped_overflow;
+        let mut continuity = self.continuity.lock().unwrap();
+        if dropped > continuity.reflected_dropped {
+            continuity.reflected_dropped = dropped;
+            continuity.broken_since_gen = self
+                .screen
+                .as_ref()
+                .map(|s| s.lock().unwrap().gen());
+        }
+    }
+
+    /// Cuerpo de `GET /screen` con la marca de BEG-047: si la
+    /// vista ya incorpora el último cambio (`up_to_date`), cuánto
+    /// queda por aplicar (`pending_apply`: pendientes + en vuelo)
+    /// y si la continuidad del diferencial está rota por bytes
+    /// perdidos (`continuity_broken`, con los `dropped_*` de la
+    /// cola). Con la continuidad rota y base anterior a la
+    /// pérdida, el diff se sirve como instantánea completa
+    /// (`snapshot_required:true`): nunca un diferencial sobre
+    /// bytes que faltan.
+    fn screen_body(&self, since: Option<u64>) -> String {
+        let Some(screen) = &self.screen else {
+            return "{\"error\":\"pty_not_enabled\"}".to_string();
+        };
+        let queue = self.pressure.snapshot();
+        let (reflected, broken_since) = {
+            let continuity = self.continuity.lock().unwrap();
+            (continuity.reflected_dropped, continuity.broken_since_gen)
+        };
+        let unreflected_loss = queue.dropped_overflow > reflected;
+        let broken_before = since
+            .zip(broken_since)
+            .map(|(s, g)| s < g)
+            .unwrap_or(false);
+        let continuity_broken = unreflected_loss || broken_before;
+        let up_to_date = queue.pending == 0 && queue.in_flight == 0 && !unreflected_loss;
+        let pending_apply = queue.pending + queue.in_flight;
+        let s = screen.lock().unwrap();
+        let base = match since {
+            None => render_snapshot_json(&s.snapshot()),
+            Some(gen) if continuity_broken && (unreflected_loss || gen < s.gen()) => {
+                render_diff_json(&Diff::Snapshot(s.snapshot()))
+            }
+            Some(gen) => render_diff_json(&s.diff(gen)),
+        };
+        format!(
+            "{{\"up_to_date\":{},\"continuity_broken\":{},\"pending_apply\":{},\
+             \"dropped_overflow\":{},\"dropped_bytes\":{},{}",
+            up_to_date,
+            continuity_broken,
+            pending_apply,
+            queue.dropped_overflow,
+            queue.dropped_bytes,
+            &base[1..]
+        )
     }
 
     /// `GET /pressure` (BEG-031): el resumen local separa espera
@@ -1755,6 +1846,7 @@ pub fn run(
         tick_wakes: AtomicUsize::new(0),
         flush_timeouts: AtomicUsize::new(0),
         accept_wakes: AtomicUsize::new(0),
+        continuity: Mutex::new(Continuity::default()),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -1800,7 +1892,15 @@ pub fn run(
                 let started = Instant::now();
                 screen_sink.lock().unwrap().feed_bytes(&delivery.payload);
                 consumer_inner.notice_feed(&delivery.payload);
+                // BEG-047: retirada ≠ aplicada. Solo tras alimentar
+                // pantalla y avisos se confirma la entrega; hasta
+                // el `ack` el vaciado no se declara completo y la
+                // marca no se dice actualizada. La evaluación se
+                // registra y cualquier pérdida ya aplicada queda
+                // reflejada en la continuidad de la marca.
+                consumer_inner.pressure.ack(delivery.seq);
                 consumer_inner.pressure.record_eval(started.elapsed());
+                consumer_inner.note_delivery_applied();
             }
         });
         // Silencio (BEG-003+BEG-031): este hilo bloquea hasta que
@@ -2057,7 +2157,10 @@ fn respond(
     // pausada la espera se salta a propósito (ver `flush_pressure`).
     if matches!(
         req.route(),
-        Some(Route::Screen)
+        // BEG-047: la marca también espera a incorporar el último
+        // cambio (pantalla y avisos aplicados) antes de congelarse.
+        Some(Route::Mark)
+            | Some(Route::Screen)
             | Some(Route::Events)
             | Some(Route::Guide)
             | Some(Route::GuideStart)
@@ -2138,14 +2241,7 @@ fn respond(
                 "Conflict",
                 "{\"error\":\"pty_not_enabled\"}".to_string(),
             ),
-            Some(screen) => {
-                let s = screen.lock().unwrap();
-                let body = match since {
-                    None => render_snapshot_json(&s.snapshot()),
-                    Some(gen) => render_diff_json(&s.diff(gen)),
-                };
-                (200, "OK", body)
-            }
+            Some(_) => (200, "OK", inner.screen_body(since)),
         },
         Some(Route::Events) => match &inner.notice {
             None => (
@@ -2388,5 +2484,206 @@ mod tests {
         assert!(raw.contains("\"state\":\"revoked\""), "resp={raw}");
         assert_eq!(handle.join().unwrap(), 0);
         let _ = std::fs::remove_file(&socket);
+    }
+
+    fn test_inner(tag: &str) -> Arc<Inner> {
+        let instance = InstanceId::generate();
+        Arc::new(Inner {
+            state: Mutex::new(Shared {
+                outcome: None,
+                finished_at: None,
+                revoked: false,
+            }),
+            cond: Condvar::new(),
+            evidence: Mutex::new(EvidenceWindow::new(
+                WindowConfig::default(),
+                instance.clone(),
+                SystemClock,
+            )),
+            screen: Some(Arc::new(Mutex::new(Screen::new(80, 24)))),
+            pty: Mutex::new(None),
+            notice: Some(Arc::new(NoticeStore::new(NoticeConfig::default()))),
+            guide: Mutex::new(None),
+            uat: Mutex::new(None),
+            findings: FindingStore::new(
+                std::env::temp_dir().join(format!("begira-beg047-{}-{tag}", std::process::id())),
+            ),
+            instance: instance.to_string(),
+            correlation: Mutex::new(Correlator::new()),
+            traces: Mutex::new(TraceStore::new_with_obi(
+                crate::obi::ObiConfig::default(),
+            )),
+            turn: Mutex::new(TurnManager::new(instance.to_string())),
+            process: Mutex::new(None),
+            remote: Mutex::new(crate::remote::InvitationStore::new(instance.to_string())),
+            pressure: Arc::new(PressureQueue::new()),
+            tick_wakes: AtomicUsize::new(0),
+            flush_timeouts: AtomicUsize::new(0),
+            accept_wakes: AtomicUsize::new(0),
+            continuity: Mutex::new(Continuity::default()),
+        })
+    }
+
+    /// Aplica la siguiente entrega como el consumidor real
+    /// (pantalla → ack → continuidad) y devuelve si había alguna.
+    fn apply_next(inner: &Inner) -> bool {
+        let Some(delivery) = inner.pressure.take_next(Some(Duration::from_secs(2))) else {
+            return false;
+        };
+        inner
+            .screen
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .feed_bytes(&delivery.payload);
+        assert!(inner.pressure.ack(delivery.seq), "la retirada se aplica una vez");
+        inner.note_delivery_applied();
+        true
+    }
+
+    fn json_gen(body: &str) -> u64 {
+        let patron = "\"gen\":";
+        let pos = body.find(patron).expect("gen en la marca") + patron.len();
+        let resto = &body[pos..];
+        let fin = resto.find(|c: char| !c.is_ascii_digit()).unwrap_or(resto.len());
+        resto[..fin].parse().expect("gen numérico")
+    }
+
+    #[test]
+    fn marca_no_actualizada_con_entrega_retirada_sin_aplicar() {
+        // BEG-047 AC#1: barrera controlada entre retirada y
+        // aplicación (se retiene la entrega tomada sin alimentarla).
+        // La marca no se declara actualizada hasta aplicar; la
+        // lectura limpia posterior sí, y coincide (diff vacío).
+        let inner = test_inner("barrera");
+        inner.pressure.offer(
+            SourceKind::Pty,
+            "pty-stream",
+            b"hola-047\n".to_vec(),
+            Coalesce::Append,
+        );
+        let delivery = inner
+            .pressure
+            .take_next(Some(Duration::from_secs(2)))
+            .expect("entrega retirada");
+        let body = inner.screen_body(None);
+        assert!(body.contains("\"up_to_date\":false"), "en proceso no actualizada: {body}");
+        assert!(body.contains("\"pending_apply\":1"), "una en vuelo: {body}");
+        assert!(!body.contains("hola-047"), "aún sin aplicar: {body}");
+        // Aplicar pantalla y confirmar (los avisos siguen el mismo ack).
+        inner
+            .screen
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .feed_bytes(&delivery.payload);
+        assert!(inner.pressure.ack(delivery.seq));
+        inner.note_delivery_applied();
+        let body = inner.screen_body(None);
+        assert!(body.contains("\"up_to_date\":true"), "aplicada: {body}");
+        assert!(body.contains("\"pending_apply\":0"), "sin pendientes: {body}");
+        assert!(body.contains("hola-047"), "ya incorporada: {body}");
+        let gen = json_gen(&body);
+        let diff = inner.screen_body(Some(gen));
+        assert!(diff.contains("\"snapshot_required\":false"), "limpia incremental: {diff}");
+        assert!(diff.contains("\"up_to_date\":true"), "limpia actualizada: {diff}");
+        assert!(diff.contains("\"changed\":[]"), "sin cambios tras aplicar: {diff}");
+    }
+
+    #[test]
+    fn perdida_fuerza_snapshot_hasta_recuperar_base_fiable() {
+        // BEG-047 AC#2: desbordamiento forzado con bytes perdidos.
+        // La marca refleja la continuidad rota y todo diff desde
+        // la base anterior se sirve como instantánea; solo desde
+        // una generación posterior a la pérdida el diferencial
+        // vuelve a ser incremental y declarado actualizado.
+        let inner = test_inner("perdida");
+        inner.pressure.offer(
+            SourceKind::Pty,
+            "pty-stream",
+            b"base\n".to_vec(),
+            Coalesce::Append,
+        );
+        assert!(apply_next(&inner));
+        let base_gen = inner.screen.as_ref().unwrap().lock().unwrap().gen();
+        inner.pressure.offer(
+            SourceKind::Pty,
+            "pty-stream",
+            b"parcial\n".to_vec(),
+            Coalesce::Append,
+        );
+        for i in 0..crate::pressure::MAX_PENDING {
+            inner.pressure.offer(
+                SourceKind::Traces,
+                &format!("relleno-{i}"),
+                b"r".to_vec(),
+                Coalesce::Replace,
+            );
+        }
+        assert_eq!(
+            inner.pressure.offer(
+                SourceKind::Traces,
+                "perdido",
+                b"PERDIDO".to_vec(),
+                Coalesce::Replace,
+            ),
+            crate::pressure::OfferOutcome::DroppedOverflow,
+            "productor no frenado: descarte contado"
+        );
+        // Pérdida aún sin reflejar en pantalla aplicada.
+        let body = inner.screen_body(Some(base_gen));
+        assert!(body.contains("\"continuity_broken\":true"), "sin reflejar: {body}");
+        assert!(body.contains("\"up_to_date\":false"), "sin reflejar: {body}");
+        assert!(body.contains("\"snapshot_required\":true"), "exige base: {body}");
+        // Se aplica lo que queda; la pérdida queda reflejada.
+        assert!(apply_next(&inner));
+        let body = inner.screen_body(Some(base_gen));
+        assert!(body.contains("\"continuity_broken\":true"), "rota: {body}");
+        assert!(body.contains("\"snapshot_required\":true"), "base vieja no sirve: {body}");
+        assert!(body.contains("parcial"), "instantánea completa: {body}");
+        while apply_next(&inner) {}
+        let gen = inner.screen.as_ref().unwrap().lock().unwrap().gen();
+        let body = inner.screen_body(Some(base_gen));
+        assert!(body.contains("\"snapshot_required\":true"), "la base vieja nunca se recupera por diff: {body}");
+        let body = inner.screen_body(Some(gen));
+        assert!(body.contains("\"snapshot_required\":false"), "base fiable: {body}");
+        assert!(body.contains("\"continuity_broken\":false"), "recuperada: {body}");
+        assert!(body.contains("\"up_to_date\":true"), "al día: {body}");
+        assert!(body.contains("\"pending_apply\":0"), "sin pendientes: {body}");
+    }
+
+    #[test]
+    fn pausa_deja_cobertura_explicita_en_la_marca() {
+        // BEG-047 AC#3: con la fuente pausada lo retenido es
+        // intencional (el lector no espera), pero la marca lo
+        // declara: no actualizada, con su pendiente contado, y la
+        // memoria sigue acotada en la cola. Al reanudar y aplicar,
+        // la lectura limpia vuelve a declararse actualizada.
+        let inner = test_inner("pausa");
+        inner.pressure.offer(
+            SourceKind::Pty,
+            "pty-stream",
+            b"retenido\n".to_vec(),
+            Coalesce::Append,
+        );
+        assert!(inner.pressure.pause(SourceKind::Pty));
+        assert!(
+            inner.pressure.await_drained(Duration::ZERO, SourceKind::Pty),
+            "pausada: el lector no espera (semántica BEG-031 intacta)"
+        );
+        let body = inner.screen_body(None);
+        assert!(body.contains("\"up_to_date\":false"), "pausada no actualizada: {body}");
+        assert!(body.contains("\"pending_apply\":1"), "retenida contada: {body}");
+        let snap = inner.pressure.snapshot();
+        assert!(snap.paused.contains(&SourceKind::Pty), "pausa declarada: {snap:?}");
+        assert_eq!(snap.pending, 1);
+        assert!(snap.buffered_bytes <= crate::pressure::MAX_BUFFERED_BYTES);
+        assert!(inner.pressure.resume(SourceKind::Pty));
+        assert!(apply_next(&inner));
+        let body = inner.screen_body(None);
+        assert!(body.contains("\"up_to_date\":true"), "reanudada y aplicada: {body}");
+        assert!(body.contains("retenido"), "incorporada: {body}");
     }
 }
