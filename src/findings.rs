@@ -39,6 +39,18 @@
 //! es estable dentro del directorio configurado (`--findings-dir`);
 //! mover el directorio mueve los hallazgos, y dos directorios son
 //! perfiles distintos sin mezcla.
+//!
+//! BEG-053: la confirmación queda ligada al contenido aprobado por
+//! una **revisión efímera** (huella del conjunto exacto
+//! previsualizado: paso, hechos, criterio, hipótesis, reproducción,
+//! marcas, líneas de pantalla retenidas y versiones declaradas).
+//! La previsualización emite la revisión y el guardado la exige:
+//! si cualquier parte cambia entre ambas operaciones, el guardado
+//! se rechaza y se exige una nueva aprobación — nunca se guarda en
+//! silencio un conjunto distinto del revisado. La revisión no se
+//! persiste (es efímera, por diseño): persiste el hallazgo ya
+//! guardado, con su selección y con la versión de Begira y la de
+//! la aplicación distinguidas.
 
 #![allow(dead_code)]
 
@@ -50,7 +62,10 @@ use crate::tabhost::{parse_json, Json};
 use crate::uat::{OutcomeKind, UatReport};
 
 /// Versión (build) del binario que acuña los hallazgos: la misma
-/// que imprime `begira version`.
+/// que imprime `begira version`. En los informes se emite como
+/// `begira_version` (conservando también la clave histórica
+/// `build`); la versión de la aplicación observada viaja aparte
+/// como `app_version` (BEG-053, AC#3) y nunca se confunde con esta.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 /// Esquema del informe persistido/exportado.
 pub const SCHEMA: &str = "begira.finding/1";
@@ -263,11 +278,28 @@ impl PreviewError {
 /// antes de elegir fragmentos. No incluye líneas de pantalla (solo
 /// su conteo) ni resúmenes de marcas (solo cuántas hay): el
 /// contenido candidato solo entra al guardar, y solo el elegido.
+///
+/// BEG-053: toda previsualización emite una **revisión efímera**
+/// ([`FindingPreview::revision`]): huella del conjunto exacto
+/// revisado (incluidas las líneas de pantalla retenidas y las
+/// marcas, que la huella sí cubre aunque la salida no las muestre).
+/// El guardado exige esa revisión y la contrasta con el contenido
+/// del instante de guardar; si difiere, se pide nueva aprobación.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindingPreview {
     pub step_id: String,
     pub channel: String,
     pub build: String,
+    /// Versión de Begira que acuña la previsualización (== `build`).
+    pub begira_version: String,
+    /// Versión de la aplicación observada, declarada por quien
+    /// previsualiza (`None` si no se declaró). Distinta de la
+    /// versión de Begira (BEG-053, AC#3).
+    pub app_version: Option<String>,
+    /// Revisión efímera del conjunto revisado (formato
+    /// `rev-<16 hex>`): identifica el contenido aprobado ante el
+    /// guardado sin persistir la pantalla ni la terminal.
+    pub revision: String,
     pub criterio: String,
     pub hechos: FindingFacts,
     pub hipotesis_pendientes: Vec<String>,
@@ -295,11 +327,18 @@ impl FindingPreview {
     }
 
     pub fn to_json(&self) -> String {
+        let app_version = match &self.app_version {
+            Some(v) => json_string(v),
+            None => "null".to_string(),
+        };
         format!(
-            "{{\"step_id\":{},\"channel\":{},\"build\":{},\"criterio\":{},\"hechos\":{},\"hipotesis_pendientes\":{},\"reproduccion\":{},\"journey\":{},\"silent\":{},\"marcas_disponibles\":{},\"lineas_pantalla_disponibles\":{},\"fragmentos_disponibles\":{},\"guardado\":\"requiere_eleccion_explicita\"}}",
+            "{{\"step_id\":{},\"channel\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"revision\":{},\"criterio\":{},\"hechos\":{},\"hipotesis_pendientes\":{},\"reproduccion\":{},\"journey\":{},\"silent\":{},\"marcas_disponibles\":{},\"lineas_pantalla_disponibles\":{},\"fragmentos_disponibles\":{},\"guardado\":\"requiere_eleccion_explicita\"}}",
             json_string(&self.step_id),
             json_string(&self.channel),
             json_string(&self.build),
+            json_string(&self.begira_version),
+            app_version,
+            json_string(&self.revision),
             json_string(&self.criterio),
             self.hechos.to_json(),
             strings_json(&self.hipotesis_pendientes),
@@ -353,16 +392,53 @@ fn reproduction_steps(report: &UatReport, step_id: &str) -> Vec<String> {
     ]
 }
 
+/// Huella FNV-1a de 64 bits del conjunto revisado (BEG-053): sin
+/// dependencias y determinista en todo proceso (la misma entrada
+/// produce la misma revisión tras reiniciar). No es un secreto ni
+/// sustituye a la autorización local del socket: solo liga la
+/// confirmación al contenido aprobado.
+fn revision_fingerprint(parts: &[String]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for part in parts {
+        // Prefijo de longitud: ningún desplazamiento ambiguo entre
+        // campos puede producir la misma secuencia canónica.
+        mix(format!("{}:", part.len()).as_bytes());
+        mix(part.as_bytes());
+        mix(&[0x1f]);
+    }
+    format!("rev-{hash:016x}")
+}
+
+/// ¿Tiene forma de revisión emitida por [`build_preview`]
+/// (`rev-` + 16 hexadecimales minúsculas)?.
+pub fn valid_revision_format(revision: &str) -> bool {
+    revision.len() == 20
+        && revision.starts_with("rev-")
+        && revision[4..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
 /// Construye la previsualización de un paso del informe. Sin `step`
 /// explícito: el primer paso que no es éxito (fallo o sin evidencia),
-/// o el primero del caso si todos acreditan. `mark_count` y
-/// `pantalla_lineas` son conteos del instante (sin contenido).
+/// o el primero del caso si todos acreditan. `marks` y
+/// `pantalla_lines` son el conjunto del instante: solo sus conteos
+/// salen en la previsualización, pero la revisión efímera (BEG-053)
+/// huella su contenido completo (pantalla ya recortada como al
+/// guardar) para que el guardado identifique el mismo conjunto.
 pub fn build_preview(
     report: &UatReport,
     step: Option<&str>,
     build: &str,
-    mark_count: usize,
-    pantalla_lineas: usize,
+    app_version: Option<&str>,
+    marks: &[MarkSummary],
+    pantalla_lines: &[String],
 ) -> Result<FindingPreview, PreviewError> {
     let case_step = match step {
         Some(id) => report
@@ -407,18 +483,45 @@ pub fn build_preview(
         blocked_help_requests: report.blocked_help_requests,
         minimum_evidence_met: report.minimum_evidence_met,
     };
+    let hipotesis_pendientes = pending_hypotheses(outcome.outcome, &outcome.reason);
+    let reproduccion = reproduction_steps(report, step_id);
+    let (kept_pantalla, _) = capture_pantalla(pantalla_lines);
+    let mut canonical: Vec<String> = vec![
+        step_id.to_string(),
+        hechos.channel.clone(),
+        build.to_string(),
+        app_version.unwrap_or("").to_string(),
+        case_step.condition.clone(),
+        hechos.to_json(),
+        hipotesis_pendientes.join("\u{1e}"),
+        reproduccion.join("\u{1e}"),
+        report.case.journey.clone(),
+        report.case.silent.to_string(),
+    ];
+    canonical.push(
+        marks
+            .iter()
+            .map(|m| m.to_json())
+            .collect::<Vec<_>>()
+            .join("\u{1e}"),
+    );
+    canonical.push(kept_pantalla.len().to_string());
+    canonical.extend(kept_pantalla.iter().cloned());
     Ok(FindingPreview {
         step_id: step_id.to_string(),
         channel: hechos.channel.clone(),
         build: build.to_string(),
+        begira_version: build.to_string(),
+        app_version: app_version.map(str::to_string),
+        revision: revision_fingerprint(&canonical),
         criterio: case_step.condition.clone(),
-        hipotesis_pendientes: pending_hypotheses(outcome.outcome, &outcome.reason),
-        reproduccion: reproduction_steps(report, step_id),
+        hechos,
+        hipotesis_pendientes,
+        reproduccion,
         journey: report.case.journey.clone(),
         silent: report.case.silent,
-        hechos,
-        mark_count,
-        pantalla_lineas,
+        mark_count: marks.len(),
+        pantalla_lineas: pantalla_lines.len(),
     })
 }
 
@@ -505,6 +608,10 @@ fn capture_pantalla(lines: &[String]) -> (Vec<String>, bool) {
 pub struct SavedFinding {
     pub id: String,
     pub build: String,
+    /// Versión de la aplicación observada declarada al aprobar
+    /// (`None` si no se declaró); distinta de `build`, que es la
+    /// versión de Begira (BEG-053, AC#3).
+    pub app_version: Option<String>,
     pub created_at_ms: u64,
     pub instance: String,
     pub journey: String,
@@ -563,6 +670,7 @@ pub fn assemble_finding(
     Ok(SavedFinding {
         id: generate_finding_id(),
         build: preview.build.clone(),
+        app_version: preview.app_version.clone(),
         created_at_ms,
         instance: instance.to_string(),
         journey: preview.journey.clone(),
@@ -634,11 +742,17 @@ impl SavedFinding {
             ),
             None => "null".to_string(),
         };
+        let app_version = match &self.app_version {
+            Some(v) => json_string(v),
+            None => "null".to_string(),
+        };
         format!(
-            "{{\"schema\":{},\"id\":{},\"build\":{},\"created_at_ms\":{},\"instance\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"silent\":{},\"mark_ids\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"pantalla_lineas_no_guardadas\":{},\"criterio\":{},\"hechos\":{},\"hipotesis\":{},\"reproduccion\":{},\"marcas\":{},\"pantalla\":{},\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}",
+            "{{\"schema\":{},\"id\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"created_at_ms\":{},\"instance\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"silent\":{},\"mark_ids\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"pantalla_lineas_no_guardadas\":{},\"criterio\":{},\"hechos\":{},\"hipotesis\":{},\"reproduccion\":{},\"marcas\":{},\"pantalla\":{},\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}",
             json_string(SCHEMA),
             json_string(&self.id),
             json_string(&self.build),
+            json_string(&self.build),
+            app_version,
             self.created_at_ms,
             json_string(&self.instance),
             json_string(&self.journey),
@@ -661,10 +775,16 @@ impl SavedFinding {
     /// Resumen para listados: identidad y metadatos de fragmentos,
     /// nunca contenido (ni siquiera el autorizado).
     pub fn summary_json(&self) -> String {
+        let app_version = match &self.app_version {
+            Some(v) => json_string(v),
+            None => "null".to_string(),
+        };
         format!(
-            "{{\"id\":{},\"build\":{},\"created_at_ms\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"authorized_fragments\":{},\"con_pantalla_autorizada\":{}}}",
+            "{{\"id\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"created_at_ms\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"authorized_fragments\":{},\"con_pantalla_autorizada\":{}}}",
             json_string(&self.id),
             json_string(&self.build),
+            json_string(&self.build),
+            app_version,
             self.created_at_ms,
             json_string(&self.journey),
             json_string(&self.step_id),
@@ -687,7 +807,11 @@ impl SavedFinding {
         };
         let mut out = String::new();
         out.push_str(&format!("# Hallazgo {}\n\n", self.id));
-        out.push_str(&format!("- Build: {}\n", self.build));
+        out.push_str(&format!("- Versión de Begira: {}\n", self.build));
+        match &self.app_version {
+            Some(v) => out.push_str(&format!("- Versión de la aplicación: {v}\n")),
+            None => out.push_str("- Versión de la aplicación: sin declarar\n"),
+        }
         out.push_str(&format!("- Caso: {}\n", self.journey));
         out.push_str(&format!("- Paso: {}\n", self.step_id));
         out.push_str(&format!("- Canal: {}\n", self.channel));
@@ -812,6 +936,10 @@ impl SavedFinding {
         Ok(SavedFinding {
             id,
             build: jstr(obj, "build").ok_or(FindingError::Corrupt)?,
+            // BEG-053: los ficheros anteriores a la distinción de
+            // versiones no traen `app_version` y cargan como «sin
+            // declarar», nunca como corruptos.
+            app_version: jopt_str(obj, "app_version")?,
             created_at_ms: ju64(obj, "created_at_ms").ok_or(FindingError::Corrupt)?,
             instance: jstr(obj, "instance").ok_or(FindingError::Corrupt)?,
             journey: jstr(obj, "journey").ok_or(FindingError::Corrupt)?,
@@ -1181,7 +1309,7 @@ mod tests {
 
     #[test]
     fn preview_shows_step_channel_build_criterion_facts_hypotheses_reproduction() {
-        let p = build_preview(&report(), Some("confirm-folder"), BUILD, 1, 3).unwrap();
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, None, &marks(), &screen_lines()).unwrap();
         let json = p.to_json();
         assert!(json.contains("\"step_id\":\"confirm-folder\""), "{json}");
         assert!(json.contains("\"channel\":\"operator\""), "{json}");
@@ -1202,11 +1330,11 @@ mod tests {
         assert!(!json.contains(SENTINEL), "la preview no filtra pantalla: {json}");
         // Paso desconocido: error declarado.
         assert_eq!(
-            build_preview(&report(), Some("no-existe"), BUILD, 0, 0).unwrap_err(),
+            build_preview(&report(), Some("no-existe"), BUILD, None, &[], &[]).unwrap_err(),
             PreviewError::UnknownStep
         );
         // Sin paso: el primero que no es éxito.
-        let auto = build_preview(&report(), None, BUILD, 0, 0).unwrap();
+        let auto = build_preview(&report(), None, BUILD, None, &[], &[]).unwrap();
         assert_eq!(auto.step_id, "confirm-folder");
     }
 
@@ -1223,7 +1351,7 @@ mod tests {
         assert!(parse_fragment_list("").is_err(), "sin elección = error");
         assert!(parse_fragment_list("hechos,otra-cosa").is_err());
         assert!(parse_fragment_list("pantalla ").is_err(), "sin espacios tolerados");
-        let p = build_preview(&report(), None, BUILD, 0, 0).unwrap();
+        let p = build_preview(&report(), None, BUILD, None, &[], &[]).unwrap();
         assert_eq!(
             assemble_finding(&p, &[], "inst-1", &marks(), &screen_lines(), 1).unwrap_err(),
             FindingError::EmptySelection,
@@ -1233,7 +1361,7 @@ mod tests {
 
     #[test]
     fn unauthorized_sentinel_never_reaches_exports_list_or_disk() {
-        let p = build_preview(&report(), Some("confirm-folder"), BUILD, 1, 3).unwrap();
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, None, &marks(), &screen_lines()).unwrap();
         let auth = select(&[Fragment::Hechos, Fragment::Hipotesis, Fragment::Reproduccion, Fragment::Marcas]);
         let f = assemble_finding(&p, &auth, "inst-1", &marks(), &screen_lines(), 1_700_000_000_000).unwrap();
         let json = f.to_json();
@@ -1270,7 +1398,7 @@ mod tests {
 
     #[test]
     fn authorized_pantalla_is_stored_and_marked_as_authorized_content() {
-        let p = build_preview(&report(), Some("confirm-folder"), BUILD, 1, 3).unwrap();
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, None, &marks(), &screen_lines()).unwrap();
         let auth = select(&[Fragment::Hechos, Fragment::Pantalla, Fragment::Criterio]);
         let f = assemble_finding(&p, &auth, "inst-1", &marks(), &screen_lines(), 42).unwrap();
         let json = f.to_json();
@@ -1295,7 +1423,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("begira-findings-del-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = FindingStore::new(&dir);
-        let p = build_preview(&report(), Some("confirm-folder"), BUILD, 0, 3).unwrap();
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, None, &[], &screen_lines()).unwrap();
         let a = assemble_finding(&p, &[Fragment::Hechos], "inst-1", &[], &screen_lines(), 100).unwrap();
         let b = assemble_finding(&p, &[Fragment::Pantalla], "inst-1", &[], &screen_lines(), 200).unwrap();
         store.save(&a).unwrap();
@@ -1320,6 +1448,120 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(corrupt, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revision_binds_screen_marks_and_declared_versions() {
+        // BEG-053 AC#1/#2: la misma entrada produce la misma
+        // revisión (determinista entre procesos); cualquier cambio
+        // del conjunto revisado —pantalla, marcas o versión
+        // declarada— produce otra, y el guardado la contrasta.
+        let p1 = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        assert!(valid_revision_format(&p1.revision), "{}", p1.revision);
+        assert!(!valid_revision_format("rev-XYZ"));
+        assert!(!valid_revision_format(""));
+        let again = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        assert_eq!(again.revision, p1.revision, "misma entrada, misma revisión");
+        // La pantalla cambia entre preview y guardado (TOCTOU).
+        let changed_screen = vec![
+            "salida normal del comando".to_string(),
+            "otra pantalla posterior".to_string(),
+        ];
+        let p_screen = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &marks(),
+            &changed_screen,
+        )
+        .unwrap();
+        assert_ne!(p_screen.revision, p1.revision, "pantalla distinta, revisión distinta");
+        // Una marca nueva también cambia el conjunto.
+        let mut more_marks = marks();
+        more_marks.push(MarkSummary {
+            mark_id: 8,
+            frozen_at_ms: 999,
+            fact_count: 1,
+            dropped_facts: 0,
+            complete: true,
+        });
+        let p_marks = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &more_marks,
+            &screen_lines(),
+        )
+        .unwrap();
+        assert_ne!(p_marks.revision, p1.revision, "marcas distintas, revisión distinta");
+        // Y la versión declarada de la aplicación forma parte de lo aprobado.
+        let p_noapp = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            None,
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        assert_ne!(p_noapp.revision, p1.revision);
+        let json = p1.to_json();
+        assert!(json.contains(&format!("\"revision\":\"{}\"", p1.revision)), "{json}");
+        assert!(json.contains(&format!("\"begira_version\":\"{BUILD}\"")), "{json}");
+        assert!(json.contains("\"app_version\":\"demo-app-2.3.4\""), "{json}");
+        assert!(!json.contains(SENTINEL), "la revisión no filtra pantalla: {json}");
+    }
+
+    #[test]
+    fn report_distinguishes_versions_and_roundtrips_selection() {
+        // BEG-053 AC#3: JSON y Markdown distinguen la versión de
+        // Begira de la de la aplicación, y la selección autorizada
+        // se conserva intacta tras persistir y recargar (reinicio).
+        let p = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        let auth = select(&[Fragment::Hechos, Fragment::Pantalla]);
+        let f = assemble_finding(&p, &auth, "inst-1", &marks(), &screen_lines(), 42).unwrap();
+        let json = f.to_json();
+        assert!(json.contains(&format!("\"begira_version\":\"{BUILD}\"")), "{json}");
+        assert!(json.contains("\"app_version\":\"demo-app-2.3.4\""), "{json}");
+        let md = f.to_markdown();
+        assert!(md.contains(&format!("Versión de Begira: {BUILD}")), "{md}");
+        assert!(md.contains("Versión de la aplicación: demo-app-2.3.4"), "{md}");
+        let loaded = SavedFinding::from_json(&json).unwrap();
+        assert_eq!(loaded, f, "ida y vuelta tras reinicio conserva la selección");
+        assert_eq!(loaded.app_version.as_deref(), Some("demo-app-2.3.4"));
+        assert_eq!(loaded.authorized_fragments, auth);
+        // Un fichero anterior a BEG-053 (sin `app_version`) carga
+        // como «sin declarar», nunca como corrupto.
+        let legacy = json.replace("\"app_version\":\"demo-app-2.3.4\",", "");
+        let old = SavedFinding::from_json(&legacy).unwrap();
+        assert_eq!(old.app_version, None);
+        assert!(old.to_markdown().contains("Versión de la aplicación: sin declarar"));
     }
 
     #[test]
