@@ -12,13 +12,15 @@
 //! evidence, discard, screen, resize, events, guide, shoulder, tab-host (BEG-007,
 //! anfitrión Native Messaging), ext-producer (BEG-015, productor externo
 //! de hechos de dominio), mcp (BEG-020, servidor MCP de solo lectura
-//! por stdio para un agente externo), help, version.
+//! por stdio para un agente externo), mcp-query (BEG-021, cliente MCP
+//! de un recurso externo autorizado), help, version.
 
 mod client;
 mod correlation;
 mod evidence;
 mod guide;
 mod mcp;
+mod mcpclient;
 mod notice;
 mod protocol;
 mod pty;
@@ -72,6 +74,9 @@ fn main() {
         // BEG-020: servidor MCP de solo lectura por stdio, ligado a
         // un único socket fijado al arrancar (`--socket` obligatorio).
         Some("mcp") => cmd_mcp(&args[1..]),
+        // BEG-021: cliente MCP de solo lectura frente a un servidor
+        // externo elegido explícitamente (comando tras `--`).
+        Some("mcp-query") => cmd_mcp_query(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -180,6 +185,21 @@ fn print_help() {
          \x20                                Sin verbos de actuación; el texto de la
          \x20                                aplicación es solo un dato. Lo lanza el
          \x20                                cliente MCP del agente (stdio), no a mano.
+         \n\
+         begira mcp-query --socket RUTA --server-id ID --expect-name NOMBRE\n\
+         \x20                                --expect-version VER --resource URI\n\
+         \x20                                --instance I --object O --operation OP\n\
+         \x20                                [--timeout-ms N] -- <comando servidor> [...]\n\
+         \x20                                Cliente MCP de solo lectura (BEG-021,\n\
+         \x20                                protocolo 2025-06-18): lee UN recurso\n\
+         \x20                                (resources/read) del servidor externo\n\
+         \x20                                elegido y declarado tras --; si instancia,\n\
+         \x20                                objeto y operación verifican, el hecho\n\
+         \x20                                filtrado (campos autorizados) entra en la\n\
+         \x20                                sesión con su procedencia. Sin asociar o\n\
+         \x20                                servidor caído: hecho declarado, salida 1,\n\
+         \x20                                sesión intacta. Begira nunca se conecta a\n\
+         \x20                                sí misma ni pide catálogos ajenos.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
@@ -425,6 +445,138 @@ fn cmd_mcp(args: &[String]) -> i32 {
             eprintln!("begira mcp: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)");
             2
         }
+    }
+}
+
+/// `begira mcp-query` (BEG-021): consulta **un** recurso MCP de un
+/// servidor externo elegido por la persona y, solo si instancia,
+/// objeto y operación verifican, reenvía el hecho a la sesión
+/// (`POST /domain/facts`, BEG-015) imprimiendo el resultado filtrado
+/// con su procedencia. Salida 0 solo si asoció y reenvió; 1 si el
+/// resultado quedó sin asociar o el servidor falló (hecho declarado
+/// en stdout, sesión intacta); 2 uso incorrecto.
+fn cmd_mcp_query(args: &[String]) -> i32 {
+    let usage = "uso: begira mcp-query --socket RUTA --server-id ID --expect-name NOMBRE \
+                 --expect-version VER --resource URI --instance I --object O --operation OP \
+                 [--timeout-ms N] -- <comando del servidor> [argumentos...]";
+    let mut socket: Option<PathBuf> = None;
+    let mut server_id: Option<String> = None;
+    let mut expect_name: Option<String> = None;
+    let mut expect_version: Option<String> = None;
+    let mut resource: Option<String> = None;
+    let mut instance_raw: Option<String> = None;
+    let mut object: Option<String> = None;
+    let mut operation_raw: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut command: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                command = args[i + 1..].to_vec();
+                break;
+            }
+            "--socket" | "--server-id" | "--expect-name" | "--expect-version" | "--resource"
+            | "--instance" | "--object" | "--operation" | "--timeout-ms" => {
+                let flag = args[i].clone();
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("begira mcp-query: {flag} necesita un valor\n{usage}");
+                    return 2;
+                };
+                match flag.as_str() {
+                    "--socket" => socket = Some(PathBuf::from(v)),
+                    "--server-id" => server_id = Some(v.clone()),
+                    "--expect-name" => expect_name = Some(v.clone()),
+                    "--expect-version" => expect_version = Some(v.clone()),
+                    "--resource" => resource = Some(v.clone()),
+                    "--instance" => instance_raw = Some(v.clone()),
+                    "--object" => object = Some(v.clone()),
+                    "--operation" => operation_raw = Some(v.clone()),
+                    "--timeout-ms" => match v.parse::<u64>() {
+                        Ok(n) if n >= 1 => timeout_ms = Some(n),
+                        _ => {
+                            eprintln!("begira mcp-query: --timeout-ms inválido: {v}\n{usage}");
+                            return 2;
+                        }
+                    },
+                    _ => unreachable!("flag ya clasificado"),
+                }
+            }
+            other => {
+                eprintln!("begira mcp-query: argumento no reconocido: {other}\n{usage}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let (Some(socket), Some(server_id), Some(expect_name), Some(expect_version), Some(resource), Some(instance_raw), Some(object), Some(operation_raw)) =
+        (socket, server_id, expect_name, expect_version, resource, instance_raw, object, operation_raw)
+    else {
+        eprintln!("begira mcp-query: faltan opciones obligatorias\n{usage}");
+        return 2;
+    };
+    if command.is_empty() {
+        eprintln!("begira mcp-query: falta el comando del servidor tras `--`\n{usage}");
+        return 2;
+    }
+    if !mcpclient::valid_id(&server_id) || !mcpclient::valid_id(&object) {
+        eprintln!(
+            "begira mcp-query: --server-id/--object deben ser [A-Za-z0-9._-] de 1 a 64 caracteres\n{usage}"
+        );
+        return 2;
+    }
+    let instance = match evidence::InstanceId::new(&instance_raw) {
+        Ok(v) if mcpclient::valid_id(&instance_raw) => v,
+        _ => {
+            eprintln!("begira mcp-query: --instance inválido: {instance_raw}\n{usage}");
+            return 2;
+        }
+    };
+    let operation = match correlation::OperationId::new(&operation_raw) {
+        Ok(v) if mcpclient::valid_id(&operation_raw) => v,
+        _ => {
+            eprintln!("begira mcp-query: --operation inválido: {operation_raw}\n{usage}");
+            return 2;
+        }
+    };
+    let decls = vec![mcpclient::ServerDecl {
+        id: server_id.clone(),
+        command,
+        expected_name: expect_name,
+        expected_version: expect_version,
+    }];
+    let selection = mcpclient::Selection {
+        server_id,
+        resource_uri: resource,
+        instance,
+        object,
+        operation,
+    };
+    let timeout = std::time::Duration::from_millis(
+        timeout_ms.unwrap_or(mcpclient::DEFAULT_TIMEOUT_MS),
+    );
+    let outcome = mcpclient::query_with_timeout(&decls, &selection, timeout);
+    let forwarded = match outcome.kind() {
+        Some(kind) => {
+            let target = format!(
+                "/domain/facts?instance={}&operation={}&kind={}",
+                selection.instance.as_str(),
+                selection.operation.as_str(),
+                kind.as_str()
+            );
+            match client::request(&socket, "POST", &target) {
+                Ok(resp) if resp.status == 200 => Some(true),
+                _ => Some(false),
+            }
+        }
+        None => None,
+    };
+    println!("{}", outcome.to_json(forwarded));
+    if outcome.is_associated() && forwarded == Some(true) {
+        0
+    } else {
+        1
     }
 }
 

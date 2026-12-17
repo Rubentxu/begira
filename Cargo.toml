@@ -2,7 +2,7 @@
 name = "begira"
 version = "0.1.0"
 edition = "2021"
-description = "Compartir la espera y la pantalla de un comando local por socket Unix (BEG-001, BEG-002), avisar del fin de comando en sesión interactiva (BEG-003), guiar un diagnóstico de un paso cada vez en el supervisor (BEG-004), ventana de evidencia en memoria (BEG-005) consumo en lectura de una sesión de Shoulder ya compartida (BEG-006), compartir la pestaña elegida del navegador en lectura (BEG-007) y servidor MCP de solo lectura por stdio para un agente externo (BEG-020)"
+description = "Compartir la espera y la pantalla de un comando local por socket Unix (BEG-001, BEG-002), avisar del fin de comando en sesión interactiva (BEG-003), guiar un diagnóstico de un paso cada vez en el supervisor (BEG-004), ventana de evidencia en memoria (BEG-005) consumo en lectura de una sesión de Shoulder ya compartida (BEG-006), compartir la pestaña elegida del navegador en lectura (BEG-007), servidor MCP de solo lectura por stdio para un agente externo (BEG-020) y cliente MCP de un recurso externo autorizado con procedencia verificable (BEG-021)"
 license = "MIT"
 
 [[bin]]
