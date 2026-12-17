@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BEG-011 · Formulario corregido (ensayo)</title>
+</head>
+<body>
+  <h1>Ensayo BEG-011 — formulario corregido</h1>
+  <p>Versión de ensayo: <strong id="version-pagina">formulario-corregido-v1</strong>.
+     Copia corregida del ensayo bloqueado: el botón «Exportar PNG»
+     está <strong>en el orden de tabulación</strong>, tras el campo
+     Nombre, y el teclado puede enfocarlo y activarlo.</p>
+  <p>Superficie WebMCP: <strong id="superficie">comprobando…</strong>;
+     herramienta anunciada: <strong id="anunciada">no</strong>;
+     ejecuciones de la herramienta: <strong id="ejecuciones">0</strong>
+     (anunciar jamás debe mover este contador).</p>
+
+  <form id="formulario-ensayo">
+    <label>Nombre <input id="nombre" name="nombre" type="text"></label>
+    <!-- Copia corregida: sin tabindex=-1, el botón participa en
+         el orden de tabulación natural tras el campo Nombre. -->
+    <button id="exportar-png" type="button">Exportar PNG</button>
+    <button id="limpiar" type="button">Limpiar</button>
+  </form>
+
+  <p>Estado: <strong id="estado">Sin exportar</strong></p>
+  <p>Exportaciones — ratón: <strong id="contador-raton">0</strong>,
+     teclado: <strong id="contador-teclado">0</strong>,
+     agente: <strong id="contador-agente">0</strong></p>
+
+  <script>
+    // Contadores de la propia página: la evidencia de cada canal
+    // es este número mirando a su sitio, por separado.
+    window.__begiraChannelEnsayo = {
+      version: "formulario-corregido-v1",
+      canalActivo: null,
+      counts: { raton: 0, teclado: 0, agente: 0, desconocido: 0 },
+      herramienta: { registrada: false, nombre: null, ejecuciones: 0 },
+      executeTool: null,
+    };
+    var ensayo = window.__begiraChannelEnsayo;
+    var estadoEl = document.getElementById("estado");
+    var superficieEl = document.getElementById("superficie");
+    var anunciadaEl = document.getElementById("anunciada");
+    var ejecucionesEl = document.getElementById("ejecuciones");
+
+    function pintar() {
+      document.getElementById("contador-raton").textContent = String(ensayo.counts.raton);
+      document.getElementById("contador-teclado").textContent = String(ensayo.counts.teclado);
+      document.getElementById("contador-agente").textContent = String(ensayo.counts.agente);
+      anunciadaEl.textContent = ensayo.herramienta.registrada ? "sí (" + ensayo.herramienta.nombre + ")" : "no";
+      ejecucionesEl.textContent = String(ensayo.herramienta.ejecuciones);
+    }
+
+    function exportar(via) {
+      var canal = via || ensayo.canalActivo || "desconocido";
+      if (!Object.prototype.hasOwnProperty.call(ensayo.counts, canal)) canal = "desconocido";
+      ensayo.counts[canal] += 1;
+      var total = ensayo.counts.raton + ensayo.counts.teclado + ensayo.counts.agente;
+      estadoEl.textContent = "Exportado PNG vía " + canal + " (total=" + total + ")";
+      pintar();
+    }
+
+    document.getElementById("exportar-png").addEventListener("click", function () {
+      exportar(null);
+    });
+    document.getElementById("limpiar").addEventListener("click", function () {
+      document.getElementById("nombre").value = "";
+    });
+
+    // Herramienta WebMCP imperativa exportar_png: registrarla la
+    // anuncia en el catálogo; solo invocarla la ejecuta (y el
+    // contador lo prueba). Sin superficie, la página lo declara
+    // y no anuncia nada.
+    var mc = document.modelContext || null;
+    superficieEl.textContent = mc ? "document.modelContext" : "sin superficie WebMCP";
+
+    async function ejecutarHerramienta() {
+      ensayo.herramienta.ejecuciones += 1;
+      exportar("agente");
+      return { ok: true };
+    }
+
+    async function registrar() {
+      if (!mc || typeof mc.registerTool !== "function") return false;
+      var ctrl = new AbortController();
+      await mc.registerTool(
+        {
+          name: "exportar_png",
+          description: "Exporta el formulario a PNG (ensayo BEG-011)",
+          inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: false },
+          execute: ejecutarHerramienta,
+        },
+        { signal: ctrl.signal },
+      );
+      ensayo.herramienta.registrada = true;
+      ensayo.herramienta.nombre = "exportar_png";
+      ensayo.executeTool = function () { return ejecutarHerramienta({}); };
+      pintar();
+      return true;
+    }
+    registrar().catch(function () { /* sin superficie: declarada arriba */ });
+    pintar();
+  </script>
+</body>
+</html>
