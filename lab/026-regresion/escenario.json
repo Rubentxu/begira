@@ -1,0 +1,14 @@
+{
+  "schema": "begira.escenario-regresion/1",
+  "nota": "Escenario de prueba aprobado por separado del hallazgo (BEG-058): el ejecutor lo consume junto a la exportación real sin escribir nada dentro del JSON del hallazgo. La revisión efímera de la preview (BEG-053) no persiste en la exportación; el vínculo es identidad + canal.",
+  "vinculo": {
+    "hallazgo_id": "finding-2632576-1797551696863196554-0",
+    "canal": "teclado"
+  },
+  "pagina_defectuosa": "tests/pages/channel-form-bloqueado.html",
+  "pagina_corregida": "tests/pages/channel-form-corregido.html",
+  "control": "exportar-png",
+  "campo_inicial": "nombre",
+  "max_tab": 8,
+  "aserto": "contador-teclado==1 y estado contiene «vía teclado»"
+}
