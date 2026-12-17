@@ -1,0 +1,18 @@
+[package]
+name = "begira-sonda-demo"
+version = "0.1.0"
+edition = "2021"
+description = "BEG-032: sonda de geometría en una app Rust/WASM propia (mini-motor de medida + productor de eventos con contrato versionado); demostración, fuera del núcleo de Begira"
+license = "MIT"
+
+[lib]
+name = "begira_sonda_demo"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "sonda-matrix"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
