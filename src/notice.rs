@@ -343,6 +343,24 @@ impl Tracker {
         self.closed
     }
 
+    /// Eventos expulsados del retenido por falta de hueco
+    /// (BEG-031: el resumen de presión los declara agregados).
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
+    /// Instante (reloj del sistema, ms) en el que el silencio ya
+    /// sería indicio, si hay ciclo abierto con actividad; `None`
+    /// en caso contrario (sin ciclo el silencio no dice nada). Lo
+    /// usa el hilo de silencio para dormir sin temporizador en
+    /// reposo en vez de despertar cada 50 ms para nada (BEG-031).
+    pub fn silence_deadline_ms(&self) -> Option<u64> {
+        if self.closed || self.current.is_none() || !self.has_activity {
+            return None;
+        }
+        Some(self.last_activity_ms.saturating_add(self.config.silence_ms))
+    }
+
     /// La sesión no producirá más eventos (fin o revocación): las
     /// esperas en curso despiertan con lo retenido hasta aquí.
     pub fn mark_closed(&mut self) {
@@ -769,18 +787,69 @@ impl NoticeStore {
 
     /// Alimenta un trozo de salida y despierta a los que esperan.
     /// Devuelve los eventos nuevos (para el registro de evidencia).
+    /// El aviso es incondicional (BEG-031): cada trozo mueve el
+    /// plazo de silencio que `await_silence_tick` está esperando;
+    /// quien espera eventos se despierta, reevalúa y vuelve a
+    /// dormir si aún no hay nada.
     pub fn feed(&self, bytes: &[u8]) -> Vec<NoticeEvent> {
         let emitted = {
             let mut t = self.tracker.lock().unwrap();
             t.feed_bytes(bytes, self.now_ms())
         };
-        if !emitted.is_empty() {
-            self.cond.notify_all();
-        }
+        self.cond.notify_all();
         emitted
     }
 
-    /// Tick del silencio con el reloj del sistema.
+    /// Eventos expulsados del retenido por falta de hueco.
+    pub fn dropped_events(&self) -> u64 {
+        self.tracker.lock().unwrap().dropped_events()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_closed(&self) -> bool {
+        self.tracker.lock().unwrap().is_closed()
+    }
+
+    /// Bloquea hasta que el silencio venza de verdad (o la fuente
+    /// se cierre) y entonces hace el tick una vez. Sin ciclo con
+    /// actividad duerme en el `Condvar` sin plazo: cero
+    /// despertares en reposo, en vez del sondeo periódico de
+    /// 50 ms (BEG-031). Devuelve los eventos del tick hecho, o
+    /// `None` solo al cerrarse la fuente (el hilo del supervisor
+    /// anota entonces cada emisión en la evidencia).
+    pub fn await_silence_tick(&self) -> Option<Vec<NoticeEvent>> {
+        let mut t = self.tracker.lock().unwrap();
+        loop {
+            if t.is_closed() {
+                return None;
+            }
+            let now = self.now_ms();
+            match t.silence_deadline_ms() {
+                None => {
+                    t = self.cond.wait(t).unwrap();
+                }
+                Some(deadline) if now < deadline => {
+                    let remaining = Duration::from_millis(deadline - now);
+                    let (guard, _) = self.cond.wait_timeout(t, remaining).unwrap();
+                    t = guard;
+                }
+                Some(_) => {
+                    let emitted = t.tick(now);
+                    let any = !emitted.is_empty();
+                    drop(t);
+                    if any {
+                        self.cond.notify_all();
+                    }
+                    return Some(emitted);
+                }
+            }
+        }
+    }
+
+    /// Tick del silencio con el reloj del sistema. Conservado
+    /// como API manual del almacén; el supervisor usa el hilo
+    /// bloqueante `await_silence_tick` (BEG-031).
+    #[allow(dead_code)]
     pub fn tick(&self) -> Vec<NoticeEvent> {
         let emitted = {
             let mut t = self.tracker.lock().unwrap();

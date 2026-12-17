@@ -41,6 +41,7 @@ mod notice;
 mod obi;
 mod otlp;
 mod pipelinek;
+mod pressure;
 mod process;
 mod proposal;
 mod protocol;
@@ -71,7 +72,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -91,6 +92,10 @@ fn main() {
         // ámbito) con la presión PSI de su grupo, degradando
         // por campo sin permisos o sin PSI.
         Some("process") => cmd_client(&args[1..], "GET", "/process"),
+        // BEG-031: resumen local de presión (espera del origen,
+        // evaluación, herramientas y modelo separados, pérdidas
+        // declaradas) y pausa/reanudación de la fuente pty.
+        Some("pressure") => cmd_pressure(&args[1..]),
         Some("mark") => cmd_client(&args[1..], "POST", "/mark"),
         Some("evidence") => cmd_client(&args[1..], "GET", "/evidence"),
         Some("discard") => cmd_discard(&args[1..]),
@@ -190,6 +195,13 @@ fn print_help() {
          \x20                                 como presión del grupo, nunca de la orden.\n\
          \x20                                 Sin permisos o sin PSI: estado básico y\n\
          \x20                                 motivo; jamás argv ni entorno ajenos.\n\
+         begira pressure --socket RUTA      Resumen local de presión (BEG-031): espera del\n\
+         \x20                                 origen, evaluación, herramientas y modelo\n\
+         \x20                                 separados; cola acotada y coalescente,\n\
+         \x20                                 pérdidas declaradas y despertares propios.\n\
+         begira pressure pause|resume FUENTE --socket RUTA\n\
+         \x20                                 Pausa o reanuda la fuente (pty) sin reiniciar\n\
+         \x20                                 la sesión; lo retenido se consume una vez.\n\
          begira mark     --socket RUTA      Congela «aquí me he perdido»: hasta 30 s de\n\
          \x20                                 metadatos depurados en memoria (nunca en disco).\n\
          begira evidence --socket RUTA      Resume la ventana: instancia, época, hechos y pérdidas.\n\
@@ -1925,6 +1937,82 @@ fn cmd_client(args: &[String], method: &str, path: &str) -> i32 {
         }
     };
     match client::request(&socket, method, path) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira: no se pudo contactar el servidor en {}: {e}",
+                socket.display()
+            );
+            1
+        }
+    }
+}
+
+/// `begira pressure [--socket RUTA]`: resumen local de presión
+/// (BEG-031). `pause|resume <fuente>` conmuta la fuente indicada
+/// (`pty`, la única con consumidor cableado hoy) sin reiniciar
+/// la sesión.
+fn cmd_pressure(args: &[String]) -> i32 {
+    let mut socket: Option<PathBuf> = None;
+    let mut action: Option<(&'static str, &'static str)> = None;
+    let mut source: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => socket = Some(PathBuf::from(v)),
+                    None => {
+                        eprintln!("begira pressure: --socket necesita una ruta");
+                        return 2;
+                    }
+                }
+            }
+            why @ ("pause" | "resume") => {
+                action = Some((
+                    "POST",
+                    if why == "pause" {
+                        "/pressure/pause"
+                    } else {
+                        "/pressure/resume"
+                    },
+                ));
+                i += 1;
+                match args.get(i) {
+                    Some(v) if !v.starts_with("--") => source = Some(v.clone()),
+                    _ => {
+                        eprintln!("begira pressure: {why} necesita una fuente (pty)");
+                        return 2;
+                    }
+                }
+            }
+            other => {
+                eprintln!("begira pressure: argumento no reconocido: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(socket) = socket else {
+        eprintln!("begira pressure: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)");
+        return 2;
+    };
+    let (method, path) = match action {
+        None => ("GET", "/pressure".to_string()),
+        Some((m, base)) => match source {
+            Some(s) => (m, format!("{base}?source={s}")),
+            None => (m, base.to_string()),
+        },
+    };
+    match client::request(&socket, method, &path) {
         Ok(resp) => {
             println!("{}", resp.body.trim());
             if resp.status == 200 {

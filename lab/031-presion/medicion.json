@@ -1,0 +1,116 @@
+{
+  "equipo": {
+    "hostname": "bazzite-rubentxu",
+    "sistema": "Linux 7.3.6-ogc4.1.fc45.x86_64 x86_64",
+    "cpu": "Intel(R) Xeon(R) CPU E5-2682 v4 @ 2.50GHz",
+    "cores": 64
+  },
+  "binario": "/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-031/target/debug/begira",
+  "metodologia": {
+    "calentamiento_por_condicion": 20,
+    "muestras_por_condicion": 100,
+    "alternancia": "control, acompanada, control, \u2026 (muestra a muestra)",
+    "operacion": "GET /status por socket Unix (misma operaci\u00f3n b\u00e1sica en ambas)",
+    "hijo": "/bin/sh -c 'while true; do echo marca; sleep 0.05; done'",
+    "p95": "percentil 95 por rango m\u00e1s cercano"
+  },
+  "control": {
+    "p95_ms": 16.95339000070817,
+    "media_ms": 16.169611429868382,
+    "rss_kb_inicio": 13520,
+    "rss_kb_fin": 13520,
+    "cpu_pct_aprox": 1.586250316853605,
+    "bytes_respuesta": 10900,
+    "perdidas_evidencia": {
+      "dropped_facts": 0,
+      "dropped_bytes": 0,
+      "dropped_marks": 0
+    }
+  },
+  "acompanada": {
+    "p95_ms": 9.783552999579115,
+    "media_ms": 9.031410549850989,
+    "rss_kb_inicio": 16108,
+    "rss_kb_fin": 16212,
+    "cpu_pct_aprox": 1.9828128960670064,
+    "bytes_respuesta": 10900,
+    "resumen_presion": {
+      "pressure": {
+        "revision": "begira.presion/1",
+        "origin_wait": {
+          "total_ms": 2.504,
+          "max_ms": 0.079,
+          "samples": 69
+        },
+        "evaluation": {
+          "total_ms": 4.45,
+          "max_ms": 0.319,
+          "samples": 69
+        },
+        "tool_calls": {
+          "count": 0,
+          "total_ms": 0.0
+        },
+        "model": {
+          "count": 0,
+          "total_ms": 0.0,
+          "note": "sin inferencia en el proceso local; solo atribuci\u00f3n externa expl\u00edcita"
+        },
+        "queue": {
+          "pending": 0,
+          "buffered_bytes": 0,
+          "capacity": 256,
+          "max_buffered_bytes": 262144,
+          "max_pending_seen": 1,
+          "offered": 69,
+          "offered_bytes": 483,
+          "coalesced": 0,
+          "dropped_overflow": 0,
+          "dropped_bytes": 0,
+          "delivered": 69,
+          "delivered_bytes": 483,
+          "paused_sources": [],
+          "queued_sources": [
+            "pty"
+          ]
+        }
+      },
+      "dropped": {
+        "evidence_facts": 0,
+        "evidence_bytes": 0,
+        "evidence_marks": 0,
+        "notice_events": 0,
+        "domain_operations": 0,
+        "domain_facts": 0,
+        "domain_unattributed": 0,
+        "domain_violations": 0,
+        "domain_instances": 0,
+        "otlp_attributes": 0,
+        "otlp_events": 0,
+        "otlp_fields": 0
+      },
+      "tickers": [
+        {
+          "name": "notice-silence",
+          "wakes": 0,
+          "blocking": true
+        },
+        {
+          "name": "accept-loop",
+          "wakes": 142,
+          "blocking": false
+        }
+      ],
+      "flush_timeouts": 0
+    }
+  },
+  "comparacion": {
+    "delta_p95_ms": -7.1698370011290535,
+    "sobrecoste_p95_pct": -42.29146501572581,
+    "objetivo_absoluto_ms": 150.0,
+    "objetivo_sobrecoste_pct": 5.0,
+    "p95_acompanada_supera_150ms": false,
+    "sobrecoste_supera_5pct": false
+  },
+  "segundos_medicion": 2.52167010307312
+}

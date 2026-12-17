@@ -81,6 +81,22 @@
 //! al estado básico de la sesión; no se lee cmdline ni entorno
 //! de ningún proceso, esté o no en PTY.
 //!
+//! La presión de la sesión acompañada (BEG-031, `pressure.rs`)
+//! vive también aquí: la salida de la PTY se ofrece sin bloquear
+//! a una cola acotada que agrupa trozos repetidos del mismo flujo
+//! y cuenta cualquier descarte, un consumidor local la alimenta a
+//! pantalla y avisos midiendo espera del origen y evaluación por
+//! separado, y `GET /pressure` resume ambas causas (más
+//! herramientas y modelo, a cero en este proceso local), las
+//! pérdidas declaradas de cada almacén y los despertares de los
+//! temporizadores propios (silencio bloqueante sin despertares
+//! en reposo; aceptación con el sondeo de 25 ms de la base,
+//! contado). `POST /pressure/pause|resume` pausa o
+//! reanuda la fuente `pty` sin reiniciar la sesión; leer pantalla,
+//! eventos, guía, recorrido o turno espera antes a que la cola se
+//! ponga al día (salvo con la fuente pausada, donde lo retenido
+//! es intencional).
+//!
 //! El transporte remoto opcional (BEG-036, `remote.rs`) vive fuera
 //! de este proceso: aquí solo se crean, listan, revocan y validan
 //! las invitaciones de solo lectura (ligadas a instancia,
@@ -120,6 +136,7 @@ use crate::protocol::{
     render_state_json, Outcome,
     Request, Route, SessionState, REVOKED_JSON,
 };
+use crate::pressure::{Coalesce, PressureQueue, SourceKind};
 use crate::pty::PtyHandle;
 use crate::screen::{render_diff_json, render_snapshot_json, Screen};
 use crate::turn::{
@@ -219,6 +236,20 @@ struct Inner {
     /// esta instancia de sesión. En memoria, como el resto; ningún
     /// transporte sale de este proceso.
     remote: Mutex<crate::remote::InvitationStore>,
+    /// Cola de presión (BEG-031): entre la PTY y su evaluación
+    /// (pantalla + avisos). Acotada, coalescente y pausable; el
+    /// lector de la PTY nunca se bloquea en ella.
+    pressure: Arc<PressureQueue>,
+    /// Despertares del hilo bloqueante de silencio (BEG-031):
+    /// evaluaciones de tick realmente hechas, para declarar el
+    /// coste del temporizador propio en el resumen.
+    tick_wakes: AtomicUsize,
+    /// Vaciamientos de la cola que vencieron su plazo al leer
+    /// (BEG-031): la lectura siguió con el estado disponible.
+    flush_timeouts: AtomicUsize,
+    /// Vueltas del bucle principal de aceptación (BEG-031):
+    /// sondeo de 25 ms de la base, contado para declarar su coste.
+    accept_wakes: AtomicUsize,
 }
 
 impl Inner {
@@ -259,6 +290,10 @@ impl Inner {
         let mut s = self.state.lock().unwrap();
         s.outcome = Some(outcome);
         s.finished_at = Some(Instant::now());
+        // Aviso con el cerrojo aún tomado (BEG-031): quien espera
+        // en este `Condvar` no pierde el aviso entre soltar el
+        // cerrojo y despertar.
+        self.cond.notify_all();
         drop(s);
         let detail = match outcome {
             Outcome::Success => "outcome=success code=0".to_string(),
@@ -283,6 +318,8 @@ impl Inner {
     fn revoke(&self) {
         let mut s = self.state.lock().unwrap();
         s.revoked = true;
+        // Aviso con el cerrojo tomado, como en `finish` (BEG-031).
+        self.cond.notify_all();
         drop(s);
         self.record_supervisor("session_revoked", "state=revoked");
         // BEG-036: revocar la sesión también impide nuevas
@@ -636,16 +673,10 @@ impl Inner {
         }
     }
 
-    /// Tick de silencio (BEG-003) con el reloj del sistema.
-    fn notice_tick(&self) {
-        if let Some(notice) = &self.notice {
-            let emitted = notice.tick();
-            for ev in &emitted {
-                self.record_notice_event(ev);
-            }
-        }
-    }
-
+    /// Anota un aviso de fin de comando (BEG-003) en la evidencia.
+    /// El tick de silencio lo invoca el hilo dedicado que bloquea
+    /// en `NoticeStore::await_silence_tick` (BEG-031); sin ciclo
+    /// activo ese hilo no despierta nunca.
     fn record_notice_event(&self, ev: &NoticeEvent) {
         if ev.kind != EventKind::CommandFinished {
             return;
@@ -662,6 +693,127 @@ impl Inner {
         );
         let mut evidence = self.evidence.lock().unwrap();
         let _ = evidence.record(Source::Session, Actor::System, "command_finished", &detail);
+    }
+
+    /// Espera a que la cola de presión se ponga al día antes de
+    /// leer pantalla/avisos/guía/turno (BEG-031): la evaluación es
+    /// asíncrona desde la desactivación del lector de la PTY y
+    /// esta espera conserva la lectura fresca sin reacoplar el
+    /// coste de evaluar a la entrada. Con la fuente pausada no
+    /// espera (lo retenido es intencional); si vence el plazo, la
+    /// lectura sigue con lo disponible y queda contado.
+    fn flush_pressure(&self) {
+        if self.screen.is_none() {
+            return;
+        }
+        if !self
+            .pressure
+            .await_drained(Duration::from_secs(2), SourceKind::Pty)
+        {
+            self.flush_timeouts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// `GET /pressure` (BEG-031): el resumen local separa espera
+    /// del origen, evaluación, herramientas y modelo; declara la
+    /// cola acotada, los despertares de los temporizadores propios
+    /// y las pérdidas `dropped_*` de evidencia, avisos, dominio y
+    /// trazas. Sin contenido de usuario, como todo este socket.
+    fn pressure_summary_json(&self) -> String {
+        let queue = self.pressure.snapshot();
+        let evidence = self.evidence.lock().unwrap().status();
+        let notice_dropped = self.notice.as_ref().map(|n| n.dropped_events()).unwrap_or(0);
+        let (d_ops, d_facts, d_unattr, d_viol, d_inst) =
+            self.correlation.lock().unwrap().dropped_counts();
+        let otlp_dropped = self.traces.lock().unwrap().dropped_total();
+        let tick_wakes = self.tick_wakes.load(Ordering::SeqCst);
+        let accept_wakes = self.accept_wakes.load(Ordering::SeqCst);
+        let flush_timeouts = self.flush_timeouts.load(Ordering::SeqCst);
+        let base = queue.to_json();
+        format!(
+            "{{\"pressure\":{}}},\
+             \"dropped\":{{\"evidence_facts\":{},\"evidence_bytes\":{},\"evidence_marks\":{},\
+             \"notice_events\":{},\"domain_operations\":{},\"domain_facts\":{},\"domain_unattributed\":{},\
+             \"domain_violations\":{},\"domain_instances\":{},\"otlp_attributes\":{},\"otlp_events\":{},\"otlp_fields\":{}}},\
+             \"tickers\":[{{\"name\":\"notice-silence\",\"wakes\":{},\"blocking\":true}},\
+             {{\"name\":\"accept-loop\",\"wakes\":{},\"blocking\":false}}],\
+             \"flush_timeouts\":{}}}",
+            &base[..base.len() - 1],
+            evidence.dropped_facts,
+            evidence.dropped_bytes,
+            evidence.dropped_marks,
+            notice_dropped,
+            d_ops,
+            d_facts,
+            d_unattr,
+            d_viol,
+            d_inst,
+            otlp_dropped.attributes,
+            otlp_dropped.events,
+            otlp_dropped.fields,
+            tick_wakes,
+            accept_wakes,
+            flush_timeouts,
+        )
+    }
+
+    /// `POST /pressure/pause|resume?source=X` (BEG-031): conmuta la
+    /// fuente indicada sin reiniciar la sesión. Fuente desconocida
+    /// o sin consumidor cableado: rechazo declarado (400/409),
+    /// nunca una pausa fingida.
+    fn pressure_set_paused(
+        &self,
+        target: &str,
+        pause: bool,
+    ) -> (u16, &'static str, String) {
+        let raw = query_value(target, "source").unwrap_or("");
+        let Some(source) = SourceKind::parse(raw) else {
+            return (
+                400,
+                "Bad Request",
+                "{\"error\":\"unknown_source\"}".to_string(),
+            );
+        };
+        if !source.queued() {
+            return (
+                409,
+                "Conflict",
+                format!(
+                    "{{\"error\":\"source_not_queued\",\"source\":\"{}\"}}",
+                    source.as_str()
+                ),
+            );
+        }
+        if self.screen.is_none() {
+            return (
+                409,
+                "Conflict",
+                "{\"error\":\"pty_not_enabled\"}".to_string(),
+            );
+        }
+        let changed = if pause {
+            self.pressure.pause(source)
+        } else {
+            self.pressure.resume(source)
+        };
+        self.record_supervisor(
+            if pause {
+                "pressure_paused"
+            } else {
+                "pressure_resumed"
+            },
+            &format!("source={}", source.as_str()),
+        );
+        (
+            200,
+            "OK",
+            format!(
+                "{{\"source\":\"{}\",\"paused\":{},\"changed\":{}}}",
+                source.as_str(),
+                pause,
+                changed
+            ),
+        )
     }
 
     fn freeze_mark(&self) -> crate::evidence::Mark {
@@ -1511,6 +1663,14 @@ pub fn run(
     // Permiso de lectura solo para el propietario: descubrimiento local.
     let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
     listener.set_nonblocking(true)?;
+    // Oyente no bloqueante (como hasta BEG-031): el bucle principal
+    // acepta y sondea cada 25 ms. Ese sondeo es el temporizador
+    // propio declarado en el resumen de presión —despertares
+    // contados, coste medido en el informe—; sustituirlo por un
+    // hilo bloqueante se descartó porque la revocación pasaría a
+    // desenlazar el socket al instante y rompería la carrera de
+    // arranque de `begira run` (su primer plano aún conecta la
+    // espera mientras otro cliente revoca).
 
     let screen_arc: Option<Arc<Mutex<Screen>>> = pty_size
         .map(|(cols, rows)| Arc::new(Mutex::new(Screen::new(cols as usize, rows as usize))));
@@ -1552,6 +1712,10 @@ pub fn run(
         remote: Mutex::new(crate::remote::InvitationStore::new(
             instance_id.to_string(),
         )),
+        pressure: Arc::new(PressureQueue::new()),
+        tick_wakes: AtomicUsize::new(0),
+        flush_timeouts: AtomicUsize::new(0),
+        accept_wakes: AtomicUsize::new(0),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -1560,7 +1724,7 @@ pub fn run(
 
     if let Some((cols, rows)) = pty_size {
         let screen_sink = screen_arc.clone().expect("screen creado arriba");
-        let sink_inner = Arc::clone(&inner);
+        let pressure_sink = Arc::clone(&inner.pressure);
         let replay: Arc<Mutex<std::collections::VecDeque<u8>>> =
             Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let handle = crate::pty::spawn(cmd, cols, rows, move |bytes| {
@@ -1576,16 +1740,45 @@ pub fn run(
                     ring.pop_front();
                 }
             }
-            screen_sink.lock().unwrap().feed_bytes(bytes);
-            sink_inner.notice_feed(bytes);
+            // BEG-031: la evaluación (pantalla + avisos) sale de
+            // este lector a la cola de presión. Ofrecer nunca
+            // bloquea y agrupa trozos repetidos del mismo flujo;
+            // un descarte por saturación queda contado en la cola.
+            let _ = pressure_sink.offer(
+                SourceKind::Pty,
+                "pty-stream",
+                bytes.to_vec(),
+                Coalesce::Append,
+            );
         })?;
-        // Tick periódico del silencio (BEG-003): sin salida no hay
-        // trozos que alimenten al detector, así que un hilo liviano
-        // comprueba si el silencio ya es indicio. Muere con el proceso.
+        // Consumidor-evaluador local (BEG-031): bloquea en la cola
+        // sin temporizador en reposo, alimenta pantalla y avisos
+        // y registra la evaluación medida. Muere al cerrarse la
+        // cola al salir `run` (o con el proceso).
+        let consumer_inner = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            while let Some(delivery) = consumer_inner.pressure.take_next(None) {
+                let started = Instant::now();
+                screen_sink.lock().unwrap().feed_bytes(&delivery.payload);
+                consumer_inner.notice_feed(&delivery.payload);
+                consumer_inner.pressure.record_eval(started.elapsed());
+            }
+        });
+        // Silencio (BEG-003+BEG-031): este hilo bloquea hasta que
+        // el silencio venza de verdad (`await_silence_tick` duerme
+        // en el Condvar de avisos sin plazo si no hay ciclo); cada
+        // evaluación de tick hecha se cuenta en el resumen.
         let tick_inner = Arc::clone(&inner);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(50));
-            tick_inner.notice_tick();
+        std::thread::spawn(move || {
+            let Some(store) = tick_inner.notice.clone() else {
+                return;
+            };
+            while let Some(emitted) = store.await_silence_tick() {
+                tick_inner.tick_wakes.fetch_add(1, Ordering::SeqCst);
+                for ev in &emitted {
+                    tick_inner.record_notice_event(ev);
+                }
+            }
         });
         // Identidad del hijo (BEG-028) antes de que el hilo de
         // espera pueda reaparlo: `(pid, arranque, ámbito)`.
@@ -1623,6 +1816,10 @@ pub fn run(
     let active = Arc::new(AtomicUsize::new(0));
     let mut unlinked = false;
     loop {
+        // Despertar del temporizador propio de aceptación
+        // (BEG-031): cada vuelta cuenta, para declarar su coste
+        // en el resumen y en el informe de medición.
+        inner.accept_wakes.fetch_add(1, Ordering::SeqCst);
         match listener.accept() {
             Ok((stream, _)) => {
                 active.fetch_add(1, Ordering::SeqCst);
@@ -1652,6 +1849,8 @@ pub fn run(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    // El consumidor de la cola despierta y sale (BEG-031).
+    inner.pressure.close();
 
     let _ = std::fs::remove_file(socket);
     Ok(match inner.snapshot() {
@@ -1814,6 +2013,33 @@ fn respond(
     } else {
         "application/json"
     };
+    // BEG-031: las lecturas acompañadas esperan a que la cola de
+    // presión se ponga al día antes de evaluar; con la fuente
+    // pausada la espera se salta a propósito (ver `flush_pressure`).
+    if matches!(
+        req.route(),
+        Some(Route::Screen)
+            | Some(Route::Events)
+            | Some(Route::Guide)
+            | Some(Route::GuideStart)
+            | Some(Route::GuideHint)
+            | Some(Route::GuidePause)
+            | Some(Route::GuideResume)
+            | Some(Route::GuideAbandon)
+            | Some(Route::Uat)
+            | Some(Route::UatStart)
+            | Some(Route::UatHelp)
+            | Some(Route::UatReport)
+            | Some(Route::FindingPreview)
+            | Some(Route::Turn)
+            | Some(Route::TurnGrant)
+            | Some(Route::TurnEffect)
+            | Some(Route::TurnReconcile)
+            | Some(Route::TurnReturn)
+            | Some(Route::TurnRevoke)
+    ) {
+        inner.flush_pressure();
+    }
     let (status, reason, body) = match req.route() {
         Some(Route::Status) => (200, "OK", render_state_json(inner.snapshot())),
         Some(Route::Wait) => {
@@ -1959,6 +2185,9 @@ fn respond(
         Some(Route::RemoteInvite) => inner.remote_invite_revoke(&req.target),
         Some(Route::RemoteInvites) => inner.remote_invites(),
         Some(Route::RemoteValidate) => inner.remote_validate(&req.target),
+        Some(Route::Pressure) => (200, "OK", inner.pressure_summary_json()),
+        Some(Route::PressurePause) => inner.pressure_set_paused(&req.target, true),
+        Some(Route::PressureResume) => inner.pressure_set_paused(&req.target, false),
         None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
     stream.write_all(&render_http_response_typed(status, reason, &body, content_type))?;
