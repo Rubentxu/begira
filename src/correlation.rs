@@ -1,0 +1,1331 @@
+//! Adaptador de hechos de dominio y correlación (BEG-015):
+//! «distinguir trabajo aceptado de trabajo confirmado».
+//!
+//! Un aviso visible de éxito con HTTP 202 puede preceder a un rechazo
+//! asíncrono. Este módulo reconoce esa situación **sin inferir nada
+//! por tiempo transcurrido**: ningún veredicto nace de un reloj, solo
+//! de hechos recibidos, correlacionados por `(instancia, operación)`.
+//!
+//! Modelo:
+//! - Un **productor externo** (proceso separado; ver
+//!   [`run_external_producer`], subcomando `begira ext-producer`)
+//!   declara primero sus **capacidades** ([`ProducerCapabilities`]:
+//!   qué clases de hechos puede emitir) y después emite hechos
+//!   [`DomainKind`]: `accepted` (un 202: trabajo admitido, resultado
+//!   pendiente), `confirmed` o `rejected`, cada uno con instancia
+//!   ([`InstanceId`] de BEG-005) e identificador de operación
+//!   ([`OperationId`]).
+//! - El **correlador** ([`Correlator`], el evaluador) consume esos
+//!   hechos por el socket Unix del supervisor (rutas aditivas
+//!   `/domain/capabilities`, `/domain/facts`, `/domain/operations`;
+//!   sin bus distribuido ni SDK impuesto al producto observado) y
+//!   deriva el estado de cada operación solo del **conjunto** de
+//!   hechos atribuidos a su clave, no del orden en que llegaron ni
+//!   de cuándo llegaron:
+//!   - solo `accepted` → [`OperationState::Pending`] (un 202 aislado
+//!     se queda pendiente para siempre hasta que llegue otro hecho);
+//!   - `accepted`/`confirmed` sin `rejected` → `Confirmed` si hay
+//!     confirmación;
+//!   - `rejected` sin confirmación ni aceptación previa visible →
+//!     `Rejected`;
+//!   - **en conflicto**: «éxito visible» (hubo `accepted`, un 202 que
+//!     el usuario pudo ver como éxito) seguido de `rejected`, o las
+//!     dos terminaciones (`confirmed` y `rejected`) de la misma
+//!     solicitud. El conflicto es explícito
+//!     (`conflict_reasons`): ninguna terminación sobrescribe a la
+//!     otra en silencio; todos los hechos se conservan.
+//! - Los hechos **sin identificadores** (o con identificadores
+//!   inválidos) no se atribuyen a ninguna operación: se conservan
+//!   verbatim en la lista de **sin atribuir** con su motivo
+//!   ([`UnattributedReason`]), sin inventar una causa ajena. Lo mismo
+//!   vale para datos tardíos o simultáneos: se atribuyen solo por
+//!   sus propios identificadores; misma operación en otra instancia
+//!   es otra operación.
+//! - Un hecho fuera de las capacidades declaradas por su instancia
+//!   se atribuye igualmente por sus identificadores (no se pierde),
+//!   pero queda registrado como **violación** explícita
+//!   (`undeclared_capability`) en la instantánea.
+//! - Todo hecho recibido se anota además en la ventana de evidencia
+//!   de BEG-005 (`Source::Domain`, actor `Unknown`: el productor es
+//!   externo y Begira no conoce a la persona tras él), reutilizando
+//!   su identidad `(instancia, época, secuencia)` y sus huecos
+//!   explícitos en vez de duplicarlos. El correlador conserva su
+//!   propio orden de llegada (`arrival`) solo para listar los hechos
+//!   de una operación tal como llegaron.
+//!
+//! Límites declarados: la correlación vive en memoria mientras viva
+//! el supervisor (como la ventana de evidencia; nada toca disco) y
+//! retiene todos los hechos (no rota: conservar sin atribuir es el
+//! contrato). Los identificadores viajan en la query sin
+//! percent-decoding, como el resto del protocolo: no deben contener
+//! `&` (el productor de prueba los restringe a `[A-Za-z0-9._-]`).
+
+// La superficie completa (productor y correlador) la ejercitan
+// `serve`, el subcomando `ext-producer` y los tests; parte de ella
+// solo la consumen los tests. Se acota el silencio a este módulo,
+// como en `evidence`.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::BufRead;
+use std::path::Path;
+
+use crate::evidence::{json_string, InstanceId};
+use crate::protocol::query_value;
+
+/// Longitud máxima de un identificador de operación (bytes).
+const MAX_OPERATION_LEN: usize = 64;
+
+/// Clase de hecho de dominio que emite un productor externo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DomainKind {
+    /// HTTP 202: trabajo admitido; resultado pendiente. Es el
+    /// «éxito visible» que puede contradecir un rechazo posterior.
+    Accepted,
+    /// Terminación en éxito de la operación.
+    Confirmed,
+    /// Terminación en rechazo de la operación.
+    Rejected,
+}
+
+impl DomainKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DomainKind::Accepted => "accepted",
+            DomainKind::Confirmed => "confirmed",
+            DomainKind::Rejected => "rejected",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "accepted" => Some(DomainKind::Accepted),
+            "confirmed" => Some(DomainKind::Confirmed),
+            "rejected" => Some(DomainKind::Rejected),
+            _ => None,
+        }
+    }
+
+    /// Campo de capacidades que gobierna esta clase de hecho.
+    fn declared_by(self, caps: &ProducerCapabilities) -> bool {
+        match self {
+            DomainKind::Accepted => caps.acceptance,
+            DomainKind::Confirmed => caps.confirmation,
+            DomainKind::Rejected => caps.rejection,
+        }
+    }
+}
+
+/// Capacidades que un productor declara antes de emitir: qué clases
+/// de hechos puede producir. Declarar de menos y emitir igual no
+/// pierde el hecho: queda como violación explícita.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProducerCapabilities {
+    pub acceptance: bool,
+    pub confirmation: bool,
+    pub rejection: bool,
+}
+
+impl ProducerCapabilities {
+    pub fn allows(self, kind: DomainKind) -> bool {
+        kind.declared_by(&self)
+    }
+
+    pub fn to_json(self) -> String {
+        format!(
+            "{{\"acceptance\":{},\"confirmation\":{},\"rejection\":{}}}",
+            self.acceptance, self.confirmation, self.rejection
+        )
+    }
+}
+
+/// Identifica una operación dentro de una instancia. Valida igual
+/// que [`InstanceId`]: sin controles, comillas ni barras invertidas.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OperationId(String);
+
+impl OperationId {
+    pub fn new(value: &str) -> Result<Self, CorrelationError> {
+        if value.is_empty()
+            || value.len() > MAX_OPERATION_LEN
+            || value
+                .chars()
+                .any(|c| c < ' ' || c == '\u{7f}' || c == '"' || c == '\\')
+        {
+            return Err(CorrelationError::InvalidOperation);
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OperationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Errores del adaptador. Un hecho rechazado en validación no altera
+/// el estado; uno sin identificadores válidos se conserva sin
+/// atribuir en vez de rechazarse (ver [`UnattributedReason`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CorrelationError {
+    InvalidOperation,
+    InvalidInstance,
+}
+
+impl fmt::Display for CorrelationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CorrelationError::InvalidOperation => {
+                write!(f, "identificador de operación inválido")
+            }
+            CorrelationError::InvalidInstance => {
+                write!(f, "identificador de instancia inválido")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CorrelationError {}
+
+/// Estado derivado de una operación. Es función pura del conjunto
+/// de clases de hechos atribuidos a `(instancia, operación)`:
+/// mover el orden de llegada o esperar más tiempo no lo cambia;
+/// solo un hecho nuevo puede moverlo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationState {
+    /// Solo aceptación (202): admitido, sin terminación recibida.
+    Pending,
+    /// Hay confirmación y ningún rechazo.
+    Confirmed,
+    /// Hay rechazo sin confirmación y sin aceptación visible previa.
+    Rejected,
+    /// Contradicción explícita entre hechos de la misma operación
+    /// (ver `conflict_reasons` en [`OperationView`]).
+    Conflict,
+}
+
+impl OperationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OperationState::Pending => "pending",
+            OperationState::Confirmed => "confirmed",
+            OperationState::Rejected => "rejected",
+            OperationState::Conflict => "conflict",
+        }
+    }
+}
+
+/// Motivo por el que un hecho no se atribuye a ninguna operación.
+/// El hecho se conserva igualmente, con los identificadores tal
+/// como llegaron (crudos), y jamás se le asigna una operación ajena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnattributedReason {
+    /// Falta `instance`: sin instancia no hay clave de correlación.
+    MissingInstance,
+    /// Falta `operation`: la instancia sola no identifica trabajo.
+    MissingOperation,
+    /// `instance` presente pero inválido.
+    InvalidInstance,
+    /// `operation` presente pero inválido.
+    InvalidOperation,
+}
+
+impl UnattributedReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnattributedReason::MissingInstance => "missing_instance",
+            UnattributedReason::MissingOperation => "missing_operation",
+            UnattributedReason::InvalidInstance => "invalid_instance",
+            UnattributedReason::InvalidOperation => "invalid_operation",
+        }
+    }
+}
+
+/// Un hecho tal como quedó conservado dentro de una operación:
+/// su clase y su número de llegada al correlador.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainFactRecord {
+    pub kind: DomainKind,
+    pub arrival: u64,
+}
+
+/// Vista de una operación con su estado derivado y todos sus hechos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationView {
+    pub instance: InstanceId,
+    pub operation: OperationId,
+    pub state: OperationState,
+    /// Contradicciones presentes, en orden estable:
+    /// `confirmation_and_rejection` (las dos terminaciones de la
+    /// misma solicitud) y/o `visible_acceptance_and_rejection`
+    /// (el 202 visible contradicho por un rechazo). Vacío fuera de
+    /// [`OperationState::Conflict`].
+    pub conflict_reasons: Vec<&'static str>,
+    pub facts: Vec<DomainFactRecord>,
+}
+
+impl OperationView {
+    pub fn has_acceptance(&self) -> bool {
+        self.facts.iter().any(|f| f.kind == DomainKind::Accepted)
+    }
+
+    pub fn has_confirmation(&self) -> bool {
+        self.facts.iter().any(|f| f.kind == DomainKind::Confirmed)
+    }
+
+    pub fn has_rejection(&self) -> bool {
+        self.facts.iter().any(|f| f.kind == DomainKind::Rejected)
+    }
+
+    pub fn to_json(&self) -> String {
+        let reasons = self
+            .conflict_reasons
+            .iter()
+            .map(|r| json_string(r))
+            .collect::<Vec<_>>()
+            .join(",");
+        let facts = self
+            .facts
+            .iter()
+            .map(|f| format!("{{\"kind\":{},\"arrival\":{}}}", json_string(f.kind.as_str()), f.arrival))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"instance\":{},\"operation\":{},\"state\":{},\"conflict_reasons\":[{}],\"has_acceptance\":{},\"has_confirmation\":{},\"has_rejection\":{},\"facts\":[{}]}}",
+            json_string(self.instance.as_str()),
+            json_string(self.operation.as_str()),
+            json_string(self.state.as_str()),
+            reasons,
+            self.has_acceptance(),
+            self.has_confirmation(),
+            self.has_rejection(),
+            facts,
+        )
+    }
+}
+
+/// Deriva (estado, motivos de conflicto) del conjunto de clases.
+fn derive_state<'a>(kinds: impl Iterator<Item = &'a DomainKind>) -> (OperationState, Vec<&'static str>) {
+    let (mut acc, mut conf, mut rej) = (false, false, false);
+    for kind in kinds {
+        match kind {
+            DomainKind::Accepted => acc = true,
+            DomainKind::Confirmed => conf = true,
+            DomainKind::Rejected => rej = true,
+        }
+    }
+    let mut reasons = Vec::new();
+    if conf && rej {
+        reasons.push("confirmation_and_rejection");
+    }
+    if acc && rej {
+        reasons.push("visible_acceptance_and_rejection");
+    }
+    let state = if !reasons.is_empty() {
+        OperationState::Conflict
+    } else if conf {
+        OperationState::Confirmed
+    } else if rej {
+        OperationState::Rejected
+    } else {
+        // Sin terminaciones: solo aceptación (la vista nunca se
+        // construye sin hechos). Pendiente por hechos, no por reloj.
+        OperationState::Pending
+    };
+    (state, reasons)
+}
+
+/// Hecho conservado sin atribuir: clase, identificadores crudos tal
+/// como llegaron (`None` = ausente en la petición) y motivo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnattributedFact {
+    pub kind: DomainKind,
+    pub instance_raw: Option<String>,
+    pub operation_raw: Option<String>,
+    pub reason: UnattributedReason,
+    pub arrival: u64,
+}
+
+impl UnattributedFact {
+    pub fn to_json(&self) -> String {
+        let instance = self
+            .instance_raw
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string());
+        let operation = self
+            .operation_raw
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string());
+        format!(
+            "{{\"kind\":{},\"instance\":{},\"operation\":{},\"reason\":{},\"arrival\":{}}}",
+            json_string(self.kind.as_str()),
+            instance,
+            operation,
+            json_string(self.reason.as_str()),
+            self.arrival,
+        )
+    }
+}
+
+/// Hecho emitido fuera de las capacidades declaradas por su
+/// instancia. El hecho sigue atribuido por sus identificadores; la
+/// violación es el registro explícito del exceso.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityViolation {
+    pub instance: InstanceId,
+    pub kind: DomainKind,
+    pub arrival: u64,
+}
+
+impl CapabilityViolation {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"instance\":{},\"kind\":{},\"arrival\":{},\"reason\":\"undeclared_capability\"}}",
+            json_string(self.instance.as_str()),
+            json_string(self.kind.as_str()),
+            self.arrival,
+        )
+    }
+}
+
+/// Capacidades vigentes de una instancia y cuántas declaraciones
+/// ha hecho (una re-declaración sustituye a la anterior).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredCapabilities {
+    pub instance: InstanceId,
+    pub capabilities: ProducerCapabilities,
+    pub declarations: u64,
+}
+
+impl DeclaredCapabilities {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"instance\":{},\"acceptance\":{},\"confirmation\":{},\"rejection\":{},\"declarations\":{}}}",
+            json_string(self.instance.as_str()),
+            self.capabilities.acceptance,
+            self.capabilities.confirmation,
+            self.capabilities.rejection,
+            self.declarations,
+        )
+    }
+}
+
+/// Resultado de clasificar una petición de hecho (`parse_fact_query`):
+/// atribuible por identificadores válidos o conservable sin atribuir.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FactReception {
+    Attributed {
+        instance: InstanceId,
+        operation: OperationId,
+        kind: DomainKind,
+    },
+    Unattributed {
+        kind: DomainKind,
+        instance_raw: Option<String>,
+        operation_raw: Option<String>,
+        reason: UnattributedReason,
+    },
+}
+
+/// Parsea `?instance=...&operation=...&kind=...` de `/domain/facts`.
+/// `Err(())` solo cuando `kind` falta o es desconocido: petición
+/// mal formada (400), que no se registra en parte alguna, como el
+/// resto de parámetros inválidos del protocolo. Identificadores
+/// ausentes o inválidos no son error: el hecho se conserva sin
+/// atribuir con su motivo.
+pub fn parse_fact_query(target: &str) -> Result<FactReception, ()> {
+    let kind_raw = query_value(target, "kind").ok_or(())?;
+    let kind = DomainKind::parse(kind_raw).ok_or(())?;
+    let instance_raw = query_value(target, "instance").map(str::to_string);
+    let operation_raw = query_value(target, "operation").map(str::to_string);
+    let instance = instance_raw
+        .as_deref()
+        .and_then(|s| InstanceId::new(s).ok());
+    let operation = operation_raw
+        .as_deref()
+        .and_then(|s| OperationId::new(s).ok());
+    let instance_ok = instance.is_some();
+    match (instance, operation) {
+        (Some(instance), Some(operation)) => Ok(FactReception::Attributed {
+            instance,
+            operation,
+            kind,
+        }),
+        _ => {
+            let reason = if instance_raw.is_none() {
+                UnattributedReason::MissingInstance
+            } else if !instance_ok {
+                UnattributedReason::InvalidInstance
+            } else if operation_raw.is_none() {
+                UnattributedReason::MissingOperation
+            } else {
+                UnattributedReason::InvalidOperation
+            };
+            Ok(FactReception::Unattributed {
+                kind,
+                instance_raw,
+                operation_raw,
+                reason,
+            })
+        }
+    }
+}
+
+/// Parsea `?instance=...&acceptance=...&confirmation=...&rejection=...`
+/// de `/domain/capabilities`. Los tres flags son obligatorios
+/// (`true`/`false` o `1`/`0`); cualquier ausencia o valor extraño es
+/// `Err(())` (400), igual que `cols`/`rows` en `/resize`.
+pub fn parse_capabilities_query(
+    target: &str,
+) -> Result<(InstanceId, ProducerCapabilities), ()> {
+    let instance = InstanceId::new(query_value(target, "instance").ok_or(())?)
+        .map_err(|_| ())?;
+    fn flag(target: &str, name: &str) -> Result<bool, ()> {
+        match query_value(target, name) {
+            Some("true") | Some("1") => Ok(true),
+            Some("false") | Some("0") => Ok(false),
+            _ => Err(()),
+        }
+    }
+    Ok((
+        instance,
+        ProducerCapabilities {
+            acceptance: flag(target, "acceptance")?,
+            confirmation: flag(target, "confirmation")?,
+            rejection: flag(target, "rejection")?,
+        },
+    ))
+}
+
+/// JSON de confirmación de declaración (`POST /domain/capabilities`).
+pub fn render_declaration_json(instance: &InstanceId, caps: ProducerCapabilities) -> String {
+    format!(
+        "{{\"declared\":true,\"instance\":{},\"acceptance\":{},\"confirmation\":{},\"rejection\":{}}}",
+        json_string(instance.as_str()),
+        caps.acceptance,
+        caps.confirmation,
+        caps.rejection,
+    )
+}
+
+/// Correlador de hechos de dominio: el evaluador que consume al
+/// productor externo. Sin reloj ni transporte: la llegada se numera
+/// (`arrival`, desde 1) solo para conservar el orden de recepción;
+/// ningún estado depende de tiempos ni del orden (ver
+/// [`derive_state`]). Retiene todo en memoria; nada toca disco.
+#[derive(Debug, Default)]
+pub struct Correlator {
+    operations: HashMap<(InstanceId, OperationId), Vec<DomainFactRecord>>,
+    unattributed: Vec<UnattributedFact>,
+    declared: HashMap<InstanceId, DeclaredCapabilities>,
+    violations: Vec<CapabilityViolation>,
+    next_arrival: u64,
+}
+
+impl Correlator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn take_arrival(&mut self) -> u64 {
+        self.next_arrival += 1;
+        self.next_arrival
+    }
+
+    /// Registra (o sustituye) las capacidades declaradas de una
+    /// instancia. Re-declarar no borra hechos ya correlacionados.
+    pub fn declare(&mut self, instance: InstanceId, capabilities: ProducerCapabilities) {
+        let entry = self
+            .declared
+            .entry(instance.clone())
+            .or_insert(DeclaredCapabilities {
+                instance,
+                capabilities,
+                declarations: 0,
+            });
+        entry.capabilities = capabilities;
+        entry.declarations += 1;
+    }
+
+    pub fn declared_capabilities(&self, instance: &InstanceId) -> Option<ProducerCapabilities> {
+        self.declared.get(instance).map(|d| d.capabilities)
+    }
+
+    /// Atribuye un hecho a `(instancia, operación)` y devuelve la
+    /// vista resultante. Si la instancia declaró capacidades y esta
+    /// clase está fuera de ellas, el hecho se atribuye igualmente y
+    /// se anota una violación explícita. Sin declaración previa no
+    /// hay violación que anotar: la instantánea la muestra por su
+    /// ausencia en `capabilities`.
+    pub fn ingest_attributed(
+        &mut self,
+        instance: InstanceId,
+        operation: OperationId,
+        kind: DomainKind,
+    ) -> OperationView {
+        let arrival = self.take_arrival();
+        if let Some(declared) = self.declared.get(&instance) {
+            if !declared.capabilities.allows(kind) {
+                self.violations.push(CapabilityViolation {
+                    instance: instance.clone(),
+                    kind,
+                    arrival,
+                });
+            }
+        }
+        let facts = self
+            .operations
+            .entry((instance.clone(), operation.clone()))
+            .or_default();
+        facts.push(DomainFactRecord { kind, arrival });
+        self.view_of(&instance, &operation)
+            .expect("la operación acaba de registrarse")
+    }
+
+    /// Conserva un hecho sin atribuir (sin identificadores válidos
+    /// completos). Nunca toca ninguna operación.
+    pub fn ingest_unattributed(
+        &mut self,
+        kind: DomainKind,
+        instance_raw: Option<String>,
+        operation_raw: Option<String>,
+        reason: UnattributedReason,
+    ) -> UnattributedFact {
+        let fact = UnattributedFact {
+            kind,
+            instance_raw,
+            operation_raw,
+            reason,
+            arrival: self.take_arrival(),
+        };
+        self.unattributed.push(fact.clone());
+        fact
+    }
+
+    /// Ingesta directa desde una clasificación de `parse_fact_query`.
+    pub fn ingest(&mut self, reception: FactReception) -> IngestOutcome {
+        match reception {
+            FactReception::Attributed {
+                instance,
+                operation,
+                kind,
+            } => IngestOutcome::Attributed(
+                self.ingest_attributed(instance, operation, kind),
+            ),
+            FactReception::Unattributed {
+                kind,
+                instance_raw,
+                operation_raw,
+                reason,
+            } => IngestOutcome::Unattributed(self.ingest_unattributed(
+                kind,
+                instance_raw,
+                operation_raw,
+                reason,
+            )),
+        }
+    }
+
+    fn view_of(&self, instance: &InstanceId, operation: &OperationId) -> Option<OperationView> {
+        let facts = self.operations.get(&(instance.clone(), operation.clone()))?;
+        let (state, conflict_reasons) = derive_state(facts.iter().map(|f| &f.kind));
+        Some(OperationView {
+            instance: instance.clone(),
+            operation: operation.clone(),
+            state,
+            conflict_reasons,
+            facts: facts.clone(),
+        })
+    }
+
+    pub fn operation(&self, instance: &InstanceId, operation: &OperationId) -> Option<OperationView> {
+        self.view_of(instance, operation)
+    }
+
+    /// Todas las operaciones, ordenadas por `(instancia, operación)`
+    /// para una instantánea determinista.
+    pub fn operations(&self) -> Vec<OperationView> {
+        let mut keys: Vec<&(InstanceId, OperationId)> = self.operations.keys().collect();
+        keys.sort();
+        keys.iter()
+            .map(|(i, o)| self.view_of(i, o).expect("clave enumerada de operations"))
+            .collect()
+    }
+
+    pub fn unattributed(&self) -> &[UnattributedFact] {
+        &self.unattributed
+    }
+
+    pub fn violations(&self) -> &[CapabilityViolation] {
+        &self.violations
+    }
+
+    /// Capacidades declaradas, ordenadas por instancia.
+    pub fn all_declared(&self) -> Vec<DeclaredCapabilities> {
+        let mut declared: Vec<DeclaredCapabilities> = self.declared.values().cloned().collect();
+        declared.sort_by(|a, b| a.instance.cmp(&b.instance));
+        declared
+    }
+
+    /// Instantánea completa para `GET /domain/operations`.
+    pub fn render_snapshot_json(&self) -> String {
+        let operations = self
+            .operations()
+            .iter()
+            .map(|v| v.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
+        let unattributed = self
+            .unattributed
+            .iter()
+            .map(|f| f.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
+        let capabilities = self
+            .all_declared()
+            .iter()
+            .map(|d| d.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
+        let violations = self
+            .violations
+            .iter()
+            .map(|v| v.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"operations\":[{}],\"unattributed\":[{}],\"capabilities\":[{}],\"violations\":[{}],\"operation_count\":{},\"unattributed_count\":{},\"violation_count\":{}}}",
+            operations,
+            unattributed,
+            capabilities,
+            violations,
+            self.operations.len(),
+            self.unattributed.len(),
+            self.violations.len(),
+        )
+    }
+}
+
+/// Resultado de ingerir un hecho: la vista atribuida o el hecho
+/// conservado sin atribuir.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Attributed(OperationView),
+    Unattributed(UnattributedFact),
+}
+
+impl IngestOutcome {
+    /// Sobre de respuesta para `POST /domain/facts`.
+    pub fn to_json(&self) -> String {
+        match self {
+            IngestOutcome::Attributed(view) => {
+                format!("{{\"attributed\":true,\"view\":{}}}", view.to_json())
+            }
+            IngestOutcome::Unattributed(fact) => {
+                format!("{{\"attributed\":false,\"fact\":{}}}", fact.to_json())
+            }
+        }
+    }
+}
+
+/// Acción que el productor externo emite por una línea de entrada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProducerAction {
+    Declare {
+        instance: InstanceId,
+        capabilities: ProducerCapabilities,
+    },
+    Fact {
+        instance: Option<InstanceId>,
+        operation: Option<OperationId>,
+        kind: DomainKind,
+    },
+}
+
+/// El productor externo es más estricto que el evaluador: sus
+/// identificadores solo admiten `[A-Za-z0-9._-]` (viajan en query
+/// sin escapar; `&` rompería los parámetros) y 1..=64 caracteres.
+fn producer_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_OPERATION_LEN
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+/// Parsea una línea del guion del productor externo:
+///
+/// - `capabilities <instancia> <0|1> <0|1> <0|1>` (aceptación,
+///   confirmación, rechazo), o
+/// - `<accepted|confirmed|rejected> <operación|-> <instancia|->`;
+///   con dos tokens la instancia sale de `--instance` y con uno solo
+///   ambos identificadores quedan ausentes (`-` = omitir el
+///   parámetro, para ejercitar hechos sin atribuir).
+///
+/// Líneas vacías y comentarios `#` se ignoran (`Ok(None)`).
+pub fn parse_producer_line(
+    line: &str,
+    default_instance: Option<&InstanceId>,
+) -> Result<Option<ProducerAction>, String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    match tokens.first() {
+        None => Ok(None),
+        Some(t) if t.starts_with('#') => Ok(None),
+        Some(&"capabilities") => {
+            if tokens.len() != 5 {
+                return Err(
+                    "uso: capabilities <instancia> <aceptación 0|1> <confirmación 0|1> <rechazo 0|1>"
+                        .to_string(),
+                );
+            }
+            if !producer_id(tokens[1]) {
+                return Err(format!("instancia inválida para el productor: {}", tokens[1]));
+            }
+            let flag = |v: &str| match v {
+                "0" => Ok(false),
+                "1" => Ok(true),
+                other => Err(format!("capacidad inválida (0 o 1): {other}")),
+            };
+            Ok(Some(ProducerAction::Declare {
+                instance: InstanceId::new(tokens[1])
+                    .map_err(|_| "instancia inválida".to_string())?,
+                capabilities: ProducerCapabilities {
+                    acceptance: flag(tokens[2])?,
+                    confirmation: flag(tokens[3])?,
+                    rejection: flag(tokens[4])?,
+                },
+            }))
+        }
+        Some(&first) => {
+            let kind = DomainKind::parse(first)
+                .ok_or_else(|| format!("clase de hecho desconocida: {first}"))?;
+            let (operation_token, instance_token): (Option<&str>, Option<&str>) = match tokens.len() {
+                // Un solo token: sin identificadores (el `-` de la
+                // instancia omite el parámetro a propósito).
+                1 => (None, Some("-")),
+                2 => (Some(tokens[1]), None),
+                3 => (Some(tokens[1]), Some(tokens[2])),
+                _ => {
+                    return Err(
+                        "uso: <accepted|confirmed|rejected> [<operación|-> [<instancia|->]]"
+                            .to_string(),
+                    )
+                }
+            };
+            let operation = match operation_token {
+                None | Some("-") => None,
+                Some(t) if producer_id(t) => Some(
+                    OperationId::new(t).map_err(|_| "operación inválida".to_string())?,
+                ),
+                Some(t) => return Err(format!("operación inválida para el productor: {t}")),
+            };
+            let instance = match instance_token {
+                Some("-") => None,
+                Some(t) if producer_id(t) => Some(
+                    InstanceId::new(t).map_err(|_| "instancia inválida".to_string())?,
+                ),
+                Some(t) => return Err(format!("instancia inválida para el productor: {t}")),
+                // Dos tokens: la instancia es la de `--instance`;
+                // sin ella el hecho va sin atribuir en vez de
+                // inventar una identidad.
+                None => default_instance.cloned(),
+            };
+            Ok(Some(ProducerAction::Fact {
+                instance,
+                operation,
+                kind,
+            }))
+        }
+    }
+}
+
+/// Productor externo (proceso aparte del evaluador): lee su guion
+/// de stdin línea a línea y emite cada acción contra el socket del
+/// supervisor, imprimiendo la respuesta del correlador en stdout.
+/// Devuelve 0 al agotar la entrada, 2 ante una línea mal formada y
+/// 1 ante un fallo de transporte o una respuesta no satisfactoria.
+/// Nunca interpreta los hechos: solo los emite y muestra el acuse;
+/// correlacionar es trabajo exclusivo del supervisor.
+pub fn run_external_producer(socket: &Path, default_instance: Option<InstanceId>) -> i32 {
+    use std::io::Write;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for (index, line) in stdin.lock().lines().enumerate() {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("begira ext-producer: error leyendo stdin: {e}");
+                return 1;
+            }
+        };
+        let action = match parse_producer_line(&line, default_instance.as_ref()) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("begira ext-producer: línea {} inválida: {e}", index + 1);
+                return 2;
+            }
+        };
+        let Some(action) = action else { continue };
+        let target = match &action {
+            ProducerAction::Declare {
+                instance,
+                capabilities,
+            } => format!(
+                "/domain/capabilities?instance={}&acceptance={}&confirmation={}&rejection={}",
+                instance.as_str(),
+                capabilities.acceptance,
+                capabilities.confirmation,
+                capabilities.rejection,
+            ),
+            ProducerAction::Fact {
+                instance,
+                operation,
+                kind,
+            } => {
+                let mut t = format!("/domain/facts?kind={}", kind.as_str());
+                if let Some(i) = instance {
+                    t.push_str(&format!("&instance={}", i.as_str()));
+                }
+                if let Some(o) = operation {
+                    t.push_str(&format!("&operation={}", o.as_str()));
+                }
+                t
+            }
+        };
+        match crate::client::request(socket, "POST", &target) {
+            Ok(resp) if resp.status == 200 => {
+                println!("{}", resp.body.trim());
+                let _ = stdout.flush();
+            }
+            Ok(resp) => {
+                eprintln!(
+                    "begira ext-producer: HTTP {} en línea {}: {}",
+                    resp.status,
+                    index + 1,
+                    resp.body.trim()
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!(
+                    "begira ext-producer: sin conexión con el supervisor en línea {}: {e}",
+                    index + 1
+                );
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inst(tag: &str) -> InstanceId {
+        InstanceId::new(tag).unwrap()
+    }
+
+    fn op(tag: &str) -> OperationId {
+        OperationId::new(tag).unwrap()
+    }
+
+    fn feed(c: &mut Correlator, i: &str, o: &str, kind: DomainKind) -> OperationView {
+        c.ingest_attributed(inst(i), op(o), kind)
+    }
+
+    #[test]
+    fn isolated_acceptance_stays_pending_without_any_clock() {
+        // AC#2: un 202 aislado mantiene resultado pendiente. El
+        // correlador no tiene reloj: nada que avanzar puede
+        // convertirlo en veredicto; alimentar otras operaciones
+        // tampoco lo toca.
+        let mut c = Correlator::new();
+        let view = feed(&mut c, "ext-1", "op-1", DomainKind::Accepted);
+        assert_eq!(view.state, OperationState::Pending);
+        assert!(view.conflict_reasons.is_empty());
+        feed(&mut c, "ext-1", "op-2", DomainKind::Confirmed);
+        feed(&mut c, "ext-1", "op-3", DomainKind::Rejected);
+        let again = c.operation(&inst("ext-1"), &op("op-1")).unwrap();
+        assert_eq!(again.state, OperationState::Pending);
+        assert_eq!(again.facts.len(), 1);
+    }
+
+    #[test]
+    fn acceptance_then_confirmation_and_rejection_alone() {
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-ok", DomainKind::Accepted);
+        let view = feed(&mut c, "ext-1", "op-ok", DomainKind::Confirmed);
+        assert_eq!(view.state, OperationState::Confirmed);
+        let view = feed(&mut c, "ext-1", "op-bad", DomainKind::Rejected);
+        assert_eq!(view.state, OperationState::Rejected);
+        let view = feed(&mut c, "ext-1", "op-direct", DomainKind::Confirmed);
+        assert_eq!(view.state, OperationState::Confirmed);
+    }
+
+    #[test]
+    fn visible_success_then_rejection_is_explicit_conflict() {
+        // AC#2: el 202 visto como éxito, contradicho después por el
+        // rechazo de la misma operación. Ningún hecho se pierde.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Accepted);
+        let view = feed(&mut c, "ext-1", "op-1", DomainKind::Rejected);
+        assert_eq!(view.state, OperationState::Conflict);
+        assert_eq!(
+            view.conflict_reasons,
+            vec!["visible_acceptance_and_rejection"]
+        );
+        assert_eq!(view.facts.len(), 2);
+        assert!(view.has_acceptance() && view.has_rejection());
+        assert!(!view.has_confirmation());
+    }
+
+    #[test]
+    fn two_terminations_of_same_request_conflict() {
+        // DoD: confirmación y rechazo de la misma solicitud.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Accepted);
+        feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        let view = feed(&mut c, "ext-1", "op-1", DomainKind::Rejected);
+        assert_eq!(view.state, OperationState::Conflict);
+        assert_eq!(
+            view.conflict_reasons,
+            vec![
+                "confirmation_and_rejection",
+                "visible_acceptance_and_rejection"
+            ]
+        );
+        assert_eq!(view.facts.len(), 3);
+        // Y sin aceptación previa: las dos terminaciones solas.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Rejected);
+        let view = feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        assert_eq!(view.state, OperationState::Conflict);
+        assert_eq!(view.conflict_reasons, vec!["confirmation_and_rejection"]);
+    }
+
+    #[test]
+    fn simultaneous_operations_stay_independent() {
+        // AC#3 + DoD: operaciones entrelazadas no se contaminan.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-a", DomainKind::Accepted);
+        feed(&mut c, "ext-1", "op-b", DomainKind::Accepted);
+        feed(&mut c, "ext-1", "op-a", DomainKind::Confirmed);
+        let sim = feed(&mut c, "ext-1", "op-b", DomainKind::Rejected);
+        assert_eq!(sim.state, OperationState::Conflict);
+        let a = c.operation(&inst("ext-1"), &op("op-a")).unwrap();
+        assert_eq!(a.state, OperationState::Confirmed);
+        assert_eq!(a.facts.len(), 2);
+        // Misma operación en otra instancia: otra operación.
+        let other = feed(&mut c, "ext-2", "op-a", DomainKind::Confirmed);
+        assert_eq!(other.state, OperationState::Confirmed);
+        assert_eq!(other.facts.len(), 1);
+        let a = c.operation(&inst("ext-1"), &op("op-a")).unwrap();
+        assert_eq!(a.facts.len(), 2);
+    }
+
+    #[test]
+    fn late_and_out_of_order_facts_attribute_by_ids_not_arrival() {
+        // AC#3: la aceptación tardía (tras la confirmación) se
+        // conserva y atribuye por identificadores; el rechazo
+        // tardío contradice explícitamente, no se descarta.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        let view = feed(&mut c, "ext-1", "op-1", DomainKind::Accepted);
+        assert_eq!(view.state, OperationState::Confirmed);
+        let kinds: Vec<DomainKind> = view.facts.iter().map(|f| f.kind).collect();
+        assert_eq!(kinds, vec![DomainKind::Confirmed, DomainKind::Accepted]);
+        let late = feed(&mut c, "ext-1", "op-1", DomainKind::Rejected);
+        assert_eq!(late.state, OperationState::Conflict);
+        assert_eq!(late.facts.len(), 3);
+        // El estado es del conjunto: otra llegada con otros hechos
+        // ajenos no lo mueve.
+        feed(&mut c, "ext-1", "op-2", DomainKind::Rejected);
+        assert_eq!(
+            c.operation(&inst("ext-1"), &op("op-1")).unwrap().state,
+            OperationState::Conflict
+        );
+    }
+
+    #[test]
+    fn duplicate_termination_is_idempotent_but_kept() {
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        let view = feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        assert_eq!(view.state, OperationState::Confirmed);
+        assert_eq!(view.facts.len(), 2);
+        feed(&mut c, "ext-1", "op-2", DomainKind::Rejected);
+        let view = feed(&mut c, "ext-1", "op-2", DomainKind::Rejected);
+        assert_eq!(view.state, OperationState::Rejected);
+        assert_eq!(view.facts.len(), 2);
+    }
+
+    #[test]
+    fn missing_identifiers_preserved_without_attribution() {
+        // AC#3: sin identificador no hay causa ajena atribuida.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Accepted);
+        let outcome = c.ingest(
+            parse_fact_query("/domain/facts?kind=rejected&instance=ext-1").unwrap(),
+        );
+        match &outcome {
+            IngestOutcome::Unattributed(f) => {
+                assert_eq!(f.reason, UnattributedReason::MissingOperation);
+                assert_eq!(f.instance_raw.as_deref(), Some("ext-1"));
+                assert_eq!(f.operation_raw, None);
+            }
+            other => panic!("esperaba sin atribuir, llegó {other:?}"),
+        }
+        let outcome =
+            c.ingest(parse_fact_query("/domain/facts?kind=confirmed&operation=op-9").unwrap());
+        match &outcome {
+            IngestOutcome::Unattributed(f) => {
+                assert_eq!(f.reason, UnattributedReason::MissingInstance);
+                assert_eq!(f.operation_raw.as_deref(), Some("op-9"));
+            }
+            other => panic!("esperaba sin atribuir, llegó {other:?}"),
+        }
+        // Ninguna operación tocada; los dos hechos están conservados.
+        let view = c.operation(&inst("ext-1"), &op("op-1")).unwrap();
+        assert_eq!(view.state, OperationState::Pending);
+        assert_eq!(view.facts.len(), 1);
+        assert_eq!(c.unattributed().len(), 2);
+        assert_eq!(c.operations().len(), 1);
+    }
+
+    #[test]
+    fn invalid_identifiers_preserved_without_attribution() {
+        let mut c = Correlator::new();
+        let outcome = c.ingest(
+            parse_fact_query("/domain/facts?kind=rejected&instance=ext-1&operation=bad\"op")
+                .unwrap(),
+        );
+        match &outcome {
+            IngestOutcome::Unattributed(f) => {
+                assert_eq!(f.reason, UnattributedReason::InvalidOperation);
+                assert_eq!(f.operation_raw.as_deref(), Some("bad\"op"));
+            }
+            other => panic!("esperaba sin atribuir, llegó {other:?}"),
+        }
+        assert!(c.operations().is_empty());
+        assert_eq!(c.unattributed().len(), 1);
+        // El JSON escapa lo crudo: la instantánea no se rompe.
+        let json = c.render_snapshot_json();
+        assert!(json.contains("\\\""), "json={json}");
+        assert!(json.contains("\"unattributed_count\":1"), "json={json}");
+    }
+
+    #[test]
+    fn declared_capabilities_and_violations() {
+        // AC#1: el productor declara; emitir fuera de lo declarado
+        // se conserva y se anota, no se pierde ni se maquilla.
+        let mut c = Correlator::new();
+        c.declare(
+            inst("ext-9"),
+            ProducerCapabilities {
+                acceptance: true,
+                confirmation: true,
+                rejection: false,
+            },
+        );
+        assert_eq!(
+            c.declared_capabilities(&inst("ext-9")),
+            Some(ProducerCapabilities {
+                acceptance: true,
+                confirmation: true,
+                rejection: false,
+            })
+        );
+        let view = feed(&mut c, "ext-9", "op-x", DomainKind::Rejected);
+        assert_eq!(view.state, OperationState::Rejected);
+        assert_eq!(c.violations().len(), 1);
+        assert_eq!(c.violations()[0].kind, DomainKind::Rejected);
+        // Dentro de lo declarado: sin violación nueva. Re-declarar
+        // sustituye y cuenta.
+        feed(&mut c, "ext-9", "op-x", DomainKind::Accepted);
+        assert_eq!(c.violations().len(), 1);
+        c.declare(
+            inst("ext-9"),
+            ProducerCapabilities {
+                acceptance: true,
+                confirmation: true,
+                rejection: true,
+            },
+        );
+        let declared = c.all_declared();
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0].declarations, 2);
+        assert!(declared[0].capabilities.rejection);
+        // Instancia que nunca declaró: sus hechos se atribuyen sin
+        // violación anotada (su ausencia en `capabilities` lo dice).
+        feed(&mut c, "ext-5", "op-y", DomainKind::Rejected);
+        assert_eq!(c.violations().len(), 1);
+    }
+
+    #[test]
+    fn fact_query_parsing_contract() {
+        assert_eq!(parse_fact_query("/domain/facts?kind=bogus"), Err(()));
+        assert_eq!(parse_fact_query("/domain/facts"), Err(()));
+        assert_eq!(
+            parse_fact_query("/domain/facts?kind=accepted&instance=e&operation=o").unwrap(),
+            FactReception::Attributed {
+                instance: inst("e"),
+                operation: op("o"),
+                kind: DomainKind::Accepted,
+            }
+        );
+        // Sin ningún identificador: sin atribuir, motivo el primero.
+        match parse_fact_query("/domain/facts?kind=rejected").unwrap() {
+            FactReception::Unattributed { reason, .. } => {
+                assert_eq!(reason, UnattributedReason::MissingInstance);
+            }
+            other => panic!("esperaba sin atribuir, llegó {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capabilities_query_parsing_contract() {
+        let (instance, caps) = parse_capabilities_query(
+            "/domain/capabilities?instance=ext-1&acceptance=1&confirmation=true&rejection=0",
+        )
+        .unwrap();
+        assert_eq!(instance, inst("ext-1"));
+        assert_eq!(
+            caps,
+            ProducerCapabilities {
+                acceptance: true,
+                confirmation: true,
+                rejection: false,
+            }
+        );
+        assert_eq!(
+            parse_capabilities_query("/domain/capabilities?instance=ext-1&acceptance=1"),
+            Err(())
+        );
+        assert_eq!(
+            parse_capabilities_query(
+                "/domain/capabilities?instance=ext-1&acceptance=quiz&confirmation=1&rejection=1"
+            ),
+            Err(())
+        );
+        assert_eq!(
+            parse_capabilities_query(
+                "/domain/capabilities?acceptance=1&confirmation=1&rejection=1"
+            ),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn producer_line_parsing() {
+        let default = inst("ext-1");
+        assert_eq!(parse_producer_line("# comentario", None).unwrap(), None);
+        assert_eq!(parse_producer_line("   ", None).unwrap(), None);
+        assert_eq!(
+            parse_producer_line("capabilities ext-9 1 1 0", None).unwrap(),
+            Some(ProducerAction::Declare {
+                instance: inst("ext-9"),
+                capabilities: ProducerCapabilities {
+                    acceptance: true,
+                    confirmation: true,
+                    rejection: false,
+                },
+            })
+        );
+        assert_eq!(
+            parse_producer_line("confirmed op-1 ext-1", None).unwrap(),
+            Some(ProducerAction::Fact {
+                instance: Some(inst("ext-1")),
+                operation: Some(op("op-1")),
+                kind: DomainKind::Confirmed,
+            })
+        );
+        // Dos tokens: instancia por defecto de la invocación.
+        assert_eq!(
+            parse_producer_line("rejected op-2", Some(&default)).unwrap(),
+            Some(ProducerAction::Fact {
+                instance: Some(default.clone()),
+                operation: Some(op("op-2")),
+                kind: DomainKind::Rejected,
+            })
+        );
+        // `-`: parámetro omitido a propósito.
+        assert_eq!(
+            parse_producer_line("rejected - ext-1", None).unwrap(),
+            Some(ProducerAction::Fact {
+                instance: Some(inst("ext-1")),
+                operation: None,
+                kind: DomainKind::Rejected,
+            })
+        );
+        assert_eq!(
+            parse_producer_line("rejected - -", None).unwrap(),
+            Some(ProducerAction::Fact {
+                instance: None,
+                operation: None,
+                kind: DomainKind::Rejected,
+            })
+        );
+        // Un token: sin identificadores aunque haya `--instance`.
+        assert_eq!(
+            parse_producer_line("accepted", Some(&default)).unwrap(),
+            Some(ProducerAction::Fact {
+                instance: None,
+                operation: None,
+                kind: DomainKind::Accepted,
+            })
+        );
+        assert!(parse_producer_line("bogus op-1 ext-1", None).is_err());
+        assert!(parse_producer_line("capabilities ext-1 1 1", None).is_err());
+        assert!(parse_producer_line("capabilities ext-1 1 x 1", None).is_err());
+        assert!(parse_producer_line("accepted op\"1 ext-1", None).is_err());
+        assert!(parse_producer_line("accepted op-1 ext-1 sobra", None).is_err());
+    }
+
+    #[test]
+    fn snapshot_json_carries_states_reasons_and_counts() {
+        let mut c = Correlator::new();
+        c.declare(
+            inst("ext-1"),
+            ProducerCapabilities {
+                acceptance: true,
+                confirmation: true,
+                rejection: true,
+            },
+        );
+        feed(&mut c, "ext-1", "op-1", DomainKind::Accepted);
+        feed(&mut c, "ext-1", "op-1", DomainKind::Rejected);
+        feed(&mut c, "ext-1", "op-4", DomainKind::Accepted);
+        c.ingest_unattributed(
+            DomainKind::Rejected,
+            Some("ext-1".to_string()),
+            None,
+            UnattributedReason::MissingOperation,
+        );
+        let json = c.render_snapshot_json();
+        assert!(
+            json.contains("\"operation\":\"op-1\",\"state\":\"conflict\""),
+            "json={json}"
+        );
+        assert!(
+            json.contains("\"visible_acceptance_and_rejection\""),
+            "json={json}"
+        );
+        assert!(
+            json.contains("\"operation\":\"op-4\",\"state\":\"pending\""),
+            "json={json}"
+        );
+        assert!(json.contains("\"reason\":\"missing_operation\""), "json={json}");
+        assert!(json.contains("\"operation_count\":2"), "json={json}");
+        assert!(json.contains("\"unattributed_count\":1"), "json={json}");
+        assert!(json.contains("\"violation_count\":0"), "json={json}");
+    }
+}

@@ -168,6 +168,9 @@ pub enum Source {
     Supervisor,
     /// Fuente de eventos de la sesión, claramente delimitada.
     Session,
+    /// Hechos de dominio de un productor externo (BEG-015): aceptación,
+    /// confirmación o rechazo de una operación, con su instancia.
+    Domain,
     /// La propia ventana (marcadores de hueco).
     Evidence,
 }
@@ -177,6 +180,7 @@ impl Source {
         match self {
             Source::Supervisor => "supervisor",
             Source::Session => "session",
+            Source::Domain => "domain",
             Source::Evidence => "evidence",
         }
     }
@@ -274,7 +278,9 @@ fn fact_cost(kind: &str, detail: &str) -> usize {
 
 /// Escapa una cadena para JSON compacto. Los textos validados ya no
 /// contienen comillas ni controles; el escape es defensa adicional.
-fn json_string(value: &str) -> String {
+/// `pub(crate)`: lo reutiliza `correlation` (BEG-015) para los hechos
+/// de dominio sin duplicar el escapado.
+pub(crate) fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {
