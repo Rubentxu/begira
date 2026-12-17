@@ -96,6 +96,85 @@
       }
       return null;
     }
+    if (event.kind === "webmcp") {
+      // BEG-010 — espejo de validate_event (tabhost.rs) +
+      // parse_snapshot (webmcp.rs). Lista cerrada y consistente:
+      // declarado ⇔ efectos no vacíos; declarativo ⇔ formulario.
+      if (!keysSubset(event, ["kind", "supported", "surface", "enumerable", "tools"])) {
+        return "webmcp-unexpected-keys";
+      }
+      if (typeof event.supported !== "boolean") return "webmcp-invalid-supported";
+      if (typeof event.enumerable !== "boolean") return "webmcp-invalid-enumerable";
+      var surface = event.surface;
+      if (surface !== "document.modelContext" && surface !== "navigator.modelContext" &&
+          surface !== "none") {
+        return "webmcp-invalid-surface";
+      }
+      if (!event.supported && (surface !== "none" || event.enumerable)) {
+        return "webmcp-inconsistent";
+      }
+      if (event.supported && surface === "none") return "webmcp-inconsistent";
+      if (!Array.isArray(event.tools) || event.tools.length > 64 ||
+          (!event.enumerable && event.tools.length > 0)) {
+        return "webmcp-invalid-tools";
+      }
+      var seenNames = new Set();
+      var EFFECTS = ["read", "consequential", "destructive", "open_world"];
+      var tokenOk = function (s, max) {
+        return typeof s === "string" && s.length <= max && !/[=\s&?#]/.test(s) &&
+          Array.from(s).every(function (c) { return c.codePointAt(0) > 31; });
+      };
+      for (var ti = 0; ti < event.tools.length; ti++) {
+        var tool = event.tools[ti];
+        if (!isPlainObject(tool) ||
+            !keysSubset(tool, ["name", "kind", "origin", "frame", "description",
+                                "params", "effects", "effectsStatus",
+                                "formId", "formName", "formLinked"])) {
+          return "webmcp-invalid-tool";
+        }
+        if (typeof tool.name !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(tool.name) ||
+            seenNames.has(tool.name)) {
+          return "webmcp-invalid-tool";
+        }
+        seenNames.add(tool.name);
+        if (tool.kind !== "declarative" && tool.kind !== "imperative") {
+          return "webmcp-invalid-tool";
+        }
+        if (typeof tool.origin !== "string" ||
+            !/^https?:\/\/[^/?#@\s]+$/.test(tool.origin) || tool.origin.length > 512) {
+          return "webmcp-invalid-tool";
+        }
+        if (tool.frame !== "principal") return "webmcp-invalid-tool";
+        if (typeof tool.description !== "string" || tool.description.length > 256 ||
+            !Array.from(tool.description).every(function (c) { return c.codePointAt(0) > 31; })) {
+          return "webmcp-invalid-tool";
+        }
+        if (!Array.isArray(tool.params) || tool.params.length > 32 ||
+            tool.params.some(function (p) { return !tokenOk(p, 64) || p.length === 0; })) {
+          return "webmcp-invalid-tool";
+        }
+        if (!Array.isArray(tool.effects) || tool.effects.length > 4 ||
+            tool.effects.some(function (e) { return EFFECTS.indexOf(e) === -1; }) ||
+            new Set(tool.effects).size !== tool.effects.length) {
+          return "webmcp-invalid-tool";
+        }
+        if (tool.effectsStatus === "declared") {
+          if (tool.effects.length === 0) return "webmcp-invalid-tool";
+        } else if (tool.effectsStatus === "unknown") {
+          if (tool.effects.length !== 0) return "webmcp-invalid-tool";
+        } else {
+          return "webmcp-invalid-tool";
+        }
+        if (!tokenOk(tool.formId, 64) || !tokenOk(tool.formName, 64)) {
+          return "webmcp-invalid-tool";
+        }
+        if (typeof tool.formLinked !== "boolean" ||
+            (tool.kind === "declarative") !== tool.formLinked) {
+          return "webmcp-invalid-tool";
+        }
+      }
+      return null;
+    }
     return "unknown-event-kind";
   }
 
@@ -113,6 +192,11 @@
     var lastError = null;
     var lastHostReply = null;
 
+    // BEG-010 — resumen WebMCP para el panel. La autoridad del
+    // catálogo es el anfitrión (status.webmcp); aquí solo se
+    // conserva la última instantánea aceptada de esta concesión.
+    var EMPTY_WEBMCP = { supported: false, surface: "none", enumerable: false, tools: [] };
+
     function getState() {
       if (!grant) {
         return {
@@ -120,6 +204,7 @@
           pathname: null, capabilities: [], subFrameCount: 0,
           hasHistory: false, hostConnected: portConnected,
           lastError: lastError, lastHostReply: lastHostReply,
+          webmcp: EMPTY_WEBMCP,
         };
       }
       return {
@@ -129,6 +214,7 @@
         subFrameCount: grant.subFrameCount, hasHistory: grant.hasHistory,
         hostConnected: portConnected, lastError: lastError,
         lastHostReply: lastHostReply,
+        webmcp: grant.webmcp || EMPTY_WEBMCP,
       };
     }
 
@@ -274,6 +360,7 @@
         pathname: probe.pathname, capabilities: caps,
         subFrameCount: typeof probe.subFrameCount === "number" ? probe.subFrameCount : 0,
         hasHistory: !!probe.hasHistory,
+        webmcp: null,
       };
       lastError = null;
       if (!port || !portConnected) connectPort();
@@ -300,6 +387,24 @@
         return reason;
       }
       if (msg.event.kind === "route") grant.pathname = msg.event.pathname;
+      if (msg.event.kind === "webmcp") {
+        // Solo se conserva tras validar (arriba): el panel muestra
+        // esta instantánea; el catálogo con identidades lo lleva
+        // el anfitrión. Descubrir no concede nada nuevo.
+        grant.webmcp = {
+          supported: msg.event.supported,
+          surface: msg.event.surface,
+          enumerable: msg.event.enumerable,
+          tools: msg.event.tools.map(function (t) {
+            return {
+              name: t.name, kind: t.kind, origin: t.origin, frame: t.frame,
+              description: t.description, params: t.params.slice(),
+              effects: t.effects.slice(), effectsStatus: t.effectsStatus,
+              formId: t.formId, formName: t.formName, formLinked: t.formLinked,
+            };
+          }),
+        };
+      }
       var sent = postToHost({
         type: "change", tabId: grant.tabId, origin: grant.origin,
         documentId: grant.documentId, event: msg.event,

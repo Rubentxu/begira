@@ -19,12 +19,20 @@
 //! `rejected`. Sin dependencias externas: JSON mínimo propio y framed
 //! I/O con `std`.
 //!
+//! BEG-010: el mismo anfitrión conserva el catálogo WebMCP por
+//! capacidades del documento concedido (ver `src/webmcp.rs`). Solo
+//! ingiere instantáneas de metadatos (`kind:"webmcp"`): jamás
+//! ejecuta herramientas ni concede permisos por descubrirlas, y
+//! la respuesta `status` expone el catálogo activo e invalidado.
+//!
 //! Mensajes de la extensión:
 //! - `{"type":"grant","tabId":N,"origin":"https://…","documentId":"…",
 //!    "pathname":"/…","capabilities":["route","focus","control"],
 //!    "gesture":true}`
 //! - `{"type":"change","tabId":N,"origin":"…","documentId":"…",
 //!    "event":{"kind":"route","pathname":"/…","queryKeys":["id"]}}`
+//! - `{"type":"change",…,"event":{"kind":"webmcp","supported":true,
+//!    "surface":"document.modelContext","enumerable":true,"tools":[…]}}`
 //! - `{"type":"revoke","tabId":N,"reason":"user"}`
 //! - `{"type":"status"}`
 
@@ -61,6 +69,8 @@ pub struct TabHostState {
     seq: u64,
     accepted: u64,
     rejected: u64,
+    /// Catálogo WebMCP del documento concedido (BEG-010).
+    catalog: crate::webmcp::WebMcpCatalog,
 }
 
 impl TabHostState {
@@ -158,6 +168,8 @@ impl TabHostState {
             pathname,
             capabilities,
         });
+        // Documento nuevo: el catálogo anterior no se hereda.
+        self.catalog.clear("documento-nuevo");
         format!(
             "{{\"type\":\"granted\",\"tabId\":{},\"origin\":{},\"documentId\":{}}}",
             tab_id,
@@ -193,6 +205,20 @@ impl TabHostState {
         if let Err(reason) = validate_event(event) {
             return self.reject(reason);
         }
+        // BEG-010: una instantánea WebMCP entra en el catálogo solo
+        // con la misma ligadura completa y orígenes coincidentes;
+        // descubrirla nunca ejecuta nada ni concede nada nuevo.
+        if obj_get_str(event.as_object().unwrap_or(&[]), "kind") == Some("webmcp") {
+            match crate::webmcp::parse_snapshot(event) {
+                Ok(snap) => {
+                    if snap.tools.iter().any(|t| t.origin != grant.origin) {
+                        return self.reject("webmcp-origin-mismatch");
+                    }
+                    self.catalog.apply(&snap);
+                }
+                Err(reason) => return self.reject(reason),
+            }
+        }
         self.seq += 1;
         self.accepted += 1;
         format!("{{\"type\":\"accepted\",\"seq\":{}}}", self.seq)
@@ -214,6 +240,7 @@ impl TabHostState {
         match self.grant.as_ref() {
             Some(g) if g.tab_id == tab_id => {
                 self.grant = None;
+                self.catalog.clear("revocado");
                 "{\"type\":\"revoked\"}".to_string()
             }
             // Revocar sin concesión (o de otra pestaña) es idempotente
@@ -227,7 +254,7 @@ impl TabHostState {
             Some(g) => format!(
                 "{{\"type\":\"status\",\"sharing\":true,\"tabId\":{},\"origin\":{},\
                  \"documentId\":{},\"pathname\":{},\"capabilities\":{},\
-                 \"seq\":{},\"accepted\":{},\"rejected\":{}}}",
+                 \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{}}}",
                 g.tab_id,
                 json_string(&g.origin),
                 json_string(&g.document_id),
@@ -235,13 +262,17 @@ impl TabHostState {
                 json_string_array(&g.capabilities),
                 self.seq,
                 self.accepted,
-                self.rejected
+                self.rejected,
+                self.catalog.to_json()
             ),
             None => format!(
                 "{{\"type\":\"status\",\"sharing\":false,\"tabId\":null,\"origin\":null,\
                  \"documentId\":null,\"pathname\":null,\"capabilities\":[],\
-                 \"seq\":{},\"accepted\":{},\"rejected\":{}}}",
-                self.seq, self.accepted, self.rejected
+                 \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{}}}",
+                self.seq,
+                self.accepted,
+                self.rejected,
+                self.catalog.to_json()
             ),
         }
     }
@@ -316,6 +347,7 @@ fn validate_event(event: &Json) -> Result<(), &'static str> {
             }
             Ok(())
         }
+        "webmcp" => crate::webmcp::parse_snapshot(event).map(|_| ()),
         _ => Err("unknown-event-kind"),
     }
 }

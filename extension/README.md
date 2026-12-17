@@ -72,6 +72,64 @@ anteriores, reconexión del anfitrión (proceso nuevo + reenvío de la
 concesión solo con el gesto vigente) y ausencia total de valores de
 formulario/cuerpos en cualquier mensaje aceptado o en las respuestas.
 
+## BEG-010 — Catálogo WebMCP por capacidades (sin ejecutar)
+
+El observador descubre las capacidades WebMCP del documento
+concedido y el anfitrión las cataloga con identidad y vigencia.
+**Descubrir nunca ejecuta herramientas ni concede permisos**: el
+código no contiene llamada alguna a `executeTool`,
+`registerTool` ni `provideContext`; solo lee metadatos.
+
+Superficie real comprobada empíricamente en Chrome 159
+(Flatpak, CDP a nivel de página, contexto seguro `localhost`):
+
+- Sin flags, `document.modelContext` y `navigator.modelContext`
+  son `undefined` aunque la página declare `<form toolname=…>`:
+  las anotaciones quedan inertes y Begira **no** las cataloga
+  (no finge registros que el navegador no hizo).
+- Con `--enable-features=WebMCP`, existe `document.modelContext`
+  (ya no en `navigator`) con `getTools()`/`registerTool()`. Las
+  herramientas declarativas (formulario con `toolname`,
+  `tooldescription` y parámetros por campo) y las imperativas
+  aparecen en `getTools()` con `name`, `description`,
+  `inputSchema`, `annotations` y `origin`. Re-registrar el mismo
+  nombre sin abortar antes falla (`Duplicate tool name`); retirar
+  es abortar el `AbortSignal`. El dominio CDP `WebMCP` existe
+  (`WebMCP.toolsAdded` con `backendNodeId`), pero sin métodos de
+  listado: la enumeración fiable es `getTools()`.
+
+Qué muestra el catálogo (panel y `status.webmcp` del anfitrión):
+herramienta, origen, marco (`principal`: los subframes no se
+observan), identidad (hash de la definición) y generación,
+parámetros (solo nombres), efectos **declarados** solo si las
+anotaciones afirman alguno en positivo (`readOnlyHint` → `read`,
+etc.) y **desconocidos** en cualquier otro caso — jamás «seguro»
+por defecto —, tipo `declarativa` (con el formulario vinculado:
+`id`/`name`) o `imperativa`. Si el mismo nombre vuelve con otra
+definición, la identidad anterior se invalida (`sustituida`); si
+desaparece, queda retirada; al revocar o navegar, todo el
+catálogo se invalida. Sin superficie, la instantánea dice
+`supported:false` y la observación básica sigue intacta.
+
+Límites declarados: solo marco principal; la clasificación
+declarativa se afirma por coincidencia nombre ↔
+`<form toolname>` en el mismo documento (una imperativa con el
+mismo nombre que un formulario visible se etiquetaría
+declarativa); sin `getTools()` la superficie consta pero las
+herramientas no se enumeran (no se inventan); los efectos
+declarados son lo que la página afirma, no una garantía.
+
+Verificación ejecutada:
+
+```bash
+CARGO_TARGET_DIR="$PWD/target" cargo test              # verde
+node --test "extension/tests/*.test.mjs"               # 24/24
+# Chrome real por CDP (páginas de ensayo versionadas con
+# contadores visibles; detalle en run-webmcp-chrome.mjs):
+node extension/tests/run-webmcp-chrome.mjs http://127.0.0.1:18010 9225 con-flag    # PASS, ejecuciones==0
+node extension/tests/run-webmcp-chrome.mjs http://127.0.0.1:18010 9225 sin-flag    # PASS, ejecuciones==0
+```
+
 ## Contraste en Chrome real — PENDIENTE de ejecutar con sesión gráfica
 
 En esta entrega se intentó un smoke headless con el Flatpak

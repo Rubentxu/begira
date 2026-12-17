@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BEG-010 · Página sin WebMCP</title>
+</head>
+<body>
+  <h1>Ensayo BEG-010 — sin WebMCP</h1>
+  <p>Esta página no declara ni registra herramienta alguna. La
+     observación básica de Begira (ruta, foco, control) debe seguir
+     funcionando sobre ella.</p>
+  <p>Ejecuciones de herramientas: <strong id="contador">0</strong></p>
+  <form id="plain">
+    <label>Nombre <input id="nombre" name="nombre" type="text"></label>
+    <button id="btn-enviar" type="button">Enviar (no hace nada)</button>
+  </form>
+  <script>
+    window.__begiraEnsayo = { executions: 0 };
+    document.getElementById("btn-enviar").addEventListener("click", function () {
+      window.__begiraEnsayo.executions += 1;
+      document.getElementById("contador").textContent =
+        String(window.__begiraEnsayo.executions);
+    });
+  </script>
+</body>
+</html>

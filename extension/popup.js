@@ -7,6 +7,37 @@
 
   var CAP_NAMES = { route: "ruta", focus: "foco", control: "control" };
 
+  // BEG-010 — líneas del catálogo WebMCP para el panel. Sin
+  // superficie se declara la degradación a observación básica; los
+  // efectos no declarados se muestran como desconocidos, jamás
+  // como seguros.
+  function webmcpLines(state) {
+    var wm = state && state.webmcp;
+    if (!state || !state.sharing || !wm || !wm.supported) {
+      return ["WebMCP: sin superficie en esta página (observación básica)"];
+    }
+    if (!wm.enumerable) {
+      return ["WebMCP: superficie " + wm.surface + ", herramientas no enumerables"];
+    }
+    var tools = Array.isArray(wm.tools) ? wm.tools : [];
+    if (tools.length === 0) {
+      return ["WebMCP: superficie " + wm.surface + ", sin herramientas registradas"];
+    }
+    var lines = ["WebMCP (" + tools.length + "):"];
+    tools.slice(0, 8).forEach(function (t) {
+      var kind = t.kind === "declarative" ? "declarativa" : "imperativa";
+      var form = t.formLinked
+        ? ", formulario " + (t.formId || t.formName || "(sin id)")
+        : "";
+      var fx = t.effectsStatus === "declared"
+        ? "efectos: " + (t.effects || []).join(", ")
+        : "efectos desconocidos";
+      lines.push("· " + t.name + " (" + kind + form + ", " + fx + ")");
+    });
+    if (tools.length > 8) lines.push("· … y " + (tools.length - 8) + " más");
+    return lines;
+  }
+
   function renderStateText(state) {
     state = state || {};
     var lines = [];
@@ -24,6 +55,7 @@
         "Cobertura: solo marco principal; " +
         (state.subFrameCount || 0) + " subframe(s) no observados"
       );
+      webmcpLines(state).forEach(function (l) { lines.push(l); });
     } else {
       lines.push("Documento: —");
       lines.push("Capacidades observadas: —");
@@ -34,7 +66,10 @@
     return lines.join("\n");
   }
 
-  globalThis.__begiraPopup = { renderStateText: renderStateText };
+  globalThis.__begiraPopup = {
+    renderStateText: renderStateText,
+    webmcpLines: webmcpLines,
+  };
 
   if (
     typeof document !== "undefined" &&
@@ -48,6 +83,7 @@
       documento: document.getElementById("documento"),
       capacidades: document.getElementById("capacidades"),
       cobertura: document.getElementById("cobertura"),
+      webmcp: document.getElementById("webmcp"),
       anfitrion: document.getElementById("anfitrion"),
       error: document.getElementById("error"),
       compartir: document.getElementById("btn-compartir"),
@@ -70,10 +106,12 @@
         els.cobertura.textContent =
           "solo marco principal; " + (state.subFrameCount || 0) +
           " subframe(s) no observados";
+        if (els.webmcp) els.webmcp.textContent = webmcpLines(state).join(" ");
       } else {
         els.documento.textContent = "—";
         els.capacidades.textContent = "—";
         els.cobertura.textContent = "—";
+        if (els.webmcp) els.webmcp.textContent = "—";
       }
       els.anfitrion.textContent = state.hostConnected ? "conectado" : "no conectado";
       if (els.error) els.error.textContent = state.lastError ? "Aviso: " + state.lastError : "";
