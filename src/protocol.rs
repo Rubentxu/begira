@@ -134,6 +134,25 @@ pub enum Route {
     /// BEG-015: correlación por operación (`GET /domain/operations`,
     /// o una sola con `?instance=...&operation=...`).
     DomainOperations,
+    /// Turno de escritura revocable (BEG-022): `GET /turn` consulta
+    /// el estado del arriendo sin exponer token ni contenido.
+    Turn,
+    /// `POST /turn/grant?holder=H&action=A&rev=N&ttl_ms=T` concede el
+    /// turno único ligado a (destino, acción, revisión, vencimiento,
+    /// generación); un segundo escritor recibe 409 `turn_held`.
+    TurnGrant,
+    /// `POST /turn/effect?token=&generation=&destination=&action=&rev=&seq=&data=`
+    /// revalida el arriendo antes de enviar las teclas (`data`
+    /// percent-codificado); el efecto queda incierto hasta reconciliar.
+    TurnEffect,
+    /// `POST /turn/reconcile?token=&generation=&seq=&verdict=applied|not_applied`
+    /// reconcilia un efecto incierto tras observar la pantalla.
+    TurnReconcile,
+    /// `POST /turn/return?token=&generation=` devuelve el turno.
+    TurnReturn,
+    /// `POST /turn/revoke?generation=N[&token=]` intervención humana:
+    /// cancela lo no enviado y devuelve el turno.
+    TurnRevoke,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -167,6 +186,12 @@ impl Request {
             "/domain/capabilities" => Some(Route::DomainCapabilities),
             "/domain/facts" => Some(Route::DomainFacts),
             "/domain/operations" => Some(Route::DomainOperations),
+            "/turn" => Some(Route::Turn),
+            "/turn/grant" => Some(Route::TurnGrant),
+            "/turn/effect" => Some(Route::TurnEffect),
+            "/turn/reconcile" => Some(Route::TurnReconcile),
+            "/turn/return" => Some(Route::TurnReturn),
+            "/turn/revoke" => Some(Route::TurnRevoke),
             _ => None,
         }
     }
@@ -178,8 +203,11 @@ impl Request {
             }
             Some(Route::Revoke) => self.method == "DELETE" || self.method == "POST",
             Some(Route::Mark) => self.method == "POST" || self.method == "DELETE" || self.method == "GET",
-            Some(Route::Marks) | Some(Route::Evidence) | Some(Route::DomainOperations)
-            | Some(Route::Guide) => self.method == "GET",
+            Some(Route::Marks)
+            | Some(Route::Evidence)
+            | Some(Route::DomainOperations)
+            | Some(Route::Guide)
+            | Some(Route::Turn) => self.method == "GET",
             Some(Route::Resize)
             | Some(Route::DomainCapabilities)
             | Some(Route::DomainFacts)
@@ -187,7 +215,12 @@ impl Request {
             | Some(Route::GuideHint)
             | Some(Route::GuidePause)
             | Some(Route::GuideResume)
-            | Some(Route::GuideAbandon) => self.method == "POST",
+            | Some(Route::GuideAbandon)
+            | Some(Route::TurnGrant)
+            | Some(Route::TurnEffect)
+            | Some(Route::TurnReconcile)
+            | Some(Route::TurnReturn)
+            | Some(Route::TurnRevoke) => self.method == "POST",
             None => false,
         }
     }
@@ -513,6 +546,26 @@ mod tests {
         assert!(!r.method_allowed());
         let r = parse_request_head("POST /domain/operations HTTP/1.1\r\n\r\n").unwrap();
         assert!(!r.method_allowed());
+    }
+
+    #[test]
+    fn turn_routes_and_methods() {
+        for (target, route) in [
+            ("/turn", Route::Turn),
+            ("/turn/grant", Route::TurnGrant),
+            ("/turn/effect", Route::TurnEffect),
+            ("/turn/reconcile", Route::TurnReconcile),
+            ("/turn/return", Route::TurnReturn),
+            ("/turn/revoke", Route::TurnRevoke),
+        ] {
+            let method = if route == Route::Turn { "GET" } else { "POST" };
+            let r = parse_request_head(&format!("{method} {target} HTTP/1.1\r\n\r\n")).unwrap();
+            assert_eq!(r.route(), Some(route), "{target}");
+            assert!(r.method_allowed(), "{target}");
+            let wrong = if method == "GET" { "POST" } else { "GET" };
+            let r = parse_request_head(&format!("{wrong} {target} HTTP/1.1\r\n\r\n")).unwrap();
+            assert!(!r.method_allowed(), "{wrong} {target}");
+        }
     }
 
     #[test]

@@ -7,12 +7,14 @@
 //!
 //! Entradas privadas: la esclava nace con ECHO y ECHONL desactivados,
 //! así el eco de la disciplina de línea nunca entra en la salida. El
-//! producto no expone ningún camino para escribir hacia la PTY
-//! (`write_input` existe solo para las pruebas del adaptador y no lo
-//! usa ni `serve` ni ningún cliente): lo tecleado no forma parte de
-//! la vista ni del replay. Si un programa hijo reactivara ECHO, el
-//! eco sería indistinguible de su salida (límite documentado; las
-//! aplicaciones que piden secretos desactivan el eco ellas mismas).
+//! único camino para escribir hacia la PTY es el turno revocable de
+//! BEG-022 (`turn.rs`, servido por `serve`): ningún otro cliente ni
+//! ruta escribe en el máster, y lo tecleado sigue sin formar parte de
+//! la vista ni del replay. (`write_input` es `pub(crate)` y solo lo
+//! llaman ese camino y las pruebas del adaptador.) Si un programa
+//! hijo reactivara ECHO, el eco sería indistinguible de su salida
+//! (límite documentado; las aplicaciones que piden secretos
+//! desactivan el eco ellas mismas).
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -38,6 +40,7 @@ extern "C" {
     fn setenv(name: *const std::ffi::c_char, value: *const std::ffi::c_char, overwrite: i32)
         -> i32;
     fn isatty(fd: i32) -> i32;
+    fn tcgetpgrp(fd: i32) -> i32;
     fn _exit(status: i32) -> !;
 }
 
@@ -148,11 +151,28 @@ impl PtyHandle {
         )
     }
 
-    /// Escribe hacia la PTY (dirección de entrada del hijo). El
-    /// producto no lo usa: existe para probar que la entrada tecleada
-    /// queda fuera de la salida, el replay y la vista.
-    #[allow(dead_code)]
-    pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
+    /// Grupo de procesos en primer plano de la terminal
+    /// (`tcgetpgrp` sobre el máster). Es la señal que BEG-022 usa
+    /// para detectar que el programa en primer plano cambió
+    /// respecto al previsto al conceder el turno: `None` si la
+    /// consulta falla (el turno falla cerrado ante `None`).
+    pub(crate) fn foreground_pgrp(&self) -> Option<i32> {
+        // SAFETY: tcgetpgrp sobre nuestro máster; sin precondiciones
+        // más allá de un fd válido, que es el caso.
+        let rc = unsafe { tcgetpgrp(self.master.as_raw_fd()) };
+        if rc > 0 {
+            Some(rc)
+        } else {
+            None
+        }
+    }
+
+    /// Escribe hacia la PTY (dirección de entrada del hijo). Único
+    /// camino productivo: el turno de BEG-022 en `serve` (tras
+    /// revalidar el arriendo). Las pruebas del adaptador lo usan
+    /// para probar que la entrada tecleada queda fuera de la
+    /// salida, el replay y la vista.
+    pub(crate) fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
         let mut m = self.master.try_clone()?;
         m.write_all(bytes)
     }
