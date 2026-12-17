@@ -2,9 +2,11 @@
 // chrome.* simuladas; el anfitrión Native Messaging es el binario
 // real (`begira tab-host`) por stdio con frames LE+JSON.
 //
-// Ejecutar (desde la raíz del repo):
-//   CARGO_TARGET_DIR="$PWD/target" cargo build
-//   node --test "extension/tests/*.test.mjs"
+// Ejecutar (desde la raíz del repo) con las puertas de BEG-042:
+//   node lab/042-puertas/run-puertas.mjs             (puro + integración)
+//   node lab/042-puertas/run-puertas.mjs --sin-host  (integración bloqueada)
+// Este fichero es mixto: sus casos puros y los dependientes del
+// anfitrión se seleccionan por nombre según extension/tests/puertas.json.
 // (target local: con target-dir global compartido entre worktrees,
 // el binario «begira» puede ser el de otro worker — ver README).
 //
@@ -15,27 +17,13 @@
 // refleja estado; reconexión del anfitrión; dejar de compartir.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { assertHostOnce, resolveBin } from "./host-bin.mjs";
 
 const EXT = fileURLToPath(new URL("../", import.meta.url));
-function resolveBin() {
-  if (process.env.BEGIRA_BIN) return process.env.BEGIRA_BIN;
-  const local = fileURLToPath(new URL("../../target/debug/begira", import.meta.url));
-  if (existsSync(local)) return local;
-  // El target-dir puede estar redirigido (config de cargo): metadata manda.
-  try {
-    const out = execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], {
-      cwd: fileURLToPath(new URL("../../", import.meta.url)),
-      encoding: "utf8",
-    });
-    const candidate = `${JSON.parse(out).target_directory}/debug/begira`;
-    if (existsSync(candidate)) return candidate;
-  } catch { /* cae al error claro de abajo */ }
-  return local;
-}
 const BIN = resolveBin();
 const SECRET = "SECRET_FORM_VALUE_XYZ";
 const TAB = { id: 7, url: "https://app.example/work?session=SECRET_COOKIE" };
@@ -72,7 +60,7 @@ async function waitFor(fn, ms = 4000) {
 // ── Anfitrión real por stdio (frames LE) ──────────────────────────
 class FramedHost {
   constructor() {
-    assert.ok(existsSync(BIN), `binario no encontrado: ${BIN} — ejecuta «cargo build» primero`);
+    assertHostOnce(); // comprobación única por proceso (BEG-042)
     this.child = spawn(BIN, ["tab-host"], { stdio: ["pipe", "pipe", "pipe"] });
     this.child.stderr.on("data", () => {});
     this.buf = Buffer.alloc(0);

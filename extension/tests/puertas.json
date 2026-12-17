@@ -1,0 +1,98 @@
+{
+  "tarea": "BEG-042",
+  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 58; si un nombre cambia sin actualizar este manifiesto, el conteo por fichero no cuadra y la corrida se marca fallida.",
+  "niveles": {
+    "puro": {
+      "esperadas": 42,
+      "requiere_binario": false,
+      "ficheros": {
+        "atspi-guide.test.mjs": [
+          "guía: ráfaga idéntica anuncia una sola vez y cuenta el resto",
+          "guía: pausa por teclado detiene anuncios sin mover el foco",
+          "guía: consulta por teclado no roba el foco ni repite sola",
+          "guía: vacío nunca se anuncia ni se inventa",
+          "guía: teclas ajenas a la guía no anuncian",
+          "guía: el manifiesto de producción sigue sin debugger ni host_permissions"
+        ],
+        "ax-inspect.test.mjs": [
+          "nombre: aria-labelledby une las fuentes en orden",
+          "nombre: aria-label gana al contenido; <label> nombra al input",
+          "sin nombre: null declarado y el value jamás es el nombre",
+          "roles implícitos y explícito; estados focused/disabled/checked",
+          "contexto mínimo: fieldset con leyenda como contenedor",
+          "tabulación observable: tabindex>0 primero; -1, disabled y oculto fuera",
+          "veredicto de retorno: vuelve/no vuelve y orden conservado",
+          "escape de tabulación: primer id fuera del diálogo",
+          "panel por teclado: flechas/Home/End/Enter sin envoltura",
+          "panel real: navegar jamás llama a focus() sobre las opciones",
+          "producción intacta: manifiesto sin debugger ni host_permissions"
+        ],
+        "background.test.mjs": [
+          "sin gesto no hay observación ni mensajes al anfitrión",
+          "panel: muestra origen, documento, capacidades y cobertura (AC#1)"
+        ],
+        "content.test.mjs": [
+          "probe describe origen, documento y capacidades sin valores",
+          "route lleva solo pathname, nombres de clave y hash-ruta limpia",
+          "foco en un control emite tag/role, jamás su valor",
+          "cambio de ruta detectado por sondeo; parar silencia todo"
+        ],
+        "style-inspect.test.mjs": [
+          "truncamiento: medición con tolerancia y recorte exigido",
+          "token: defecto solo con referencia aplicable y desviación real",
+          "evidencia visual: omitida con excluidos, clip acotado si no",
+          "inspección correlaciona geometría, estilo, fuente, variante, tema y regla",
+          "sin referencia en la página: propuesta, jamás defecto",
+          "control negativo sin truncamiento: geometría limpia y token conforme",
+          "campo excluido en la región: visual omitida y ningún valor filtrado",
+          "tema oscuro por clase en la raíz",
+          "producción intacta: manifiesto sin debugger ni host_permissions"
+        ],
+        "web-delegate.test.mjs": [
+          "ejecutor: identidad concedida coincide y despacha una sola vez",
+          "ejecutor: sustituida tras el permiso no despacha (identidad distinta)",
+          "ejecutor: sin superficie no despacha; rechazo de executeTool es incierto"
+        ],
+        "webmcp-content.test.mjs": [
+          "clasifica declarativa con formulario e imperativa con efectos declarados, sin ejecutar",
+          "sin anotaciones afirmativas los efectos son desconocidos, nunca seguros",
+          "sin superficie: supported:false y la observación básica sigue emitiendo",
+          "superficie histórica en navigator se reconoce como tal",
+          "superficie sin getTools: apoyada pero no enumerable, sin inventar herramientas",
+          "sustitución y retirada emiten instantáneas nuevas; contadores a cero"
+        ],
+        "webmcp.test.mjs": [
+          "panel: muestra declarativa/imperativa, formulario, efectos y degradación"
+        ]
+      }
+    },
+    "integracion": {
+      "esperadas": 16,
+      "requiere_binario": true,
+      "ficheros": {
+        "background.test.mjs": [
+          "gesto explícito comparte solo esta pestaña y su documento",
+          "otra pestaña, iframe, otro origen y otro documento no heredan",
+          "ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+          "navegación invalida referencias antiguas (tabs.onUpdated loading)",
+          "cambio de origen y cierre de pestaña revocan al instante",
+          "dejar de compartir detiene al observador y al anfitrión",
+          "reconexión del anfitrión: la concesión se reenvía solo con gesto vigente"
+        ],
+        "web-delegate.test.mjs": [
+          "identidad JS == identidad Rust para la misma instantánea",
+          "anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+          "anfitrión: navegación invalida la ejecución pendiente",
+          "anfitrión: incierto no se reenvía y reconcilia por observación",
+          "anfitrión: silencio bloquea la concesión y deja cero escrituras"
+        ],
+        "webmcp.test.mjs": [
+          "instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+          "sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+          "efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+          "revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+        ]
+      }
+    }
+  }
+}
