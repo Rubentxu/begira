@@ -2,20 +2,31 @@
   "schema_resultado": "begira.regresion/1",
   "veredicto": "PASS",
   "via": "Playwright real (Python, sync API)",
+  "navegador_lanzado": true,
+  "vinculo_validado": {
+    "identidad": "finding-2632576-1797551696863196554-0",
+    "canal_fino": "teclado",
+    "canal_declarado": "operator"
+  },
   "hallazgo": {
-    "id": "beg026-sintetico-001",
+    "id": "finding-2632576-1797551696863196554-0",
     "schema": "begira.finding/1",
     "build": "0.1.0",
-    "journey": "exportar-png-por-teclado",
-    "step_id": "exportar",
-    "channel": "teclado",
-    "fichero": "hallazgo-ensayo.json",
-    "atribucion_humana": "persona",
+    "begira_version": "0.1.0",
+    "app_version": "ensayo-beg058-1.0",
+    "journey": "locate-project",
+    "step_id": "confirm-folder",
+    "channel": "operator",
+    "fichero": "hallazgo-exportado.json",
+    "huella_sha256_antes": "d481367a3a73d47b3e2a41ddeb01b2f3a4944b9b956aef5de808ed1e07a620ed",
+    "huella_sha256_despues": "d481367a3a73d47b3e2a41ddeb01b2f3a4944b9b956aef5de808ed1e07a620ed",
+    "sin_cambios": true,
+    "atribucion_humana": null,
     "atribucion_humana_reescrita": false
   },
   "revision": {
-    "git": "16b5fb59721ab012871ad14007b2c809ee39748d",
-    "rama": "feat/beg-026-regresion"
+    "git": "19a2a70846c426b2353159461a7ff882bc07662c",
+    "rama": "feat/beg-058-regresion"
   },
   "entorno": {
     "playwright_python": "1.66.0",
@@ -23,11 +34,16 @@
     "playwright_browsers_path": "/tmp/beg026-pw-browsers",
     "canal": "teclado real page.keyboard (Tab/Enter); click solo para el foco inicial en el campo y en el adverso de atajo, nunca sobre el control bajo regresión",
     "perfil": "un browser.new_context() nuevo por corrida (vacío: sin cookies ni storage heredados)",
-    "origen": "http://127.0.0.1:39705 (servidor local efímero del arnés)",
+    "origen": "http://127.0.0.1:38385 (servidor local efímero del arnés)",
     "datos": "100 % sintéticos de ensayo; sin credenciales ni producción"
   },
   "escenario": {
-    "nota": "Bloque añadido solo por esta fixture de ensayo para mapear el hallazgo a las páginas versionadas; no forma parte del esquema begira.finding/1 del binario.",
+    "schema": "begira.escenario-regresion/1",
+    "nota": "Escenario de prueba aprobado por separado del hallazgo (BEG-058): el ejecutor lo consume junto a la exportación real sin escribir nada dentro del JSON del hallazgo. La revisión efímera de la preview (BEG-053) no persiste en la exportación; el vínculo es identidad + canal.",
+    "vinculo": {
+      "hallazgo_id": "finding-2632576-1797551696863196554-0",
+      "canal": "teclado"
+    },
     "pagina_defectuosa": "tests/pages/channel-form-bloqueado.html",
     "pagina_corregida": "tests/pages/channel-form-corregido.html",
     "control": "exportar-png",
@@ -54,16 +70,14 @@
     ]
   },
   "intento_humano": {
-    "atribucion": "persona",
+    "atribucion": null,
     "hechos_del_hallazgo": {
-      "channel": "teclado",
-      "outcome": "fallo",
-      "attribution": "persona",
-      "reason": "tabulacion_sin_foco_en_exportar",
-      "evidence_present": [
-        "contador_teclado"
-      ],
-      "evidence_satisfied": false,
+      "channel": "operator",
+      "outcome": "no_evidence",
+      "attribution": null,
+      "reason": "awaiting_command",
+      "evidence_present": [],
+      "evidence_satisfied": null,
       "hints_emitted_before": null,
       "hints_emitted": 0,
       "actions_emitted": 0,
@@ -74,6 +88,38 @@
   },
   "intento_automatico": {
     "defectuosa": {
+      "perfil": "limpio-1",
+      "huella_documento_inicial_sha256": "cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c",
+      "version_pagina": "formulario-bloqueo-v1",
+      "cookies_al_inicio": [],
+      "centinela_cookie_ausente": true,
+      "localstorage_al_inicio": 0,
+      "centinela_ls_ausente": true,
+      "secuencia_tab": [
+        "limpiar",
+        "BODY",
+        "nombre",
+        "limpiar",
+        "BODY",
+        "nombre",
+        "limpiar",
+        "BODY"
+      ],
+      "control_alcanzado_por_tab": false,
+      "contador_teclado_dom": "0",
+      "estado_dom": "Sin exportar",
+      "counts_pagina": {
+        "raton": 0,
+        "teclado": 0,
+        "agente": 0,
+        "desconocido": 0
+      },
+      "veredicto": "ROJO",
+      "aserto_fallido": "exportar-png inalcanzable por tabulación: la secuencia de Tab (limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY) jamás enfocó el control; contador_teclado=0"
+    },
+    "defectuosa_perfil2": {
+      "perfil": "limpio-2",
+      "huella_documento_inicial_sha256": "cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c",
       "version_pagina": "formulario-bloqueo-v1",
       "cookies_al_inicio": [],
       "centinela_cookie_ausente": true,
@@ -102,6 +148,8 @@
       "aserto_fallido": "exportar-png inalcanzable por tabulación: la secuencia de Tab (limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY) jamás enfocó el control; contador_teclado=0"
     },
     "corregida": {
+      "perfil": "limpio-1",
+      "huella_documento_inicial_sha256": "cc3de01c154a72132e7b2cf01be7ca0772432332290ccf11ff599505806e3b0a",
       "version_pagina": "formulario-corregido-v1",
       "cookies_al_inicio": [],
       "centinela_cookie_ausente": true,
@@ -138,13 +186,13 @@
     "cookie_centinela": "centinela_humana_beg026",
     "localstorage_centinela": "centinela_ls_beg026",
     "snapshot_humano_antes": {
-      "url": "http://127.0.0.1:39705/tests/pages/channel-form-corregido.html",
+      "url": "http://127.0.0.1:38385/tests/pages/channel-form-corregido.html",
       "nombre": "persona-sintetica",
       "contador_teclado": "0",
       "estado": "Sin exportar"
     },
     "snapshot_humano_despues": {
-      "url": "http://127.0.0.1:39705/tests/pages/channel-form-corregido.html",
+      "url": "http://127.0.0.1:38385/tests/pages/channel-form-corregido.html",
       "nombre": "persona-sintetica",
       "contador_teclado": "0",
       "estado": "Sin exportar"
@@ -163,12 +211,27 @@
       "detalle": "secuencia=limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY aserto=exportar-png inalcanzable por tabulación: la secuencia de Tab (limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY) jamás enfocó el control; contador_teclado=0"
     },
     {
+      "check": "defectuosa ROJO también en el segundo perfil limpio",
+      "ok": true,
+      "detalle": "huella2=cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c"
+    },
+    {
+      "check": "huella del documento inicial idéntica en dos perfiles limpios",
+      "ok": true,
+      "detalle": "limpio-1=cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c limpio-2=cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c"
+    },
+    {
       "check": "corregida VERDE por el mismo teclado (Tab+Enter real)",
       "ok": true,
       "detalle": "secuencia=exportar-png contador_teclado=1 estado=Exportado PNG vía teclado (total=1)"
     },
     {
       "check": "defectuosa: contexto limpio (sin centinelas heredadas)",
+      "ok": true,
+      "detalle": "cookies=[] localStorage=0"
+    },
+    {
+      "check": "defectuosa2: contexto limpio (sin centinelas heredadas)",
       "ok": true,
       "detalle": "cookies=[] localStorage=0"
     },
@@ -185,7 +248,12 @@
     {
       "check": "pestaña humana intacta tras ambas corridas",
       "ok": true,
-      "detalle": "antes={'url': 'http://127.0.0.1:39705/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'} despues={'url': 'http://127.0.0.1:39705/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'}"
+      "detalle": "antes={'url': 'http://127.0.0.1:38385/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'} despues={'url': 'http://127.0.0.1:38385/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'}"
+    },
+    {
+      "check": "fichero del hallazgo sin cambios tras las corridas (huella sha256)",
+      "ok": true,
+      "detalle": "antes=d481367a3a73d47b3e2a41ddeb01b2f3a4944b9b956aef5de808ed1e07a620ed despues=d481367a3a73d47b3e2a41ddeb01b2f3a4944b9b956aef5de808ed1e07a620ed"
     }
   ]
 }
