@@ -26,6 +26,7 @@ mod guide;
 mod mcp;
 mod mcpclient;
 mod notice;
+mod otlp;
 mod pipelinek;
 mod process;
 mod protocol;
@@ -89,6 +90,9 @@ fn main() {
         // BEG-015: productor externo de hechos de dominio (proceso
         // separado del supervisor que correlaciona; guion por stdin).
         Some("ext-producer") => cmd_ext_producer(&args[1..]),
+        // BEG-029: emisor externo OTLP/JSON (proceso separado del
+        // supervisor que ingiere y explica; una carga por línea).
+        Some("otlp-producer") => cmd_otlp_producer(&args[1..]),
         // BEG-020: servidor MCP de solo lectura por stdio, ligado a
         // un único socket fijado al arrancar (`--socket` obligatorio).
         Some("mcp") => cmd_mcp(&args[1..]),
@@ -254,6 +258,24 @@ fn print_help() {
          \x20                                 terminaciones); sin identificador =\n\
          \x20                                 hecho conservado sin atribuir.\n\
          \n\
+         begira otlp-producer --socket RUTA\n\
+         \x20                                 Emisor externo OTLP/JSON de prueba\n\
+         \x20                                 (BEG-029): proceso aparte que lee una\n\
+         \x20                                 carga OTLP/JSON por línea de stdin\n\
+         \x20                                 (`#` comenta) y la envía a\n\
+         \x20                                 POST /v1/traces del supervisor, que\n\
+         \x20                                 la sanea (lista cerrada de campos;\n\
+         \x20                                 cabeceras, contenido y atributos\n\
+         \x20                                 ajenos se descartan contados) y\n\
+         \x20                                 correlaciona solo por traceId,\n\
+         \x20                                 parentSpanId, links y el enlace\n\
+         \x20                                 begira.instance+begira.operation\n\
+         \x20                                 (BEG-015) — nunca por reloj.\n\
+         \x20                                 Explicación por traza (medido,\n\
+         \x20                                 solapamiento, sin señal, parcial)\n\
+         \x20                                 en GET /v1/traces/explain?trace_id=ID;\n\
+         \x20                                 listado en GET /v1/traces.\n\
+         \n\
          begira mcp --socket RUTA          Servidor MCP de solo lectura por stdio
          \x20                                (BEG-020, protocolo 2025-06-18) para la
          \x20                                única sesión de RUTA, fijada al arrancar:
@@ -318,6 +340,8 @@ fn print_help() {
          \x20   curl -X POST --unix-socket RUTA 'http://localhost/domain/capabilities?instance=I&acceptance=true&confirmation=true&rejection=true'\n\
          \x20   curl -X POST --unix-socket RUTA 'http://localhost/domain/facts?instance=I&operation=O&kind=accepted'\n\
          \x20   curl --unix-socket RUTA http://localhost/domain/operations\n\
+         \x20   curl -X POST --unix-socket RUTA -H 'Content-Type: application/json' --data-binary @traza.json http://localhost/v1/traces\n\
+         \x20   curl --unix-socket RUTA 'http://localhost/v1/traces/explain?trace_id=ID'\n\
          \n\
          begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
@@ -520,6 +544,42 @@ fn parse_client_socket(args: &[String]) -> Result<ClientArgs, String> {
 /// `begira mcp --socket RUTA` (BEG-020): servidor MCP de solo
 /// lectura por stdio ligado a una única sesión. Sin `--socket` no
 /// hay sesión que fijar: error de uso.
+fn cmd_otlp_producer(args: &[String]) -> i32 {
+    let mut socket: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("begira otlp-producer: --socket necesita una ruta");
+                    return 2;
+                };
+                socket = Some(PathBuf::from(v));
+            }
+            other => {
+                eprintln!("begira otlp-producer: argumento no reconocido: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(socket) = socket else {
+        eprintln!(
+            "begira otlp-producer: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)"
+        );
+        return 2;
+    };
+    if !socket.exists() {
+        eprintln!(
+            "begira otlp-producer: el socket no existe: {}",
+            socket.display()
+        );
+        return 1;
+    }
+    otlp::run_external_sender(&socket)
+}
+
 fn cmd_mcp(args: &[String]) -> i32 {
     let mut socket: Option<PathBuf> = None;
     let mut i = 0;

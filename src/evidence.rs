@@ -171,6 +171,9 @@ pub enum Source {
     /// Hechos de dominio de un productor externo (BEG-015): aceptación,
     /// confirmación o rechazo de una operación, con su instancia.
     Domain,
+    /// Ingesta OTLP saneada (BEG-029): solo metadatos de conteo,
+    /// nunca contenido de las trazas.
+    Otlp,
     /// La propia ventana (marcadores de hueco).
     Evidence,
 }
@@ -181,6 +184,7 @@ impl Source {
             Source::Supervisor => "supervisor",
             Source::Session => "session",
             Source::Domain => "domain",
+            Source::Otlp => "otlp",
             Source::Evidence => "evidence",
         }
     }

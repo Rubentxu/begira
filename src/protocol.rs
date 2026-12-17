@@ -159,6 +159,12 @@ pub enum Route {
     /// PID reutilizado) y la presión PSI de su grupo cgroup v2,
     /// degradando por campo cuando algo no es legible.
     Process,
+    /// BEG-029: ingesta OTLP/JSON (`POST /v1/traces`, cuerpo JSON)
+    /// y listado de trazas (`GET /v1/traces`).
+    Traces,
+    /// BEG-029: explicación de una traza
+    /// (`GET /v1/traces/explain?trace_id=...`).
+    TraceExplain,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -199,6 +205,8 @@ impl Request {
             "/turn/return" => Some(Route::TurnReturn),
             "/turn/revoke" => Some(Route::TurnRevoke),
             "/process" => Some(Route::Process),
+            "/v1/traces" => Some(Route::Traces),
+            "/v1/traces/explain" => Some(Route::TraceExplain),
             _ => None,
         }
     }
@@ -214,6 +222,8 @@ impl Request {
             | Some(Route::DomainOperations)
             | Some(Route::Guide)
             | Some(Route::Turn) => self.method == "GET",
+            Some(Route::TraceExplain) => self.method == "GET",
+            Some(Route::Traces) => self.method == "GET" || self.method == "POST",
             Some(Route::Resize)
             | Some(Route::DomainCapabilities)
             | Some(Route::DomainFacts)
@@ -275,6 +285,21 @@ pub fn parse_timeout_ms(target: &str) -> Result<Option<u64>, ()> {
         }
     }
     Ok(None)
+}
+
+/// `Content-Length` de la cabecera HTTP (solo para enmarcar el
+/// cuerpo de `POST /v1/traces`, BEG-029). Las cabeceras nunca se
+/// conservan ni se exponen: aquí solo se lee su longitud.
+pub fn content_length(head: &str) -> Option<usize> {
+    for line in head.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().ok();
+        }
+    }
+    None
 }
 
 /// Valor crudo de un parámetro de query (`clave=valor`), si aparece.
