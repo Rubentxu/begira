@@ -1,0 +1,2 @@
+S	begira.clipping/1	ev-037-hueco	1	0	0	1
+V	obj-x	no_afirmable	-	hueco_relevante

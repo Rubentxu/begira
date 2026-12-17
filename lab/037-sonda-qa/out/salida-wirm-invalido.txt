@@ -1,0 +1,1 @@
+X	invalid_batch	lote inválido: unidad fuera del vocabulario en seq 1: "zz"

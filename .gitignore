@@ -32,3 +32,6 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# BEG-037: herramientas de laboratorio descargadas (whamm), nunca commitear
+.lab-tools/

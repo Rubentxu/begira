@@ -1,0 +1,16 @@
+[package]
+name = "begira-lab-037-runner"
+version = "0.1.0"
+edition = "2021"
+description = "BEG-037 laboratorio: runner wasmtime minimo para comparar original y copia instrumentada del guest clipping"
+license = "MIT"
+
+# Crate de laboratorio independiente del paquete principal: no forma
+# parte del workspace de Begira ni se enlaza en producción.
+[workspace]
+
+[dependencies]
+wasmtime = { version = "46", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "anyhow"] }
+
+[profile.release]
+opt-level = 2

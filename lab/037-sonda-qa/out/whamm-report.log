@@ -1,0 +1,4 @@
+
+thread 'main' (1665503) panicked at /home/rubentxu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/whamm-2.0.1/src/emitter/rewriting/visiting_emitter.rs:1435:17:
+not implemented: Your target Wasm has no main or start function...we do not support report variables in this scenario.
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

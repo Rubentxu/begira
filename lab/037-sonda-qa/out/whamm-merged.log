@@ -1,0 +1,4 @@
+
+thread 'main' (1665627) panicked at /home/rubentxu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/whamm-2.0.1/src/lang_features/libraries/actions.rs:37:13:
+not implemented: Have not implemented support for merging core library code.
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
