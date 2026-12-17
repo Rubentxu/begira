@@ -228,15 +228,17 @@ fn print_help() {
          \x20                                 Sin opciones evalúa el paso actual; --help pide ayuda\n\
          \x20                                 (conserva el tramo autónomo); --report separa éxito,\n\
          \x20                                 fallo y falta de evidencia por canal.\n\
-         begira finding --socket RUTA preview [--step ID]\n\
+         begira finding --socket RUTA preview [--step ID] [--app-version VERSION]\n\
          \x20                                 Hallazgo local (BEG-025, --findings-dir): previsualiza\n\
          \x20                                 paso, canal, build, criterio, hechos, hipótesis y\n\
-         \x20                                 reproducción, sin texto de pantalla.\n\
-         begira finding --socket RUTA save --fragments LISTA [--step ID]\n\
+         \x20                                 reproducción, sin texto de pantalla. Emite la revisión\n\
+         \x20                                 efímera del conjunto (BEG-053) que el guardado exige.\n\
+         begira finding --socket RUTA save --fragments LISTA --revision REV [--step ID] [--app-version VERSION]\n\
          \x20                                 Guarda SOLO los fragmentos elegidos (criterio, hechos,\n\
          \x20                                 hipotesis, reproduccion, marcas, pantalla); sin esta\n\
          \x20                                 elección explícita no se guarda nada. `pantalla` es\n\
-         \x20                                 texto libre y solo entra si se elige.\n\
+         \x20                                 texto libre y solo entra si se elige. Si el contenido\n\
+         \x20                                 cambió desde la preview, el guardado se rechaza (409).\n\
          begira finding --socket RUTA list | show --id ID [--format json|md] | delete --id ID\n\
          \x20                                 Lista (resúmenes), exporta el informe local (JSON o\n\
          \x20                                 Markdown, sin publicar nada) y borra sin tocar a los\n\
@@ -2446,11 +2448,17 @@ fn cmd_finding(args: &[String]) -> i32 {
         return 2;
     };
     let step = find_opt(args, "--step");
+    let app_version = find_opt(args, "--app-version");
     let (method, target) = match verb {
         "preview" => {
             let mut t = "/findings/preview".to_string();
+            let mut sep = "?";
             if let Some(step) = &step {
-                t.push_str(&format!("?step={}", guide::percent_encode(step)));
+                t.push_str(&format!("{sep}step={}", guide::percent_encode(step)));
+                sep = "&";
+            }
+            if let Some(v) = &app_version {
+                t.push_str(&format!("{sep}app_version={}", guide::percent_encode(v)));
             }
             ("GET", t)
         }
@@ -2459,12 +2467,23 @@ fn cmd_finding(args: &[String]) -> i32 {
                 eprintln!("begira finding save: sin --fragments no se guarda nada (elección explícita requerida)\n{usage}");
                 return 2;
             };
+            // BEG-053: sin la revisión de la vista previa aprobada
+            // no se envía nada; el servidor la contrasta con el
+            // contenido del instante y rechaza si cambió.
+            let Some(revision) = find_opt(args, "--revision") else {
+                eprintln!("begira finding save: sin --revision (de la preview) no se guarda nada (BEG-053)\n{usage}");
+                return 2;
+            };
             let mut t = format!(
-                "/findings/save?fragments={}",
-                guide::percent_encode(&fragments)
+                "/findings/save?fragments={}&revision={}",
+                guide::percent_encode(&fragments),
+                guide::percent_encode(&revision)
             );
             if let Some(step) = &step {
                 t.push_str(&format!("&step={}", guide::percent_encode(step)));
+            }
+            if let Some(v) = &app_version {
+                t.push_str(&format!("&app_version={}", guide::percent_encode(v)));
             }
             ("POST", t)
         }

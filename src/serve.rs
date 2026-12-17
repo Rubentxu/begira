@@ -59,7 +59,12 @@
 //! `/findings/export` y `DELETE /findings/item` recuperan, exportan
 //! (JSON/Markdown, sin publicar nada) y borran sin tocar a los
 //! demás. Esas cuatro últimas no exigen PTY: el almacén local
-//! sobrevive al reinicio del supervisor.
+//! sobrevive al reinicio del supervisor. BEG-053: la preview emite
+//! una revisión efímera del conjunto revisado y el guardado la
+//! exige (`revision=`); si el contenido cambió entre ambas
+//! operaciones, el guardado se rechaza (409 `preview_stale`) y se
+//! pide nueva aprobación. El informe distingue la versión de
+//! Begira de la de la aplicación (`app_version=`, declarada).
 //!
 //! El turno revocable (BEG-022, `turn.rs`) es el único camino de
 //! escritura de teclas a la PTY: un arriendo único y caducable
@@ -143,7 +148,7 @@ use crate::evidence::{
 };
 use crate::findings::{
     assemble_finding, build_preview, fragments_json, parse_fragment_list, summarize_marks,
-    FindingError, FindingStore, BUILD,
+    valid_revision_format, FindingError, FindingStore, BUILD,
 };
 use crate::guide::{percent_decode, Guide};
 use crate::notice::{EventKind, NoticeConfig, NoticeEvent, NoticeStore};
@@ -201,6 +206,9 @@ enum FindingHttpError {
     UatNotStarted,
     NotFound,
     BadRequest(&'static str),
+    /// BEG-053: el contenido cambió entre la vista previa aprobada
+    /// y el guardado; se exige una nueva aprobación, no se guarda.
+    PreviewStale,
     Store(FindingError),
 }
 
@@ -1588,16 +1596,29 @@ impl Inner {
         Ok(run.report().to_json())
     }
 
+    /// `app_version=` declarado por quien revisa (BEG-053, AC#3):
+    /// la versión de la aplicación observada, distinta de la de
+    /// Begira. Vacío o ausente: sin declarar (`null`).
+    fn findings_app_version(target: &str) -> Option<String> {
+        query_value(target, "app_version")
+            .map(|v| percent_decode(v))
+            .filter(|v| !v.is_empty())
+    }
+
     /// Previsualiza el hallazgo de un paso (BEG-025, AC#1): incorpora
     /// lo pendiente como el informe y compone paso, canal,
     /// build, criterio, hechos, hipótesis pendientes y reproducción.
     /// Nunca incluye líneas de pantalla: solo su conteo. Sin PTY o
     /// sin recorrido UAT iniciado: 409 declarado.
+    ///
+    /// BEG-053: la respuesta emite la revisión efímera del conjunto
+    /// revisado; el guardado solo acepta ese conjunto.
     fn findings_preview(&self, target: &str) -> Result<String, FindingHttpError> {
         if self.screen.is_none() {
             return Err(FindingHttpError::NotPty);
         }
         let step = query_value(target, "step").map(percent_decode);
+        let app_version = Self::findings_app_version(target);
         let report = {
             let mut slot = self.uat.lock().unwrap();
             let Some(run) = slot.as_mut() else {
@@ -1606,11 +1627,21 @@ impl Inner {
             self.uat_evaluate_all(run);
             run.report()
         };
-        let mark_count = self.evidence.lock().unwrap().marks().len();
-        let pantalla_lineas = self.guide_lines().len();
-        build_preview(&report, step.as_deref(), BUILD, mark_count, pantalla_lineas)
-            .map(|p| p.to_json())
-            .map_err(|e| FindingHttpError::BadRequest(e.as_str()))
+        let marks = {
+            let evidence = self.evidence.lock().unwrap();
+            summarize_marks(evidence.marks().into_iter())
+        };
+        let pantalla_lines = self.guide_lines();
+        build_preview(
+            &report,
+            step.as_deref(),
+            BUILD,
+            app_version.as_deref(),
+            &marks,
+            &pantalla_lines,
+        )
+        .map(|p| p.to_json())
+        .map_err(|e| FindingHttpError::BadRequest(e.as_str()))
     }
 
     /// Guarda un hallazgo local (BEG-025, AC#2): exige la lista
@@ -1618,6 +1649,14 @@ impl Inner {
     /// persiste nada. Solo entran los fragmentos elegidos; la
     /// pantalla, solo si `pantalla` fue elegida. La respuesta resume
     /// la elección, nunca vuelca contenido guardado.
+    ///
+    /// BEG-053: exige además `revision=` con la revisión efímera de
+    /// la vista previa aprobada. El contenido se recompone en el
+    /// instante de guardar y su revisión debe coincidir con la
+    /// aprobada: si la pantalla (o los hechos, o las marcas, o la
+    /// versión declarada) cambió entre ambas operaciones, el
+    /// guardado se rechaza con 409 `preview_stale` y no persiste
+    /// nada — la confirmación nunca ampara un conjunto distinto.
     fn findings_save(&self, target: &str) -> Result<String, FindingHttpError> {
         if self.screen.is_none() {
             return Err(FindingHttpError::NotPty);
@@ -1629,7 +1668,16 @@ impl Inner {
         };
         let authorized = parse_fragment_list(&percent_decode(raw_fragments))
             .map_err(|_| FindingHttpError::BadRequest("invalid_fragments"))?;
+        let Some(revision) = query_value(target, "revision").map(percent_decode) else {
+            return Err(FindingHttpError::BadRequest(
+                "preview_revision_required",
+            ));
+        };
+        if !valid_revision_format(&revision) {
+            return Err(FindingHttpError::BadRequest("invalid_preview_revision"));
+        }
         let step = query_value(target, "step").map(percent_decode);
+        let app_version = Self::findings_app_version(target);
         let report = {
             let mut slot = self.uat.lock().unwrap();
             let Some(run) = slot.as_mut() else {
@@ -1647,10 +1695,14 @@ impl Inner {
             &report,
             step.as_deref(),
             BUILD,
-            marks.len(),
-            pantalla_lineas.len(),
+            app_version.as_deref(),
+            &marks,
+            &pantalla_lineas,
         )
         .map_err(|e| FindingHttpError::BadRequest(e.as_str()))?;
+        if preview.revision != revision {
+            return Err(FindingHttpError::PreviewStale);
+        }
         let finding = assemble_finding(
             &preview,
             &authorized,
@@ -1674,10 +1726,17 @@ impl Inner {
                 finding.con_pantalla_autorizada()
             ),
         );
+        let app_version_json = match &finding.app_version {
+            Some(v) => crate::evidence::json_string(v),
+            None => "null".to_string(),
+        };
         Ok(format!(
-            "{{\"saved\":true,\"id\":{},\"build\":{},\"step_id\":{},\"channel\":{},\"created_at_ms\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"pantalla_lineas_no_guardadas\":{}}}",
+            "{{\"saved\":true,\"id\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"revision\":{},\"step_id\":{},\"channel\":{},\"created_at_ms\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"pantalla_lineas_no_guardadas\":{}}}",
             crate::evidence::json_string(&finding.id),
             crate::evidence::json_string(&finding.build),
+            crate::evidence::json_string(&finding.build),
+            app_version_json,
+            crate::evidence::json_string(&preview.revision),
             crate::evidence::json_string(&finding.step_id),
             crate::evidence::json_string(&finding.channel),
             finding.created_at_ms,
@@ -2377,6 +2436,11 @@ fn finding_response(result: Result<String, FindingHttpError>) -> (u16, &'static 
             409,
             "Conflict",
             "{\"error\":\"uat_not_started\"}".to_string(),
+        ),
+        Err(FindingHttpError::PreviewStale) => (
+            409,
+            "Conflict",
+            "{\"error\":\"preview_stale\"}".to_string(),
         ),
         Err(FindingHttpError::NotFound) => (
             404,

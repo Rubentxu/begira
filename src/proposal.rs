@@ -1364,6 +1364,7 @@ mod tests {
         SavedFinding {
             id: id.to_string(),
             build: build.to_string(),
+            app_version: None,
             created_at_ms,
             instance: "inst-test".to_string(),
             journey: "locate-project".to_string(),

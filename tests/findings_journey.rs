@@ -192,6 +192,12 @@ fn preview_save_restart_delete_and_sentinel_boundaries() {
     assert!(body.contains("\"hipotesis_pendientes\":["), "{body}");
     assert!(body.contains("Recorrer los pasos en orden"), "reproducción: {body}");
     assert!(!body.contains(SENTINEL), "la preview no filtra pantalla: {body}");
+    // BEG-053: la preview emite la revisión efímera y distingue
+    // la versión de Begira de la de la aplicación (sin declarar).
+    let revision = extract_revision(&body);
+    assert!(revision.starts_with("rev-") && revision.len() == 20, "{revision}");
+    assert!(body.contains(&format!("\"begira_version\":\"{build}\"")), "{body}");
+    assert!(body.contains("\"app_version\":null"), "{body}");
     // Paso desconocido: 400 declarado.
     let (status, body) = http(&socket, "GET", "/findings/preview?step=no-existe");
     assert_eq!(status, 400, "{body}");
@@ -204,6 +210,22 @@ fn preview_save_restart_delete_and_sentinel_boundaries() {
     let (status, body) = http(&socket, "POST", "/findings/save?step=confirm-folder&fragments=otra");
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("invalid_fragments"), "{body}");
+    // BEG-053: guardar sin la revisión aprobada (o con una forma
+    // inválida) tampoco persiste nada.
+    let (status, body) = http(
+        &socket,
+        "POST",
+        "/findings/save?step=confirm-folder&fragments=hechos",
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("preview_revision_required"), "{body}");
+    let (status, body) = http(
+        &socket,
+        "POST",
+        "/findings/save?step=confirm-folder&fragments=hechos&revision=basura",
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid_preview_revision"), "{body}");
     let (status, body) = http(&socket, "GET", "/findings");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"count\":0"), "{body}");
@@ -214,7 +236,9 @@ fn preview_save_restart_delete_and_sentinel_boundaries() {
     let (status, body) = http(
         &socket,
         "POST",
-        "/findings/save?step=confirm-folder&fragments=hechos,hipotesis,reproduccion,marcas",
+        &format!(
+            "/findings/save?step=confirm-folder&fragments=hechos,hipotesis,reproduccion,marcas&revision={revision}"
+        ),
     );
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains(SENTINEL), "la respuesta no vuelca contenido: {body}");
@@ -229,7 +253,9 @@ fn preview_save_restart_delete_and_sentinel_boundaries() {
     let (status, body) = http(
         &socket,
         "POST",
-        "/findings/save?step=confirm-folder&fragments=hechos,pantalla",
+        &format!(
+            "/findings/save?step=confirm-folder&fragments=hechos,pantalla&revision={revision}"
+        ),
     );
     assert_eq!(status, 200, "{body}");
     let id2 = extract_id(&body);
@@ -330,6 +356,10 @@ fn preview_save_restart_delete_and_sentinel_boundaries() {
     assert!(body.contains("\"created_at_ms\":"), "procedencia: {body}");
     assert!(body.contains("\"mark_ids\":"), "{body}");
     assert!(body.contains("\"instance\":"), "{body}");
+    // BEG-053 AC#3: tras reiniciar, el informe conserva la
+    // selección y distingue versión de Begira y de la aplicación.
+    assert!(body.contains(&format!("\"begira_version\":\"{build}\"")), "{body}");
+    assert!(body.contains("\"app_version\":null"), "{body}");
 
     // Borrado selectivo: el otro hallazgo queda intacto.
     let (status, body) = http(&socket2, "DELETE", &format!("/findings/item?id={id1}"));
@@ -351,5 +381,134 @@ fn preview_save_restart_delete_and_sentinel_boundaries() {
 
     kill_child(&mut serve2);
     let _ = std::fs::remove_file(&socket2);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+const TOCTOU_A: &str = "BEG053-TOCTOU-A-aprobado";
+const TOCTOU_B: &str = "BEG053-TOCTOU-B-tras-preview";
+
+fn extract_revision(body: &str) -> String {
+    let marker = "\"revision\":\"";
+    let start = body
+        .find(marker)
+        .map(|i| i + marker.len())
+        .expect("la preview debe emitir revision");
+    let rest = &body[start..];
+    let end = rest.find('"').expect("cierre de revision");
+    rest[..end].to_string()
+}
+
+/// BEG-053 (reproducción TOCTOU): la persona aprueba una preview
+/// sobre la pantalla A; la pantalla cambia a B; el guardado con la
+/// revisión de A no debe guardar en silencio el contenido B: debe
+/// rechazar (409 preview_stale) y no persistir nada. Con una
+/// preview nueva sobre B, guardar sí funciona y el fichero
+/// contiene B aprobado.
+#[test]
+fn toctou_screen_change_between_preview_and_save_is_rejected() {
+    let tag = "toctou053";
+    let base = std::env::temp_dir().join(format!("begira-findings-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let proj = base.join("proyecto");
+    let data = base.join("datos");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let proj = std::fs::canonicalize(&proj).unwrap();
+    let proj_s = proj.to_string_lossy().into_owned();
+
+    let socket = std::env::temp_dir()
+        .join(format!("begira-findings-{tag}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let script = format!("printf '{TOCTOU_A}\\n'; sleep 2; printf '{TOCTOU_B}\\n'; sleep 25\n");
+    let mut serve = Command::new(bin())
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--retain-secs")
+        .arg("30")
+        .arg("--pty")
+        .arg("--cols")
+        .arg("100")
+        .arg("--rows")
+        .arg("24")
+        .arg("--silence-ms")
+        .arg("60000")
+        .arg("--findings-dir")
+        .arg(&data)
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&proj)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_socket(&socket);
+
+    let (status, body) = http(
+        &socket,
+        "POST",
+        &format!("/uat/start?journey=locate-project&expected_dir={proj_s}&channel=operator&evidence=screen,notice"),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Preview aprobada sobre A (B aún no está en pantalla).
+    wait_screen_contains(&socket, TOCTOU_A);
+    let (status, body) = http(
+        &socket,
+        "GET",
+        "/findings/preview?step=confirm-folder&app_version=demo-app-2.3.4",
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(TOCTOU_A), "preview sin texto libre: {body}");
+    assert!(body.contains("\"begira_version\":\"0.1.0\""), "versión Begira: {body}");
+    assert!(body.contains("\"app_version\":\"demo-app-2.3.4\""), "versión app: {body}");
+    let revision_a = extract_revision(&body);
+
+    // La pantalla cambia entre preview y guardado.
+    wait_screen_contains(&socket, TOCTOU_B);
+
+    // Guardar con la revisión de A: rechazado, nada persistido.
+    let (status, body) = http(
+        &socket,
+        "POST",
+        &format!(
+            "/findings/save?step=confirm-folder&fragments=hechos,pantalla&app_version=demo-app-2.3.4&revision={revision_a}"
+        ),
+    );
+    assert_eq!(status, 409, "guardado obsoleto debe rechazarse: {body}");
+    assert!(body.contains("preview_stale"), "{body}");
+    let (status, body) = http(&socket, "GET", "/findings");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"count\":0"), "nada guardado tras rechazo: {body}");
+
+    // Nueva aprobación sobre B: guardar funciona y conserva B.
+    let (status, body) = http(
+        &socket,
+        "GET",
+        "/findings/preview?step=confirm-folder&app_version=demo-app-2.3.4",
+    );
+    assert_eq!(status, 200, "{body}");
+    let revision_b = extract_revision(&body);
+    assert_ne!(revision_a, revision_b, "la pantalla cambió: revisión distinta");
+    let (status, body) = http(
+        &socket,
+        "POST",
+        &format!(
+            "/findings/save?step=confirm-folder&fragments=hechos,pantalla&app_version=demo-app-2.3.4&revision={revision_b}"
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let id = extract_id(&body);
+    let file = std::fs::read_to_string(data.join(format!("{id}.json"))).unwrap();
+    assert!(file.contains(TOCTOU_B), "contenido aprobado B guardado: {file}");
+    assert!(file.contains("\"begira_version\":\"0.1.0\""), "{file}");
+    assert!(file.contains("\"app_version\":\"demo-app-2.3.4\""), "{file}");
+
+    let _ = http(&socket, "DELETE", "/revoke");
+    kill_child(&mut serve);
+    let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_dir_all(&base);
 }
