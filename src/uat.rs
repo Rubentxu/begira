@@ -1,0 +1,1231 @@
+//! Recorrido de aceptación (UAT) y atribución por actor (BEG-008):
+//! «conservar el intento autónomo antes de que el agente ayude».
+//!
+//! Modelo: un **caso** ([`CaseDef`]) declara objetivo, canal,
+//! condición esperada por paso y evidencia mínima. El **recorrido**
+//! ([`UatRun`]) compone la guía local de BEG-004 ([`Guide`]: pasos,
+//! condiciones sobre pantalla BEG-002 y avisos BEG-003) sin
+//! duplicarla: la guía acredita *qué* se cumplió en pantalla; este
+//! módulo registra *quién* lo hizo y con qué ayuda, y evalúa el
+//! resultado separando éxito, fallo y falta de evidencia por canal.
+//!
+//! Atribución (es del registro, nunca una certificación: fuera de
+//! alcance certificar un recorrido humano por automatización):
+//! - `autonomous`: el paso se acreditó antes de cualquier petición
+//!   de ayuda. Es el intento original de la persona.
+//! - `assisted`: tras pedir ayuda de tipo pista, la persona sigue
+//!   ejecutando (canal `operator`).
+//! - `delegated`: tras pedir ayuda delegada, ejecuta el agente
+//!   (canal `agent`; en `serve`, el único camino de escritura del
+//!   agente es el turno revocable de BEG-022).
+//! Pedir ayuda **congela el tramo autónomo**: [`UatRun::request_help`]
+//! captura la lista de pasos autónomos ya acreditados
+//! (`autonomous_prefix`/`preserved_through`) y ningún registro
+//! posterior la altera, aunque el recorrido se complete con ayuda.
+//!
+//! Silencio: en un caso `silent` no se emite ninguna pista ni
+//! ninguna acción. Las vistas ocultan propuesta e pista, pedir
+//! ayuda queda bloqueado (contado en `blocked_help_requests`, sin
+//! cambiar la atribución) y los contadores `hints_emitted` /
+//! `actions_emitted` permanecen a cero: es demostrable por el
+//! informe y por las propias respuestas.
+//!
+//! Evaluación: cada paso del caso queda clasificado en éxito,
+//! fallo (la pantalla contradice la condición: veredicto
+//! `not_satisfied` de la guía) o falta de evidencia (sin eventos ni
+//! líneas que acrediten, o sin la evidencia mínima declarada: un
+//! hueco a mitad de recorrido jamás cuenta como éxito). El informe
+//! conserva los registros paso a paso, el tramo autónomo inicial y
+//! los contadores por canal (`operator`/`agent`).
+//!
+//! Límites declarados: la atribución nace de lo declarado en las
+//! peticiones de ayuda al supervisor (mismo socket `0600` que el
+//! resto de rutas); este módulo no comprueba quién tecleó de verdad
+//! —la entrada nunca entra en Begira, como en BEG-004— y nada de lo
+//! que registra certifica por sí solo un recorrido humano.
+
+// Parte de la superficie (getters del informe) la ejercitan los
+// tests internos y `serve`; se acota el silencio a este módulo,
+// como en `correlation`/`evidence`.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+
+use crate::evidence::json_string;
+use crate::guide::{Guide, GuideStartError, GuideView};
+use crate::notice::NoticeEvent;
+use crate::screen::quoted;
+
+/// Canal de ejecución de un paso: quién ejecuta materialmente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// La persona usuaria en su terminal.
+    Operator,
+    /// El agente (vía el turno revocable de BEG-022).
+    Agent,
+}
+
+impl Channel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Channel::Operator => "operator",
+            Channel::Agent => "agent",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "operator" => Some(Channel::Operator),
+            "agent" => Some(Channel::Agent),
+            _ => None,
+        }
+    }
+}
+
+/// Atribución de un paso acreditado según la ayuda pedida hasta ese
+/// momento. La transición es de una sola dirección: una vez pedida
+/// ayuda, ningún paso posterior vuelve a `Autonomous`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attribution {
+    Autonomous,
+    Assisted,
+    Delegated,
+}
+
+impl Attribution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Attribution::Autonomous => "autonomous",
+            Attribution::Assisted => "assisted",
+            Attribution::Delegated => "delegated",
+        }
+    }
+
+    /// Canal que ejecuta bajo esta atribución.
+    pub fn channel(self) -> Channel {
+        match self {
+            Attribution::Autonomous | Attribution::Assisted => Channel::Operator,
+            Attribution::Delegated => Channel::Agent,
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "autonomous" => Some(Attribution::Autonomous),
+            "assisted" => Some(Attribution::Assisted),
+            "delegated" => Some(Attribution::Delegated),
+            _ => None,
+        }
+    }
+}
+
+/// Resultado de evaluar un paso: los tres cajones de AC#3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeKind {
+    Success,
+    Failure,
+    NoEvidence,
+}
+
+impl OutcomeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutcomeKind::Success => "success",
+            OutcomeKind::Failure => "failure",
+            OutcomeKind::NoEvidence => "no_evidence",
+        }
+    }
+}
+
+/// Clase de evidencia que un paso puede acreditar y que el caso
+/// puede exigir como mínima. Son exactamente las dos entradas que
+/// la guía consume (BEG-002/BEG-003): ninguna otra se inventa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidenceKind {
+    /// Líneas de pantalla que acreditan la condición.
+    Screen,
+    /// Avisos de fin de comando (BEG-003) recibidos en el recorrido.
+    Notice,
+}
+
+impl EvidenceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvidenceKind::Screen => "screen",
+            EvidenceKind::Notice => "notice",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "screen" => Some(EvidenceKind::Screen),
+            "notice" => Some(EvidenceKind::Notice),
+            _ => None,
+        }
+    }
+}
+
+/// Parsea la lista `screen,notice` del parámetro `evidence`
+/// (sin espacios; duplicados tolerados y eliminados conservando el
+/// orden). `Err(())` ante cualquier clase desconocida o lista vacía.
+pub fn parse_evidence_list(value: &str) -> Result<Vec<EvidenceKind>, ()> {
+    let mut out: Vec<EvidenceKind> = Vec::new();
+    for part in value.split(',') {
+        let kind = EvidenceKind::parse(part).ok_or(())?;
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    if out.is_empty() {
+        Err(())
+    } else {
+        Ok(out)
+    }
+}
+
+/// Tipo de ayuda que se puede pedir durante el recorrido.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpKind {
+    /// Pista para la persona, que sigue ejecutando (asistido).
+    Assisted,
+    /// Delegar la ejecución en el agente (delegado).
+    Delegated,
+}
+
+impl HelpKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HelpKind::Assisted => "assisted",
+            HelpKind::Delegated => "delegated",
+        }
+    }
+
+    /// Acepta el vocabulario de la casa: `assisted`/`hint` y
+    /// `delegated`/`agent`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "assisted" | "hint" => Some(HelpKind::Assisted),
+            "delegated" | "agent" => Some(HelpKind::Delegated),
+            _ => None,
+        }
+    }
+}
+
+/// Un paso del caso: id (el mismo de la guía BEG-004), canal
+/// declarado para el caso y condición esperada legible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseStep {
+    pub id: &'static str,
+    pub channel: Channel,
+    pub condition: String,
+}
+
+impl CaseStep {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"id\":{},\"channel\":{},\"condition\":{}}}",
+            quoted(self.id),
+            quoted(self.channel.as_str()),
+            quoted(&self.condition),
+        )
+    }
+}
+
+/// Definición del caso UAT (AC#1): objetivo, canal, condición
+/// esperada por paso, evidencia mínima y modo silencio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseDef {
+    pub journey: String,
+    pub objective: String,
+    pub channel: Channel,
+    pub steps: Vec<CaseStep>,
+    pub min_evidence: Vec<EvidenceKind>,
+    pub silent: bool,
+}
+
+impl CaseDef {
+    fn to_json(&self) -> String {
+        let steps = self
+            .steps
+            .iter()
+            .map(|s| s.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
+        let evidence = self
+            .min_evidence
+            .iter()
+            .map(|e| quoted(e.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"journey\":{},\"objective\":{},\"channel\":{},\"silent\":{},\"min_evidence\":[{}],\"steps\":[{}]}}",
+            quoted(&self.journey),
+            quoted(&self.objective),
+            quoted(self.channel.as_str()),
+            self.silent,
+            evidence,
+            steps,
+        )
+    }
+}
+
+/// Opciones del caso al crear el recorrido. Por defecto: canal del
+/// operador, evidencia mínima `screen` (la propia condición de la
+/// guía la aporta) y modo no silencioso.
+#[derive(Clone, Debug)]
+pub struct CaseOptions {
+    pub channel: Channel,
+    pub min_evidence: Vec<EvidenceKind>,
+    pub silent: bool,
+}
+
+impl Default for CaseOptions {
+    fn default() -> Self {
+        CaseOptions {
+            channel: Channel::Operator,
+            min_evidence: vec![EvidenceKind::Screen],
+            silent: false,
+        }
+    }
+}
+
+/// Por qué no se pudo crear el recorrido: los mismos motivos que
+/// la guía (recorrido desconocido, carpeta ausente/inválida).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UatStartError {
+    Guide(GuideStartError),
+}
+
+impl UatStartError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UatStartError::Guide(e) => e.as_str(),
+        }
+    }
+}
+
+/// Registro de un paso acreditado por la guía durante el recorrido,
+/// con su atribución y la evidencia presente al acreditarlo. Si la
+/// evidencia mínima no se cumplía, el resultado es `no_evidence`
+/// (conservado como tal; nunca se asciende a éxito en silencio).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UatRecord {
+    pub step_id: &'static str,
+    pub channel: Channel,
+    pub attribution: Attribution,
+    pub outcome: OutcomeKind,
+    pub evidence_present: Vec<EvidenceKind>,
+    pub evidence_satisfied: bool,
+    pub hints_emitted_before: u64,
+}
+
+impl UatRecord {
+    fn to_json(&self) -> String {
+        let evidence = self
+            .evidence_present
+            .iter()
+            .map(|e| quoted(e.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"step_id\":{},\"channel\":{},\"attribution\":{},\"outcome\":{},\"evidence_present\":[{}],\"evidence_satisfied\":{},\"hints_emitted_before\":{}}}",
+            quoted(self.step_id),
+            quoted(self.channel.as_str()),
+            quoted(self.attribution.as_str()),
+            quoted(self.outcome.as_str()),
+            evidence,
+            self.evidence_satisfied,
+            self.hints_emitted_before,
+        )
+    }
+}
+
+fn opt_static(v: &Option<&'static str>) -> String {
+    match v {
+        Some(s) => quoted(s),
+        None => "null".to_string(),
+    }
+}
+
+fn records_json(records: &[UatRecord]) -> String {
+    records
+        .iter()
+        .map(|r| r.to_json())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn prefix_json(prefix: &[&'static str]) -> String {
+    prefix
+        .iter()
+        .map(|s| quoted(s))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Vista del recorrido en un instante: la del paso actual (con la
+/// propuesta de la guía, salvo en silencio) más el registro, el
+/// tramo autónomo preservado y los contadores de emisión. En
+/// silencio `proposal` e `hint` son siempre `null`.
+#[derive(Clone, Debug)]
+pub struct UatView {
+    pub case: CaseDef,
+    pub status: String,
+    pub verdict: String,
+    pub verdict_reason: String,
+    pub step_id: Option<&'static str>,
+    pub proposal: Option<&'static str>,
+    pub hint: Option<String>,
+    /// Atribución vigente para los pasos que se acrediten desde ahora.
+    pub attribution: Attribution,
+    pub records: Vec<UatRecord>,
+    pub preserved_through: Option<&'static str>,
+    pub autonomous_prefix: Vec<&'static str>,
+    pub hints_emitted: u64,
+    pub actions_emitted: u64,
+    pub blocked_help_requests: u64,
+}
+
+impl UatView {
+    pub fn to_json(&self) -> String {
+        let proposal = match &self.proposal {
+            Some(p) => quoted(p),
+            None => "null".to_string(),
+        };
+        let hint = match &self.hint {
+            Some(h) => quoted(h),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"case\":{},\"status\":{},\"verdict\":{},\"verdict_reason\":{},\"step_id\":{},\"proposal\":{},\"hint\":{},\"attribution\":{},\"records\":[{}],\"preserved_through\":{},\"autonomous_prefix\":[{}],\"hints_emitted\":{},\"actions_emitted\":{},\"blocked_help_requests\":{}}}",
+            self.case.to_json(),
+            json_string(&self.status),
+            json_string(&self.verdict),
+            json_string(&self.verdict_reason),
+            opt_static(&self.step_id),
+            proposal,
+            hint,
+            json_string(self.attribution.as_str()),
+            records_json(&self.records),
+            opt_static(&self.preserved_through),
+            prefix_json(&self.autonomous_prefix),
+            self.hints_emitted,
+            self.actions_emitted,
+            self.blocked_help_requests,
+        )
+    }
+}
+
+/// Resultado de pedir ayuda: qué se emitió (o se bloqueó en
+/// silencio) y la vista resultante. `None` en el recorrido cuando
+/// ya está en estado terminal.
+#[derive(Clone, Debug)]
+pub struct HelpOutcome {
+    pub kind: HelpKind,
+    pub emitted: bool,
+    pub hint: Option<String>,
+    pub view: UatView,
+}
+
+/// Clasificación final de un paso del caso en el informe (AC#3):
+/// éxito, fallo o falta de evidencia, con su canal. Los pasos sin
+/// registro ni observación quedan `no_evidence` del canal del caso.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepOutcome {
+    pub step_id: &'static str,
+    pub channel: Channel,
+    pub outcome: OutcomeKind,
+    pub attribution: Option<Attribution>,
+    pub reason: String,
+}
+
+impl StepOutcome {
+    fn to_json(&self) -> String {
+        let attribution = match &self.attribution {
+            Some(a) => quoted(a.as_str()),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"step_id\":{},\"channel\":{},\"outcome\":{},\"attribution\":{},\"reason\":{}}}",
+            quoted(self.step_id),
+            quoted(self.channel.as_str()),
+            quoted(self.outcome.as_str()),
+            attribution,
+            json_string(&self.reason),
+        )
+    }
+}
+
+/// Contadores de un canal en el informe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelReport {
+    pub channel: Channel,
+    pub success: usize,
+    pub failure: usize,
+    pub no_evidence: usize,
+    pub steps: Vec<&'static str>,
+}
+
+impl ChannelReport {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"channel\":{},\"success\":{},\"failure\":{},\"no_evidence\":{},\"steps\":[{}]}}",
+            quoted(self.channel.as_str()),
+            self.success,
+            self.failure,
+            self.no_evidence,
+            prefix_json(&self.steps),
+        )
+    }
+}
+
+/// Informe/evaluación del recorrido: conserva el tramo anterior
+/// (registros y prefix autónomo) aunque se complete con ayuda, y
+/// separa éxito/fallo/falta de evidencia por canal (AC#3).
+#[derive(Clone, Debug)]
+pub struct UatReport {
+    pub case: CaseDef,
+    pub status: String,
+    pub steps: Vec<StepOutcome>,
+    pub records: Vec<UatRecord>,
+    pub preserved_through: Option<&'static str>,
+    pub autonomous_prefix: Vec<&'static str>,
+    pub by_channel: Vec<ChannelReport>,
+    pub hints_emitted: u64,
+    pub actions_emitted: u64,
+    pub blocked_help_requests: u64,
+    /// Hay al menos un registro y todos acreditaron la evidencia mínima.
+    pub minimum_evidence_met: bool,
+}
+
+impl UatReport {
+    pub fn total(&self, outcome: OutcomeKind) -> usize {
+        self.steps.iter().filter(|s| s.outcome == outcome).count()
+    }
+
+    pub fn channel_report(&self, channel: Channel) -> Option<&ChannelReport> {
+        self.by_channel.iter().find(|c| c.channel == channel)
+    }
+
+    pub fn step_outcome(&self, step_id: &str) -> Option<&StepOutcome> {
+        self.steps.iter().find(|s| s.step_id == step_id)
+    }
+
+    pub fn to_json(&self) -> String {
+        let steps = self
+            .steps
+            .iter()
+            .map(|s| s.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
+        let by_channel = self
+            .by_channel
+            .iter()
+            .map(|c| c.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"case\":{},\"status\":{},\"steps\":[{}],\"records\":[{}],\"preserved_through\":{},\"autonomous_prefix\":[{}],\"by_channel\":[{}],\"hints_emitted\":{},\"actions_emitted\":{},\"blocked_help_requests\":{},\"minimum_evidence_met\":{}}}",
+            self.case.to_json(),
+            json_string(&self.status),
+            steps,
+            records_json(&self.records),
+            opt_static(&self.preserved_through),
+            prefix_json(&self.autonomous_prefix),
+            by_channel,
+            self.hints_emitted,
+            self.actions_emitted,
+            self.blocked_help_requests,
+            self.minimum_evidence_met,
+        )
+    }
+}
+
+/// Última observación de un paso aún no acreditado (fallo declarado
+/// o falta de evidencia), con el canal vigente al observarla.
+#[derive(Clone, Debug)]
+struct Observation {
+    outcome: OutcomeKind,
+    channel: Channel,
+    reason: String,
+}
+
+/// El recorrido: una guía de BEG-004 más el registro de atribución.
+/// Vive en el supervisor (`serve`), como la guía; ningún campo
+/// depende de un cliente o agente conectado.
+#[derive(Debug)]
+pub struct UatRun {
+    case: CaseDef,
+    guide: Guide,
+    mode: Attribution,
+    records: Vec<UatRecord>,
+    observations: BTreeMap<&'static str, Observation>,
+    hints_emitted: u64,
+    actions_emitted: u64,
+    blocked_help_requests: u64,
+    preserved_through: Option<&'static str>,
+    autonomous_prefix: Vec<&'static str>,
+    help_captured: bool,
+    seen_notice: bool,
+}
+
+impl UatRun {
+    /// Crea el recorrido de un caso sobre el recorrido `journey` de
+    /// la guía (hoy, `locate-project` con su carpeta esperada).
+    pub fn new(
+        journey: &str,
+        expected_dir: Option<String>,
+        opts: CaseOptions,
+    ) -> Result<UatRun, UatStartError> {
+        let guide = Guide::new(journey, expected_dir).map_err(UatStartError::Guide)?;
+        let objective = format!(
+            "Acreditar el recorrido «{}» hasta {} en el canal {}",
+            journey,
+            guide.expected_dir(),
+            opts.channel.as_str()
+        );
+        let steps = guide
+            .step_summaries()
+            .into_iter()
+            .map(|(id, condition)| CaseStep {
+                id,
+                channel: opts.channel,
+                condition,
+            })
+            .collect();
+        Ok(UatRun {
+            case: CaseDef {
+                journey: journey.to_string(),
+                objective,
+                channel: opts.channel,
+                steps,
+                min_evidence: opts.min_evidence,
+                silent: opts.silent,
+            },
+            guide,
+            mode: Attribution::Autonomous,
+            records: Vec::new(),
+            observations: BTreeMap::new(),
+            hints_emitted: 0,
+            actions_emitted: 0,
+            blocked_help_requests: 0,
+            preserved_through: None,
+            autonomous_prefix: Vec::new(),
+            help_captured: false,
+            seen_notice: false,
+        })
+    }
+
+    pub fn case(&self) -> &CaseDef {
+        &self.case
+    }
+
+    pub fn cursor(&self) -> u64 {
+        self.guide.cursor()
+    }
+
+    /// ¿Puede sustituirse por un recorrido nuevo? Solo en terminal.
+    pub fn restartable(&self) -> bool {
+        self.guide.restartable()
+    }
+
+    pub fn is_silent(&self) -> bool {
+        self.case.silent
+    }
+
+    fn evidence_present(&self, lines: &[String], had_events: bool) -> Vec<EvidenceKind> {
+        let mut present = Vec::new();
+        if lines.iter().any(|l| !l.trim().is_empty()) {
+            present.push(EvidenceKind::Screen);
+        }
+        if had_events || self.seen_notice {
+            present.push(EvidenceKind::Notice);
+        }
+        present
+    }
+
+    fn evidence_satisfied(&self, present: &[EvidenceKind]) -> bool {
+        self.case
+            .min_evidence
+            .iter()
+            .all(|req| present.contains(req))
+    }
+
+    fn build_view(&self, gv: &GuideView, hint: Option<String>) -> UatView {
+        UatView {
+            case: self.case.clone(),
+            status: gv.status.to_string(),
+            verdict: gv.verdict.to_string(),
+            verdict_reason: gv.verdict_reason.to_string(),
+            step_id: gv.step_id,
+            proposal: if self.case.silent { None } else { gv.proposal },
+            hint: if self.case.silent { None } else { hint },
+            attribution: self.mode,
+            records: self.records.clone(),
+            preserved_through: self.preserved_through,
+            autonomous_prefix: self.autonomous_prefix.clone(),
+            hints_emitted: self.hints_emitted,
+            actions_emitted: self.actions_emitted,
+            blocked_help_requests: self.blocked_help_requests,
+        }
+    }
+
+    /// Evalúa el paso actual contra pantalla y avisos nuevos (como
+    /// la guía: avanza como máximo un paso por evaluación) y
+    /// registra la acreditación con la atribución vigente. Sin
+    /// eventos ni líneas que acrediten, el paso queda observado
+    /// como falta de evidencia: jamás como éxito.
+    pub fn evaluate(
+        &mut self,
+        lines: &[String],
+        events: &[NoticeEvent],
+        next_cursor: u64,
+    ) -> UatView {
+        let had_events = !events.is_empty();
+        if had_events {
+            self.seen_notice = true;
+        }
+        let view = self.guide.evaluate(lines, events, next_cursor);
+        if let Some(done) = view.advanced_from {
+            let present = self.evidence_present(lines, had_events);
+            let satisfied = self.evidence_satisfied(&present);
+            let outcome = if satisfied {
+                OutcomeKind::Success
+            } else {
+                OutcomeKind::NoEvidence
+            };
+            self.records.push(UatRecord {
+                step_id: done,
+                channel: self.mode.channel(),
+                attribution: self.mode,
+                outcome,
+                evidence_present: present,
+                evidence_satisfied: satisfied,
+                hints_emitted_before: self.hints_emitted,
+            });
+            self.observations.insert(
+                done,
+                Observation {
+                    outcome,
+                    channel: self.mode.channel(),
+                    reason: if satisfied {
+                        "condition_met".to_string()
+                    } else {
+                        "missing_min_evidence".to_string()
+                    },
+                },
+            );
+        }
+        if !self.guide.is_terminal() {
+            if let Some(current) = view.step_id {
+                let observed = match view.verdict {
+                    "not_satisfied" => Some(Observation {
+                        outcome: OutcomeKind::Failure,
+                        channel: self.mode.channel(),
+                        reason: view.verdict_reason.to_string(),
+                    }),
+                    "pending" => Some(Observation {
+                        outcome: OutcomeKind::NoEvidence,
+                        channel: self.mode.channel(),
+                        reason: view.verdict_reason.to_string(),
+                    }),
+                    _ => None,
+                };
+                if let Some(obs) = observed {
+                    self.observations.insert(current, obs);
+                }
+            }
+        }
+        self.build_view(&view, None)
+    }
+
+    /// Pide ayuda del tipo indicado. La primera petición no
+    /// bloqueada **congela el tramo autónomo** (prefix y último
+    /// paso autónomo) y cambia la atribución de los pasos
+    /// siguientes: asistida si la persona sigue ejecutando con una
+    /// pista, delegada si ejecuta el agente. En silencio no se
+    /// emite nada (ni pista ni acción), la atribución no cambia y
+    /// el bloqueo queda contado. `None` si el recorrido ya terminó.
+    pub fn request_help(&mut self, kind: HelpKind) -> Option<HelpOutcome> {
+        if self.guide.is_terminal() {
+            return None;
+        }
+        if self.case.silent {
+            self.blocked_help_requests += 1;
+            let gv = self.guide.view_now("silent", "silent_blocked");
+            let view = self.build_view(&gv, None);
+            return Some(HelpOutcome {
+                kind,
+                emitted: false,
+                hint: None,
+                view,
+            });
+        }
+        if !self.help_captured {
+            self.autonomous_prefix = self
+                .records
+                .iter()
+                .filter(|r| r.attribution == Attribution::Autonomous)
+                .map(|r| r.step_id)
+                .collect();
+            self.preserved_through = self.autonomous_prefix.last().copied();
+            self.help_captured = true;
+        }
+        match kind {
+            HelpKind::Assisted => {
+                self.mode = Attribution::Assisted;
+                let gv = self.guide.hint()?;
+                self.hints_emitted += 1;
+                let hint = gv.hint.clone();
+                let view = self.build_view(&gv, hint.clone());
+                Some(HelpOutcome {
+                    kind,
+                    emitted: true,
+                    hint,
+                    view,
+                })
+            }
+            HelpKind::Delegated => {
+                self.mode = Attribution::Delegated;
+                self.actions_emitted += 1;
+                let gv = self.guide.view_now("help_requested", "delegated");
+                let view = self.build_view(&gv, None);
+                Some(HelpOutcome {
+                    kind,
+                    emitted: true,
+                    hint: None,
+                    view,
+                })
+            }
+        }
+    }
+
+    /// Vista sin evaluar (para respuestas de acciones que no evalúan).
+    pub fn view_now(&self, verdict: &'static str, reason: &'static str) -> UatView {
+        let gv = self.guide.view_now(verdict, reason);
+        self.build_view(&gv, None)
+    }
+
+    /// Informe del recorrido en su estado actual. No evalúa: refleja
+    /// lo registrado hasta la última evaluación (en `serve`,
+    /// `GET /uat/report` evalúa antes de informar, como `GET /uat`).
+    pub fn report(&self) -> UatReport {
+        let mut steps: Vec<StepOutcome> = Vec::new();
+        for case_step in &self.case.steps {
+            let outcome = if let Some(record) =
+                self.records.iter().find(|r| r.step_id == case_step.id)
+            {
+                StepOutcome {
+                    step_id: case_step.id,
+                    channel: record.channel,
+                    outcome: record.outcome,
+                    attribution: Some(record.attribution),
+                    reason: if record.outcome == OutcomeKind::NoEvidence {
+                        "missing_min_evidence".to_string()
+                    } else {
+                        "condition_met".to_string()
+                    },
+                }
+            } else if let Some(obs) = self.observations.get(case_step.id) {
+                StepOutcome {
+                    step_id: case_step.id,
+                    channel: obs.channel,
+                    outcome: obs.outcome,
+                    attribution: None,
+                    reason: obs.reason.clone(),
+                }
+            } else {
+                StepOutcome {
+                    step_id: case_step.id,
+                    channel: self.case.channel,
+                    outcome: OutcomeKind::NoEvidence,
+                    attribution: None,
+                    reason: "no_evidence".to_string(),
+                }
+            };
+            steps.push(outcome);
+        }
+        let by_channel = [Channel::Operator, Channel::Agent]
+            .iter()
+            .map(|channel| {
+                let mine: Vec<&StepOutcome> =
+                    steps.iter().filter(|s| s.channel == *channel).collect();
+                ChannelReport {
+                    channel: *channel,
+                    success: mine
+                        .iter()
+                        .filter(|s| s.outcome == OutcomeKind::Success)
+                        .count(),
+                    failure: mine
+                        .iter()
+                        .filter(|s| s.outcome == OutcomeKind::Failure)
+                        .count(),
+                    no_evidence: mine
+                        .iter()
+                        .filter(|s| s.outcome == OutcomeKind::NoEvidence)
+                        .count(),
+                    steps: mine.iter().map(|s| s.step_id).collect(),
+                }
+            })
+            .collect();
+        UatReport {
+            case: self.case.clone(),
+            status: self.guide.view_now("report", "report").status.to_string(),
+            steps,
+            records: self.records.clone(),
+            preserved_through: self.preserved_through,
+            autonomous_prefix: self.autonomous_prefix.clone(),
+            by_channel,
+            hints_emitted: self.hints_emitted,
+            actions_emitted: self.actions_emitted,
+            blocked_help_requests: self.blocked_help_requests,
+            minimum_evidence_met: !self.records.is_empty()
+                && self.records.iter().all(|r| r.evidence_satisfied),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guide::JOURNEY_LOCATE_PROJECT;
+    use crate::notice::{Certainty, EventKind, Origin};
+
+    const PROJ: &str = "/tmp/begira-uat-test/proyecto";
+
+    fn run(opts: CaseOptions) -> UatRun {
+        UatRun::new(
+            JOURNEY_LOCATE_PROJECT,
+            Some(PROJ.to_string()),
+            opts,
+        )
+        .unwrap()
+    }
+
+    fn started(seq: u64, command_id: u64) -> NoticeEvent {
+        NoticeEvent {
+            seq,
+            kind: EventKind::CommandStarted,
+            command_id,
+            started_seq: None,
+            certainty: Certainty::Certain,
+            origin: Origin::Osc133C,
+            code: None,
+            silence_ms: None,
+        }
+    }
+
+    fn finished(seq: u64, command_id: u64, code: Option<i32>) -> NoticeEvent {
+        NoticeEvent {
+            seq,
+            kind: EventKind::CommandFinished,
+            command_id,
+            started_seq: Some(seq - 1),
+            certainty: Certainty::Certain,
+            origin: Origin::Osc133D,
+            code,
+            silence_ms: None,
+        }
+    }
+
+    fn cycle(base: u64, command_id: u64) -> Vec<NoticeEvent> {
+        vec![started(base, command_id), finished(base + 1, command_id, Some(0))]
+    }
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// El mismo flujo de pantalla/avisos en las tres etapas.
+    fn complete_step1(r: &mut UatRun) {
+        let v = r.evaluate(&lines(&[PROJ]), &cycle(1, 1), 2);
+        assert_eq!(v.records.len(), 1, "paso 1 acreditado: {v:?}");
+    }
+
+    fn complete_step2(r: &mut UatRun) {
+        let v = r.evaluate(&lines(&[PROJ, "Cargo.toml"]), &cycle(3, 2), 4);
+        assert_eq!(v.records.len(), 2, "paso 2 acreditado: {v:?}");
+    }
+
+    fn complete_step3(r: &mut UatRun) {
+        let v = r.evaluate(
+            &lines(&[PROJ, "Cargo.toml", "cargo 1.85.0 (abc123)"]),
+            &cycle(5, 3),
+            6,
+        );
+        assert_eq!(v.records.len(), 3, "paso 3 acreditado: {v:?}");
+        assert_eq!(v.status, "completed");
+    }
+
+    #[test]
+    fn case_declares_objective_channel_condition_and_min_evidence() {
+        let r = run(CaseOptions {
+            channel: Channel::Operator,
+            min_evidence: vec![EvidenceKind::Screen, EvidenceKind::Notice],
+            silent: true,
+        });
+        let case = r.case();
+        assert_eq!(case.journey, JOURNEY_LOCATE_PROJECT);
+        assert!(case.objective.contains(PROJ), "{}", case.objective);
+        assert!(case.objective.contains("operator"), "{}", case.objective);
+        assert_eq!(case.channel, Channel::Operator);
+        assert!(case.silent);
+        assert_eq!(
+            case.min_evidence,
+            vec![EvidenceKind::Screen, EvidenceKind::Notice]
+        );
+        assert_eq!(case.steps.len(), 3);
+        assert_eq!(case.steps[0].id, "confirm-folder");
+        assert!(
+            case.steps[0].condition.contains(PROJ),
+            "{}",
+            case.steps[0].condition
+        );
+        assert_eq!(case.steps[1].id, "confirm-manifest");
+        assert_eq!(case.steps[2].id, "confirm-toolchain");
+        let json = case.to_json();
+        assert!(json.contains("\"objective\":"), "{json}");
+        assert!(json.contains("\"min_evidence\":[\"screen\",\"notice\"]"), "{json}");
+    }
+
+    #[test]
+    fn same_flow_with_and_without_hint() {
+        // Sin pista y en silencio: todo autónomo, cero emisiones.
+        let mut silent = run(CaseOptions {
+            silent: true,
+            ..Default::default()
+        });
+        let v = silent.evaluate(&lines(&[]), &[], 0);
+        assert_eq!(v.proposal, None, "silencio: sin propuesta visible");
+        assert_eq!(v.hint, None);
+        complete_step1(&mut silent);
+        complete_step2(&mut silent);
+        complete_step3(&mut silent);
+        let report = silent.report();
+        assert_eq!(report.total(OutcomeKind::Success), 3);
+        assert_eq!(report.hints_emitted, 0);
+        assert_eq!(report.actions_emitted, 0);
+        assert!(report.records.iter().all(|r| r.attribution == Attribution::Autonomous));
+        assert_eq!(report.preserved_through, None, "nunca se pidió ayuda");
+        let op = report.channel_report(Channel::Operator).unwrap();
+        assert_eq!(op.success, 3);
+
+        // El mismo flujo pidiendo una pista tras el primer paso:
+        // el tramo autónomo se conserva y el resto es asistido.
+        let mut assisted = run(CaseOptions::default());
+        complete_step1(&mut assisted);
+        let help = assisted
+            .request_help(HelpKind::Assisted)
+            .expect("recorrido activo");
+        assert!(help.emitted);
+        assert!(
+            help.hint.as_deref().unwrap().contains("Cargo.toml"),
+            "pista del paso actual: {:?}",
+            help.hint
+        );
+        assert_eq!(help.view.preserved_through, Some("confirm-folder"));
+        assert_eq!(help.view.autonomous_prefix, vec!["confirm-folder"]);
+        complete_step2(&mut assisted);
+        complete_step3(&mut assisted);
+        let report = assisted.report();
+        assert_eq!(report.total(OutcomeKind::Success), 3);
+        assert_eq!(report.hints_emitted, 1);
+        assert_eq!(report.records[0].step_id, "confirm-folder");
+        assert_eq!(report.records[0].attribution, Attribution::Autonomous);
+        assert_eq!(report.records[1].attribution, Attribution::Assisted);
+        assert_eq!(report.records[2].attribution, Attribution::Assisted);
+        assert!(
+            report.records[1..].iter().all(|r| r.channel == Channel::Operator),
+            "asistido sigue siendo canal operador"
+        );
+        assert_eq!(report.preserved_through, Some("confirm-folder"));
+        assert_eq!(report.autonomous_prefix, vec!["confirm-folder"]);
+        // El informe conserva el tramo anterior aunque se complete con ayuda.
+        let first = report.step_outcome("confirm-folder").unwrap();
+        assert_eq!(first.outcome, OutcomeKind::Success);
+        assert_eq!(first.attribution, Some(Attribution::Autonomous));
+    }
+
+    #[test]
+    fn missing_events_mid_run_is_no_evidence_not_success() {
+        let mut r = run(CaseOptions::default());
+        complete_step1(&mut r);
+        // Hueco a mitad: ni líneas nuevas ni avisos. El paso actual
+        // no se ha acreditado ni contradicho: falta de evidencia.
+        let v = r.evaluate(&lines(&[]), &[], 2);
+        assert_eq!(v.verdict, "pending");
+        assert_eq!(v.records.len(), 1, "nada nuevo se acreditó");
+        let report = r.report();
+        assert_eq!(report.total(OutcomeKind::Success), 1);
+        assert_eq!(report.total(OutcomeKind::Failure), 0);
+        let current = report.step_outcome("confirm-manifest").unwrap();
+        assert_eq!(current.outcome, OutcomeKind::NoEvidence);
+        assert_eq!(current.reason, "awaiting_command");
+        assert_eq!(current.channel, Channel::Operator);
+        let op = report.channel_report(Channel::Operator).unwrap();
+        assert_eq!(op.success, 1);
+        assert_eq!(op.no_evidence, 2, "paso actual y siguiente sin acreditar");
+    }
+
+    #[test]
+    fn missing_minimum_evidence_downgrades_credited_step() {
+        // El caso exige aviso además de pantalla; la guía acredita
+        // por pantalla sin eventos, pero el UAT no lo asciende.
+        let mut r = run(CaseOptions {
+            min_evidence: vec![EvidenceKind::Screen, EvidenceKind::Notice],
+            ..Default::default()
+        });
+        let v = r.evaluate(&lines(&[PROJ]), &[], 0);
+        assert_eq!(v.records.len(), 1, "la guía avanzó: {v:?}");
+        assert_eq!(v.records[0].outcome, OutcomeKind::NoEvidence);
+        assert!(!v.records[0].evidence_satisfied);
+        assert_eq!(v.records[0].evidence_present, vec![EvidenceKind::Screen]);
+        let report = r.report();
+        assert_eq!(report.total(OutcomeKind::Success), 0);
+        assert!(!report.minimum_evidence_met);
+        let first = report.step_outcome("confirm-folder").unwrap();
+        assert_eq!(first.outcome, OutcomeKind::NoEvidence);
+        assert_eq!(first.reason, "missing_min_evidence");
+    }
+
+    #[test]
+    fn agent_only_success_is_delegated_not_autonomous() {
+        let mut r = run(CaseOptions::default());
+        let help = r
+            .request_help(HelpKind::Delegated)
+            .expect("recorrido activo");
+        assert!(help.emitted);
+        assert_eq!(help.hint, None, "delegar no emite pista");
+        assert_eq!(help.view.preserved_through, None, "sin tramo autónomo previo");
+        assert!(help.view.autonomous_prefix.is_empty());
+        assert_eq!(help.view.actions_emitted, 1);
+        assert_eq!(help.view.attribution, Attribution::Delegated);
+        // El agente ejecuta los tres pasos (vía turno en `serve`).
+        complete_step1(&mut r);
+        complete_step2(&mut r);
+        complete_step3(&mut r);
+        let report = r.report();
+        assert_eq!(report.total(OutcomeKind::Success), 3);
+        assert!(
+            report.records.iter().all(|rec| rec.attribution == Attribution::Delegated),
+            "{:?}",
+            report.records
+        );
+        assert!(
+            report.records.iter().all(|rec| rec.channel == Channel::Agent),
+            "{:?}",
+            report.records
+        );
+        assert!(report.autonomous_prefix.is_empty());
+        assert_eq!(report.preserved_through, None);
+        let agent = report.channel_report(Channel::Agent).unwrap();
+        assert_eq!(agent.success, 3);
+        let operator = report.channel_report(Channel::Operator).unwrap();
+        assert_eq!(operator.success, 0, "ningún éxito autónomo del operador");
+        assert_eq!(report.actions_emitted, 1);
+        assert_eq!(report.hints_emitted, 0);
+    }
+
+    #[test]
+    fn silence_emits_no_hints_or_actions() {
+        let mut r = run(CaseOptions {
+            silent: true,
+            ..Default::default()
+        });
+        // Ni la vista inicial ni las peticiones de ayuda emiten nada.
+        let v = r.evaluate(&lines(&[]), &[], 0);
+        assert_eq!(v.proposal, None);
+        assert_eq!(v.hint, None);
+        assert!(!v.to_json().contains("\"proposal\":\"pwd\""), "{}", v.to_json());
+        for kind in [HelpKind::Assisted, HelpKind::Delegated] {
+            let help = r.request_help(kind).expect("activo");
+            assert!(!help.emitted, "silencio bloquea {kind:?}");
+            assert_eq!(help.hint, None);
+            assert_eq!(help.view.proposal, None);
+            assert_eq!(help.view.hint, None);
+            assert!(
+                !help.view.to_json().contains("realpath"),
+                "sin texto de pista en la respuesta: {}",
+                help.view.to_json()
+            );
+        }
+        let report = r.report();
+        assert_eq!(report.hints_emitted, 0);
+        assert_eq!(report.actions_emitted, 0);
+        assert_eq!(report.blocked_help_requests, 2);
+        assert_eq!(report.preserved_through, None);
+        // La atribución no cambió: lo acreditado sigue siendo autónomo.
+        complete_step1(&mut r);
+        let report = r.report();
+        assert_eq!(report.records[0].attribution, Attribution::Autonomous);
+        assert_eq!(report.records[0].channel, Channel::Operator);
+    }
+
+    #[test]
+    fn contradicted_step_is_failure_separate_from_success() {
+        let mut r = run(CaseOptions::default());
+        complete_step1(&mut r);
+        // Salida engañosa: el error menciona Cargo.toml sin acreditarlo.
+        let mut events = cycle(3, 2);
+        events[1].code = Some(2);
+        let v = r.evaluate(
+            &lines(&[PROJ, "ls: cannot access 'Cargo.toml': No such file or directory"]),
+            &events,
+            4,
+        );
+        assert_eq!(v.verdict, "not_satisfied");
+        assert_eq!(v.records.len(), 1, "el paso no se acreditó");
+        let report = r.report();
+        assert_eq!(report.total(OutcomeKind::Success), 1);
+        assert_eq!(report.total(OutcomeKind::Failure), 1);
+        let op = report.channel_report(Channel::Operator).unwrap();
+        assert_eq!(op.success, 1);
+        assert_eq!(op.failure, 1);
+        let step = report.step_outcome("confirm-manifest").unwrap();
+        assert_eq!(step.outcome, OutcomeKind::Failure);
+        assert_eq!(step.reason, "missing_manifest");
+    }
+
+    #[test]
+    fn help_after_completion_is_none_and_parsing_is_closed() {
+        let mut r = run(CaseOptions::default());
+        complete_step1(&mut r);
+        complete_step2(&mut r);
+        complete_step3(&mut r);
+        assert!(r.request_help(HelpKind::Assisted).is_none());
+        assert!(r.request_help(HelpKind::Delegated).is_none());
+        assert_eq!(r.report().hints_emitted, 0);
+
+        assert_eq!(HelpKind::parse("assisted"), Some(HelpKind::Assisted));
+        assert_eq!(HelpKind::parse("hint"), Some(HelpKind::Assisted));
+        assert_eq!(HelpKind::parse("delegated"), Some(HelpKind::Delegated));
+        assert_eq!(HelpKind::parse("agent"), Some(HelpKind::Delegated));
+        assert_eq!(HelpKind::parse("otro"), None);
+        assert_eq!(
+            parse_evidence_list("screen,notice").unwrap(),
+            vec![EvidenceKind::Screen, EvidenceKind::Notice]
+        );
+        assert_eq!(
+            parse_evidence_list("notice,screen,notice").unwrap(),
+            vec![EvidenceKind::Notice, EvidenceKind::Screen]
+        );
+        assert!(parse_evidence_list("").is_err());
+        assert!(parse_evidence_list("screen,otro").is_err());
+        assert_eq!(Channel::parse("operator"), Some(Channel::Operator));
+        assert_eq!(Channel::parse("agent"), Some(Channel::Agent));
+        assert_eq!(Channel::parse("nadie"), None);
+        // Arranque inválido: mismos motivos declarados que la guía.
+        assert_eq!(
+            UatRun::new("otro", Some(PROJ.into()), CaseOptions::default())
+                .unwrap_err()
+                .as_str(),
+            "unknown_journey"
+        );
+        assert_eq!(
+            UatRun::new(JOURNEY_LOCATE_PROJECT, None, CaseOptions::default())
+                .unwrap_err()
+                .as_str(),
+            "expected_dir_required"
+        );
+    }
+}

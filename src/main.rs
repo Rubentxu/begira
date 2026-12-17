@@ -41,6 +41,7 @@ mod serve;
 mod shoulder;
 mod tabhost;
 mod turn;
+mod uat;
 mod wasmrules;
 
 use std::path::PathBuf;
@@ -55,7 +56,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|uat|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -80,6 +81,7 @@ fn main() {
         Some("discard") => cmd_discard(&args[1..]),
         Some("events") => cmd_events(&args[1..]),
         Some("guide") => cmd_guide(&args[1..]),
+        Some("uat") => cmd_uat(&args[1..]),
         // BEG-022: turno de escritura único y revocable (único
         // camino de teclas a la PTY, revalidado antes de cada efecto).
         Some("turn") => cmd_turn(&args[1..]),
@@ -177,15 +179,15 @@ fn print_help() {
          \x20                                 hasta que llegue alguno o venza el plazo.\n\
          \x20                                 Certeza (OSC 133) o indicio (patrón/silencio/\n\
          \x20                                 prompt), siempre con origen y código o null.\n\
-         begira guide --socket RUTA [--start --expected-dir DIR [--journey locate-project]]\n\
-         \x20                                 Guía local de un paso cada vez (--pty): una sola\n\
-         \x20                                 propuesta con su efecto y su condición observable;\n\
-         \x20                                 Begira nunca la ejecuta ni escribe en la terminal.\n\
-         \x20                                 Sin --start evalúa el paso actual; --hint pide una\n\
-         \x20                                 pista sin avanzar, --pause/--resume congelan y\n\
-         \x20                                 reanudan (mismo paso), --abandon termina la guía.\n\
-         \x20                                 El estado vive en el supervisor: sigue funcionando\n\
-         \x20                                 aunque el agente o proveedor de IA desaparezca.\n\
+         begira uat --socket RUTA --start --expected-dir DIR [--journey locate-project]\n\
+         \x20                                 Recorrido UAT con atribución (--pty, BEG-008): caso\n\
+         \x20                                 con objetivo, canal, condición y evidencia mínima.\n\
+         \x20                                 [--channel operator|agent] [--evidence screen,notice]\n\
+         \x20                                 [--silent: sin pistas ni acciones emitidas].\n\
+         begira uat --socket RUTA [--help assisted|delegated] [--report]\n\
+         \x20                                 Sin opciones evalúa el paso actual; --help pide ayuda\n\
+         \x20                                 (conserva el tramo autónomo); --report separa éxito,\n\
+         \x20                                 fallo y falta de evidencia por canal.\n\
          \n\
          begira turn --socket RUTA grant --holder H --action A --rev N [--ttl-ms T]\n\
          \x20                                 Cede UN único turno revocable (--pty): arriendo\n\
@@ -1808,6 +1810,146 @@ fn cmd_guide(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!(
                 "begira guide: no se pudo contactar el servidor en {}: {e}",
+                socket.display()
+            );
+            1
+        }
+    }
+}
+
+/// `begira uat` (BEG-008): cliente del recorrido UAT con
+/// atribución. `--start` declara el caso (objetivo, canal,
+/// evidencia mínima y silencio opcional); sin opciones evalúa el
+/// paso actual; `--help assisted|delegated` pide ayuda conservando
+/// el tramo autónomo; `--report` imprime el informe por canal.
+/// Imprime el JSON del supervisor; sale 0 solo con HTTP 200.
+fn cmd_uat(args: &[String]) -> i32 {
+    let mut socket: Option<PathBuf> = None;
+    let mut start = false;
+    let mut expected_dir: Option<String> = None;
+    let mut journey: Option<String> = None;
+    let mut channel: Option<String> = None;
+    let mut evidence: Option<String> = None;
+    let mut silent = false;
+    let mut help: Option<String> = None;
+    let mut report = false;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].clone();
+        let take = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{flag} necesita un valor"))
+        };
+        match flag.as_str() {
+            "--socket" => match take(&mut i) {
+                Ok(v) => socket = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("begira uat: {e}");
+                    return 2;
+                }
+            },
+            "--expected-dir" => match take(&mut i) {
+                Ok(v) => expected_dir = Some(v),
+                Err(e) => {
+                    eprintln!("begira uat: {e}");
+                    return 2;
+                }
+            },
+            "--journey" => match take(&mut i) {
+                Ok(v) => journey = Some(v),
+                Err(e) => {
+                    eprintln!("begira uat: {e}");
+                    return 2;
+                }
+            },
+            "--channel" => match take(&mut i) {
+                Ok(v) => channel = Some(v),
+                Err(e) => {
+                    eprintln!("begira uat: {e}");
+                    return 2;
+                }
+            },
+            "--evidence" => match take(&mut i) {
+                Ok(v) => evidence = Some(v),
+                Err(e) => {
+                    eprintln!("begira uat: {e}");
+                    return 2;
+                }
+            },
+            "--help" => match take(&mut i) {
+                Ok(v) => help = Some(v),
+                Err(e) => {
+                    eprintln!("begira uat: {e}");
+                    return 2;
+                }
+            },
+            "--start" => start = true,
+            "--silent" => silent = true,
+            "--report" => report = true,
+            other => {
+                eprintln!("begira uat: argumento no reconocido: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(socket) = socket else {
+        eprintln!("begira uat: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)");
+        return 2;
+    };
+    let chosen = [start, help.is_some(), report]
+        .iter()
+        .filter(|b| **b)
+        .count();
+    if chosen > 1 {
+        eprintln!("begira uat: --start, --help y --report son excluyentes");
+        return 2;
+    }
+    let (method, target) = if start {
+        let Some(dir) = expected_dir else {
+            eprintln!("begira uat: --start necesita --expected-dir DIRECTORIO");
+            return 2;
+        };
+        let journey = journey.unwrap_or_else(|| guide::JOURNEY_LOCATE_PROJECT.to_string());
+        let channel = channel.unwrap_or_else(|| "operator".to_string());
+        let mut target = format!(
+            "/uat/start?journey={}&expected_dir={}&channel={}&silent={}",
+            guide::percent_encode(&journey),
+            guide::percent_encode(&dir),
+            guide::percent_encode(&channel),
+            silent
+        );
+        if let Some(evidence) = evidence {
+            target.push_str(&format!(
+                "&evidence={}",
+                guide::percent_encode(&evidence)
+            ));
+        }
+        ("POST", target)
+    } else if let Some(kind) = help {
+        (
+            "POST",
+            format!("/uat/help?kind={}", guide::percent_encode(&kind)),
+        )
+    } else if report {
+        ("GET", "/uat/report".to_string())
+    } else {
+        ("GET", "/uat".to_string())
+    };
+    match client::request(&socket, method, &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira uat: no se pudo contactar el servidor en {}: {e}",
                 socket.display()
             );
             1

@@ -126,6 +126,18 @@ pub enum Route {
     GuideResume,
     /// `POST /guide/abandon`: abandona la guía (terminal).
     GuideAbandon,
+    /// Recorrido UAT con atribución (BEG-008): `GET /uat` evalúa el
+    /// paso actual y devuelve el registro; `GET /uat/report`
+    /// evalúa y devuelve el informe por canal. Solo PTY.
+    Uat,
+    /// `POST /uat/start?journey=N&expected_dir=RUTA&channel=operator&evidence=screen,notice&silent=true|false`
+    /// crea el caso y el recorrido en el supervisor.
+    UatStart,
+    /// `POST /uat/help?kind=assisted|delegated`: pide ayuda; en
+    /// silencio no se emite pista ni acción alguna.
+    UatHelp,
+    /// `GET /uat/report`: informe del recorrido (ver [`Route::Uat`]).
+    UatReport,
     /// BEG-015: declaración de capacidades de un productor externo
     /// (`POST /domain/capabilities?instance=...&acceptance=...`).
     DomainCapabilities,
@@ -212,6 +224,10 @@ impl Request {
             "/guide/pause" => Some(Route::GuidePause),
             "/guide/resume" => Some(Route::GuideResume),
             "/guide/abandon" => Some(Route::GuideAbandon),
+            "/uat" => Some(Route::Uat),
+            "/uat/start" => Some(Route::UatStart),
+            "/uat/help" => Some(Route::UatHelp),
+            "/uat/report" => Some(Route::UatReport),
             "/domain/capabilities" => Some(Route::DomainCapabilities),
             "/domain/facts" => Some(Route::DomainFacts),
             "/domain/operations" => Some(Route::DomainOperations),
@@ -243,6 +259,8 @@ impl Request {
             | Some(Route::DomainOperations)
             | Some(Route::Guide)
             | Some(Route::RemoteInvites)
+            | Some(Route::Uat)
+            | Some(Route::UatReport)
             | Some(Route::Turn) => self.method == "GET",
             Some(Route::RemoteInvite) => self.method == "POST" || self.method == "DELETE",
             Some(Route::RemoteValidate) => self.method == "POST",
@@ -256,6 +274,8 @@ impl Request {
             | Some(Route::GuidePause)
             | Some(Route::GuideResume)
             | Some(Route::GuideAbandon)
+            | Some(Route::UatStart)
+            | Some(Route::UatHelp)
             | Some(Route::TurnGrant)
             | Some(Route::TurnEffect)
             | Some(Route::TurnReconcile)

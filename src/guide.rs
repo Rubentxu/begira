@@ -442,6 +442,27 @@ impl Guide {
         self.cursor
     }
 
+    /// Estado terminal (completada o abandonada): sin paso actual.
+    pub fn is_terminal(&self) -> bool {
+        self.status.is_terminal()
+    }
+
+    /// Carpeta esperada normalizada de esta guía.
+    pub fn expected_dir(&self) -> &str {
+        &self.expected_dir
+    }
+
+    /// Resumen de los pasos del recorrido: id y descripción legible
+    /// de la condición observable de cada uno. Lo consume el
+    /// recorrido UAT (BEG-008) para declarar su caso sin duplicar la
+    /// definición de pasos de la guía.
+    pub fn step_summaries(&self) -> Vec<(&'static str, String)> {
+        self.steps
+            .iter()
+            .map(|s| (s.id, s.condition.describe()))
+            .collect()
+    }
+
     fn current_step(&self) -> Option<&StepDef> {
         if self.status.is_terminal() {
             None

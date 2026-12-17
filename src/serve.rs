@@ -36,6 +36,15 @@
 //! nunca escriben en la PTY ni repiten órdenes dadas. Sin `--pty`,
 //! las rutas `/guide*` responden 409 como `/screen` y `/events`.
 //!
+//! El recorrido UAT con atribución (BEG-008, `uat.rs`) vive también
+//! aquí: `POST /uat/start` declara el caso (objetivo, canal,
+//! condición esperada, evidencia mínima y silencio), `GET /uat` lo
+//! evalúa contra pantalla y avisos registrando cada paso como
+//! autónomo, asistido o delegado, `POST /uat/help` pide la ayuda
+//! que congela el tramo autónomo (en silencio no emite nada) y
+//! `GET /uat/report` separa éxito, fallo y falta de evidencia por
+//! canal. Sin `--pty`, las rutas `/uat*` responden 409 igual.
+//!
 //! El turno revocable (BEG-022, `turn.rs`) es el único camino de
 //! escritura de teclas a la PTY: un arriendo único y caducable
 //! ligado a (destino, acción prevista, revisión de pantalla,
@@ -101,6 +110,9 @@ use crate::turn::{
     decode_payload, valid_id, valid_token_format, BeginEffect, DeadReason, TurnError,
     TurnEvent, TurnManager, DEFAULT_TTL_MS, MAX_TTL_MS, MIN_TTL_MS,
 };
+use crate::uat::{
+    parse_evidence_list, CaseOptions, Channel, EvidenceKind, HelpKind, UatRun,
+};
 
 struct Shared {
     outcome: Option<Outcome>,
@@ -116,6 +128,15 @@ enum ResizeError {
 
 /// Error de las rutas `/guide*` (BEG-004).
 enum GuideError {
+    NotPty,
+    NotStarted,
+    AlreadyActive,
+    Finished,
+    BadRequest(&'static str),
+}
+
+/// Error de las rutas `/uat*` (BEG-008).
+enum UatError {
     NotPty,
     NotStarted,
     AlreadyActive,
@@ -141,6 +162,10 @@ struct Inner {
     /// ningún cliente ni agente la posee, así que sobrevive a que el
     /// proveedor de IA (o el cliente que la mira) desaparezca.
     guide: Mutex<Option<Guide>>,
+    /// Recorrido UAT con atribución (BEG-008): compone su propia
+    /// guía interna y separa éxito/fallo/falta de evidencia por
+    /// canal. En memoria, como el resto; sin PTY no hay rutas.
+    uat: Mutex<Option<UatRun>>,
     /// Correlador de hechos de dominio (BEG-015): consume hechos de
     /// un productor externo por el mismo socket. En memoria, como
     /// el resto; ningún estado se deriva del reloj.
@@ -1131,6 +1156,118 @@ impl Inner {
             Err(GuideError::Finished)
         }
     }
+
+    /// Crea el recorrido UAT (BEG-008) y devuelve su primera vista
+    /// evaluada. Un recorrido vivo no se reinicia por accidente:
+    /// solo se sustituye en estado terminal, como la guía.
+    fn uat_start(&self, target: &str) -> Result<String, UatError> {
+        if self.screen.is_none() {
+            return Err(UatError::NotPty);
+        }
+        let journey = query_value(target, "journey").unwrap_or("");
+        let expected_dir = query_value(target, "expected_dir").map(percent_decode);
+        let channel = match query_value(target, "channel") {
+            None => Channel::Operator,
+            Some(v) => Channel::parse(v).ok_or(UatError::BadRequest("invalid_channel"))?,
+        };
+        let silent = match query_value(target, "silent") {
+            None | Some("false") | Some("0") => false,
+            Some("true") | Some("1") => true,
+            Some(_) => return Err(UatError::BadRequest("invalid_silent")),
+        };
+        let min_evidence = match query_value(target, "evidence") {
+            None => vec![EvidenceKind::Screen],
+            Some(v) => {
+                parse_evidence_list(&percent_decode(v))
+                    .map_err(|_| UatError::BadRequest("invalid_evidence"))?
+            }
+        };
+        let machine = UatRun::new(
+            journey,
+            expected_dir,
+            CaseOptions {
+                channel,
+                min_evidence,
+                silent,
+            },
+        )
+        .map_err(|e| UatError::BadRequest(e.as_str()))?;
+        {
+            let mut slot = self.uat.lock().unwrap();
+            if let Some(existing) = slot.as_ref() {
+                if !existing.restartable() {
+                    return Err(UatError::AlreadyActive);
+                }
+            }
+            *slot = Some(machine);
+        }
+        self.record_supervisor(
+            "uat_started",
+            &format!("channel={} silent={silent}", channel.as_str()),
+        );
+        self.uat_get()
+    }
+
+    /// Evalúa el recorrido contra pantalla y avisos (como la guía)
+    /// y devuelve la vista con el registro de atribución.
+    fn uat_get(&self) -> Result<String, UatError> {
+        if self.screen.is_none() {
+            return Err(UatError::NotPty);
+        }
+        let mut slot = self.uat.lock().unwrap();
+        let Some(run) = slot.as_mut() else {
+            return Err(UatError::NotStarted);
+        };
+        let (events, next_cursor) = self.guide_events(run.cursor());
+        let lines = self.guide_lines();
+        Ok(run.evaluate(&lines, &events, next_cursor).to_json())
+    }
+
+    /// Pide ayuda (`assisted`/`delegated`): congela el tramo
+    /// autónomo y emite la pista o la delegación, salvo en silencio,
+    /// donde no se emite nada y el bloqueo queda registrado.
+    fn uat_help(&self, target: &str) -> Result<String, UatError> {
+        if self.screen.is_none() {
+            return Err(UatError::NotPty);
+        }
+        let kind = HelpKind::parse(query_value(target, "kind").unwrap_or(""))
+            .ok_or(UatError::BadRequest("invalid_help_kind"))?;
+        let outcome = {
+            let mut slot = self.uat.lock().unwrap();
+            let Some(run) = slot.as_mut() else {
+                return Err(UatError::NotStarted);
+            };
+            match run.request_help(kind) {
+                Some(outcome) => outcome,
+                None => return Err(UatError::Finished),
+            }
+        };
+        self.record_supervisor(
+            "uat_help",
+            &format!(
+                "kind={} emitted={}",
+                outcome.kind.as_str(),
+                outcome.emitted
+            ),
+        );
+        Ok(outcome.view.to_json())
+    }
+
+    /// Evalúa una vez y devuelve el informe por canal, con el
+    /// tramo autónomo inicial conservado (BEG-008, AC#3).
+    fn uat_report(&self) -> Result<String, UatError> {
+        if self.screen.is_none() {
+            return Err(UatError::NotPty);
+        }
+        let mut slot = self.uat.lock().unwrap();
+        let Some(run) = slot.as_mut() else {
+            return Err(UatError::NotStarted);
+        };
+        let (events, next_cursor) = self.guide_events(run.cursor());
+        let lines = self.guide_lines();
+        let _ = run.evaluate(&lines, &events, next_cursor);
+        Ok(run.report().to_json())
+    }
 }
 
 /// Decrementa el contador de manejadores activos al salir de ámbito.
@@ -1191,6 +1328,7 @@ pub fn run(
         pty: Mutex::new(None),
         notice: notice_arc.clone(),
         guide: Mutex::new(None),
+        uat: Mutex::new(None),
         correlation: Mutex::new(Correlator::new()),
         // BEG-030: el ámbito OBI declarado al arrancar acota qué
         // mediciones del productor separado se conservan.
@@ -1577,6 +1715,10 @@ fn respond(
         Some(Route::GuidePause) => guide_response(inner.guide_pause()),
         Some(Route::GuideResume) => guide_response(inner.guide_resume()),
         Some(Route::GuideAbandon) => guide_response(inner.guide_abandon()),
+        Some(Route::Uat) => uat_response(inner.uat_get()),
+        Some(Route::UatStart) => uat_response(inner.uat_start(&req.target)),
+        Some(Route::UatHelp) => uat_response(inner.uat_help(&req.target)),
+        Some(Route::UatReport) => uat_response(inner.uat_report()),
         Some(Route::Turn) => inner.turn_status(),
         Some(Route::TurnGrant) => inner.turn_grant(&req.target),
         Some(Route::TurnEffect) => inner.turn_effect(&req.target),
@@ -1623,6 +1765,37 @@ fn guide_response(result: Result<String, GuideError>) -> (u16, &'static str, Str
             "{\"error\":\"guide_finished\"}".to_string(),
         ),
         Err(GuideError::BadRequest(kind)) => {
+            (400, "Bad Request", format!("{{\"error\":\"{kind}\"}}"))
+        }
+    }
+}
+
+/// Traduce el resultado de una ruta `/uat*` (BEG-008) a respuesta
+/// HTTP, con el mismo criterio que las de la guía.
+fn uat_response(result: Result<String, UatError>) -> (u16, &'static str, String) {
+    match result {
+        Ok(json) => (200, "OK", json),
+        Err(UatError::NotPty) => (
+            409,
+            "Conflict",
+            "{\"error\":\"pty_not_enabled\"}".to_string(),
+        ),
+        Err(UatError::NotStarted) => (
+            409,
+            "Conflict",
+            "{\"error\":\"uat_not_started\"}".to_string(),
+        ),
+        Err(UatError::AlreadyActive) => (
+            409,
+            "Conflict",
+            "{\"error\":\"uat_already_active\"}".to_string(),
+        ),
+        Err(UatError::Finished) => (
+            409,
+            "Conflict",
+            "{\"error\":\"uat_finished\"}".to_string(),
+        ),
+        Err(UatError::BadRequest(kind)) => {
             (400, "Bad Request", format!("{{\"error\":\"{kind}\"}}"))
         }
     }
