@@ -28,6 +28,18 @@
 // observación básica (ruta/foco/control) sigue intacta. Tampoco se
 // catalogan anotaciones inertes: sin la API del navegador no hubo
 // registro alguno que fiar.
+//
+// BEG-024 — Ejecución delegada (explícita y acotada, jamás por
+// descubrimiento): `executeDelegatedTool` es el único camino que
+// llama a `executeTool`, y solo cuando la identidad actual de la
+// herramienta (la misma forma canónica FNV-1a que calcula el
+// anfitrión en Rust) coincide con la concedida para UN turno.
+// Revalidar aquí importa porque en Chrome el objeto Tool anterior
+// a una sustitución ejecuta la implementación nueva: sin esta
+// comprobación al despachar, lo concedido para v1 ejecutaría v2.
+// Si `executeTool` rechaza tras pasar la identidad, el resultado
+// se declara incierto (`dispatched:true, uncertain:true`): el
+// efecto pudo ocurrir y debe no reenviarse jamás en silencio.
 (function () {
   "use strict";
 
@@ -192,6 +204,114 @@
     return byName;
   }
 
+  // BEG-024 — Metadatos limpios de una herramienta enumerada (los
+  // comparte el descubrimiento, que jamás ejecuta, y el ejecutor
+  // delegado, que revalida la identidad al despachar).
+  function toolMeta(t, forms, locOrigin) {
+    var name = cleanToolName(t && t.name);
+    if (!name) return null;
+    var form = forms && typeof forms.get === "function" ? forms.get(name) : null;
+    var eff = effectsFromAnnotations(t.annotations);
+    var toolOrigin = cleanOrigin(t.origin) || cleanOrigin(locOrigin);
+    if (!toolOrigin) return null;
+    return {
+      name: name,
+      kind: form ? "declarative" : "imperative",
+      origin: toolOrigin,
+      frame: "principal",
+      description: cleanDesc(t.description),
+      params: cleanParams(t.inputSchema),
+      effects: eff.effects,
+      effectsStatus: eff.effectsStatus,
+      formId: form ? form.formId : "",
+      formName: form ? form.formName : "",
+      formLinked: !!form,
+    };
+  }
+
+  // BEG-024 — Identidad estable, espejo exacto de
+  // `webmcp::tool_identity` en Rust (FNV-1a de 64 bits sobre la
+  // forma canónica; el anfitrión concede por esta identidad y el
+  // ejecutor la recalcula en el instante del despacho).
+  function toolIdentity(m) {
+    var canonical = [
+      m.name, m.kind, m.origin, m.frame, m.description,
+      (m.params || []).join(","), (m.effects || []).join(","),
+      m.effectsStatus, m.formId, m.formName, String(!!m.formLinked),
+    ].join("|");
+    var hash = 0xcbf29ce484222325n;
+    // UTF-8 a mano (sin depender de TextEncoder en cada contexto).
+    var bytes = [];
+    for (var c = 0; c < canonical.length; c++) {
+      var cp = canonical.codePointAt(c);
+      if (cp > 0xffff) c += 1;
+      if (cp < 0x80) bytes.push(cp);
+      else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    }
+    for (var i = 0; i < bytes.length; i++) {
+      hash ^= BigInt(bytes[i]);
+      hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+    }
+    return hash.toString(16).padStart(16, "0");
+  }
+
+  // BEG-024 — Único despacho delegado. `request`:
+  // {toolName, input, expectedIdentity}. Devuelve, sin lanzar:
+  // - {dispatched:false, reason:"sin-superficie"|"herramienta-ausente"|"identidad-distinta", identity?}
+  // - {dispatched:true, identity, result} — executeTool resolvió.
+  // - {dispatched:true, uncertain:true, reason:"executeTool-rechazado", error, identity}
+  //   — el efecto pudo ocurrir: incierto declarado, no reenviar.
+  async function executeDelegatedTool(env, request) {
+    var safeEnv = env || {};
+    var req = request || {};
+    var toolName = cleanToolName(req.toolName);
+    var expected = String(req.expectedIdentity || "");
+    if (!toolName || !expected) {
+      return { dispatched: false, reason: "solicitud-invalida" };
+    }
+    var found = findModelContext(safeEnv);
+    if (!found || typeof found.mc.executeTool !== "function" || typeof found.mc.getTools !== "function") {
+      return { dispatched: false, reason: "sin-superficie" };
+    }
+    var mc = found.mc;
+    var raw;
+    try {
+      raw = await mc.getTools();
+    } catch (e) {
+      return { dispatched: false, reason: "sin-superficie" };
+    }
+    if (!Array.isArray(raw)) return { dispatched: false, reason: "sin-superficie" };
+    var win = safeEnv.window || globalThis;
+    var doc = safeEnv.document || win.document;
+    var forms = collectDeclaredForms(doc);
+    var locOrigin = String((win.location || {}).origin || "");
+    var tool = null;
+    var meta = null;
+    for (var i = 0; i < raw.length; i++) {
+      var m = toolMeta(raw[i], forms, locOrigin);
+      if (m && m.name === toolName) { tool = raw[i]; meta = m; break; }
+    }
+    if (!tool || !meta) return { dispatched: false, reason: "herramienta-ausente" };
+    var identity = toolIdentity(meta);
+    if (identity !== expected) {
+      return { dispatched: false, reason: "identidad-distinta", identity: identity };
+    }
+    try {
+      var result = await mc.executeTool(tool, req.input == null ? {} : req.input);
+      return { dispatched: true, identity: identity, result: result };
+    } catch (e) {
+      return {
+        dispatched: true,
+        uncertain: true,
+        reason: "executeTool-rechazado",
+        error: String(e && e.message ? e.message : e),
+        identity: identity,
+      };
+    }
+  }
+
   function makeDocumentId(env) {
     if (env.documentId) return String(env.documentId);
     try {
@@ -291,26 +411,10 @@
       for (var i = 0; i < raw.length && tools.length < MAX_TOOLS; i++) {
         var t = raw[i];
         try {
-          var name = cleanToolName(t && t.name);
-          if (!name || seen.has(name)) continue;
-          seen.add(name);
-          var form = forms.get(name) || null;
-          var eff = effectsFromAnnotations(t.annotations);
-          var toolOrigin = cleanOrigin(t.origin) || cleanOrigin(locOrigin);
-          if (!toolOrigin) continue;
-          tools.push({
-            name: name,
-            kind: form ? "declarative" : "imperative",
-            origin: toolOrigin,
-            frame: "principal",
-            description: cleanDesc(t.description),
-            params: cleanParams(t.inputSchema),
-            effects: eff.effects,
-            effectsStatus: eff.effectsStatus,
-            formId: form ? form.formId : "",
-            formName: form ? form.formName : "",
-            formLinked: !!form,
-          });
+          var meta = toolMeta(t, forms, locOrigin);
+          if (!meta || seen.has(meta.name)) continue;
+          seen.add(meta.name);
+          tools.push(meta);
         } catch (e) { /* herramienta ilegible: se omite, no se inventa */ }
       }
       tools.sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
@@ -420,13 +524,20 @@
       controlEvent: controlEvent,
       discoverWebMCP: discoverWebMCP,
       checkWebMCP: checkWebMCP,
+      executeDelegatedTool: function (request) {
+        return executeDelegatedTool(env, request);
+      },
       start: start,
       stop: stop,
       isStopped: function () { return stopped; },
     };
   }
 
-  globalThis.__begiraObserverFactory = { createObserver: createObserver };
+  globalThis.__begiraObserverFactory = {
+    createObserver: createObserver,
+    executeDelegatedTool: executeDelegatedTool,
+    toolIdentity: toolIdentity,
+  };
 
   // ── Cableado en el navegador (script inyectado) ──
   if (

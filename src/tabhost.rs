@@ -25,6 +25,16 @@
 //! ejecuta herramientas ni concede permisos por descubrirlas, y
 //! la respuesta `status` expone el catálogo activo e invalidado.
 //!
+//! BEG-024: el mismo anfitrión guarda además el turno delegado
+//! único y efímero de `src/web_delegate.rs`. Descubrir sigue sin
+//! ejecutar nada: ejecutar exige presentación (intención, origen
+//! y efecto de una herramienta y un documento concretos), sí
+//! explícito y autorización única revalidada contra el catálogo;
+//! el despacho mismo ocurre en la página (extensión), jamás aquí.
+//! Navegar, sustituir la herramienta, revocar o vencer invalida
+//! lo pendiente; un resultado incierto no se reenvía. En silencio
+//! no hay concesión posible y las ejecuciones quedan a cero.
+//!
 //! Mensajes de la extensión:
 //! - `{"type":"grant","tabId":N,"origin":"https://…","documentId":"…",
 //!    "pathname":"/…","capabilities":["route","focus","control"],
@@ -35,6 +45,17 @@
 //!    "surface":"document.modelContext","enumerable":true,"tools":[…]}}`
 //! - `{"type":"revoke","tabId":N,"reason":"user"}`
 //! - `{"type":"status"}`
+//! - `{"type":"delegate-silent","silent":true}` (BEG-024)
+//! - `{"type":"delegate-present","toolName":"…","intention":"…"}`
+//! - `{"type":"delegate-grant","toolName":"…","identity":"…",…,
+//!    "generation":N,"intention":"…","confirm":true}`
+//! - `{"type":"delegate-authorize","token":"wd-…"}`
+//! - `{"type":"delegate-complete","token":"wd-…","verified":true}`
+//! - `{"type":"delegate-uncertain","token":"wd-…","reason":"…"}`
+//! - `{"type":"delegate-reconcile","token":"wd-…","verified":true}`
+//! - `{"type":"delegate-revoke","token":"wd-…"}` (token opcional)
+//! - `{"type":"delegate-document","documentId":"…"}` (navegación)
+//! - `{"type":"delegate-status"}`
 
 use std::io::{Read, Write};
 
@@ -71,6 +92,8 @@ pub struct TabHostState {
     rejected: u64,
     /// Catálogo WebMCP del documento concedido (BEG-010).
     catalog: crate::webmcp::WebMcpCatalog,
+    /// Turno delegado único y efímero (BEG-024).
+    delegate: crate::web_delegate::WebDelegateManager,
 }
 
 impl TabHostState {
@@ -107,6 +130,24 @@ impl TabHostState {
             "grant" => self.handle_grant(obj),
             "change" => self.handle_change(obj),
             "revoke" => self.handle_revoke(obj),
+            "delegate-silent" => self.handle_delegate_silent(obj),
+            "delegate-present" => self.handle_delegate_present(obj),
+            "delegate-grant" => self.handle_delegate_grant(obj),
+            "delegate-authorize" => self.handle_delegate_authorize(obj),
+            "delegate-complete" => self.handle_delegate_complete(obj),
+            "delegate-uncertain" => self.handle_delegate_uncertain(obj),
+            "delegate-reconcile" => self.handle_delegate_reconcile(obj),
+            "delegate-revoke" => self.handle_delegate_revoke(obj),
+            "delegate-document" => self.handle_delegate_document(obj),
+            "delegate-status" => {
+                if !keys_subset(obj, &["type"]) {
+                    return self.reject("unexpected-keys");
+                }
+                format!(
+                    "{{\"type\":\"delegate-status\",\"delegate\":{}}}",
+                    self.delegate.status_json(std::time::Instant::now())
+                )
+            }
             "status" => {
                 if !keys_subset(obj, &["type"]) {
                     return self.reject("unexpected-keys");
@@ -168,8 +209,10 @@ impl TabHostState {
             pathname,
             capabilities,
         });
-        // Documento nuevo: el catálogo anterior no se hereda.
+        // Documento nuevo: el catálogo anterior no se hereda y
+        // ninguna delegación pendiente lo sobrevive (BEG-024).
         self.catalog.clear("documento-nuevo");
+        self.delegate.on_document_changed();
         format!(
             "{{\"type\":\"granted\",\"tabId\":{},\"origin\":{},\"documentId\":{}}}",
             tab_id,
@@ -215,6 +258,18 @@ impl TabHostState {
                         return self.reject("webmcp-origin-mismatch");
                     }
                     self.catalog.apply(&snap);
+                    // BEG-024: la instantánea revalida la delegación
+                    // en curso; sustituir o retirar la herramienta
+                    // invalida lo pendiente sin ejecutar nada nuevo.
+                    if let Some(name) = self.delegate.pending_tool_name() {
+                        let current = self
+                            .catalog
+                            .active()
+                            .iter()
+                            .find(|e| e.name == name)
+                            .cloned();
+                        self.delegate.on_catalog_current(current.as_ref());
+                    }
                 }
                 Err(reason) => return self.reject(reason),
             }
@@ -241,6 +296,7 @@ impl TabHostState {
             Some(g) if g.tab_id == tab_id => {
                 self.grant = None;
                 self.catalog.clear("revocado");
+                let _ = self.delegate.revoke(None);
                 "{\"type\":\"revoked\"}".to_string()
             }
             // Revocar sin concesión (o de otra pestaña) es idempotente
@@ -249,12 +305,13 @@ impl TabHostState {
         }
     }
 
-    fn status_reply(&self) -> String {
+    fn status_reply(&mut self) -> String {
+        let delegate_json = self.delegate.status_json(std::time::Instant::now());
         match self.grant.as_ref() {
             Some(g) => format!(
                 "{{\"type\":\"status\",\"sharing\":true,\"tabId\":{},\"origin\":{},\
                  \"documentId\":{},\"pathname\":{},\"capabilities\":{},\
-                 \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{}}}",
+                 \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{},\"delegate\":{}}}",
                 g.tab_id,
                 json_string(&g.origin),
                 json_string(&g.document_id),
@@ -263,18 +320,265 @@ impl TabHostState {
                 self.seq,
                 self.accepted,
                 self.rejected,
-                self.catalog.to_json()
+                self.catalog.to_json(),
+                delegate_json
             ),
             None => format!(
                 "{{\"type\":\"status\",\"sharing\":false,\"tabId\":null,\"origin\":null,\
                  \"documentId\":null,\"pathname\":null,\"capabilities\":[],\
-                 \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{}}}",
+                 \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{},\"delegate\":{}}}",
                 self.seq,
                 self.accepted,
                 self.rejected,
-                self.catalog.to_json()
+                self.catalog.to_json(),
+                delegate_json
             ),
         }
+    }
+
+    // ── BEG-024: mensajes del turno delegado ──
+
+    fn delegate_reject(&mut self, err: &crate::web_delegate::DelegateError) -> String {
+        self.reject(err.reason())
+    }
+
+    fn handle_delegate_silent(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "silent"]) {
+            return self.reject("unexpected-keys");
+        }
+        match obj_get_bool(obj, "silent") {
+            Some(v) => {
+                self.delegate.set_silent(v);
+                format!("{{\"type\":\"delegate-silent-set\",\"silent\":{v}}}")
+            }
+            None => self.reject("invalid-silent"),
+        }
+    }
+
+    fn handle_delegate_present(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "toolName", "intention"]) {
+            return self.reject("unexpected-keys");
+        }
+        let grant = match self.grant.as_ref() {
+            Some(g) => g.clone(),
+            None => return self.reject("no-active-grant"),
+        };
+        let tool_name = match obj_get_str(obj, "toolName") {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => return self.reject("invalid-tool-name"),
+        };
+        let intention = match obj_get_str(obj, "intention") {
+            Some(s) => s.to_string(),
+            None => return self.reject("invalid-intention"),
+        };
+        let entry = match self
+            .catalog
+            .active()
+            .iter()
+            .find(|e| e.name == tool_name)
+            .cloned()
+        {
+            Some(e) => e,
+            None => return self.reject("tool-not-active"),
+        };
+        match self
+            .delegate
+            .present(&entry, &grant.document_id, &intention)
+        {
+            Ok(pres) => format!(
+                "{{\"type\":\"delegate-presented\",\"presentation\":{}}}",
+                pres.to_json()
+            ),
+            Err(err) => self.delegate_reject(&err),
+        }
+    }
+
+    fn handle_delegate_grant(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(
+            obj,
+            &[
+                "type",
+                "toolName",
+                "identity",
+                "generation",
+                "intention",
+                "confirm",
+                "ttlMs",
+            ],
+        ) {
+            return self.reject("unexpected-keys");
+        }
+        if self.grant.is_none() {
+            return self.reject("no-active-grant");
+        }
+        // Solo se concede la presentación que el propio anfitrión
+        // guardó: el cliente afirma identidad/generación/intención
+        // y cualquier diferencia es rechazo, nunca una concesión
+        // fabricada desde fuera.
+        let stored = match self.delegate.presented() {
+            Some(p) => p,
+            None => return self.reject("no_presentation"),
+        };
+        let generation = obj_get_int(obj, "generation");
+        let matches = obj_get_str(obj, "toolName") == Some(stored.tool_name.as_str())
+            && obj_get_str(obj, "identity") == Some(stored.identity.as_str())
+            && generation == Some(stored.generation as i64)
+            && obj_get_str(obj, "intention") == Some(stored.intention.as_str());
+        if !matches {
+            return self.reject("presentation_mismatch");
+        }
+        let confirmed = obj_get_bool(obj, "confirm") == Some(true);
+        let ttl_ms = obj_get_int(obj, "ttlMs")
+            .filter(|n| *n > 0)
+            .map(|n| n as u64)
+            .unwrap_or(0);
+        match self.delegate.grant(
+            &stored,
+            confirmed,
+            ttl_ms,
+            std::time::Instant::now(),
+        ) {
+            Ok(token) => format!(
+                "{{\"type\":\"delegate-granted\",\"token\":{},\"toolName\":{},\
+                 \"identity\":{},\"generation\":{},\"documentId\":{},\"intention\":{}}}",
+                json_string(&token),
+                json_string(&stored.tool_name),
+                json_string(&stored.identity),
+                stored.generation,
+                json_string(&stored.document_id),
+                json_string(&stored.intention)
+            ),
+            Err(err) => self.delegate_reject(&err),
+        }
+    }
+
+    fn delegate_token<'a>(obj: &'a [(String, Json)]) -> Option<&'a str> {
+        obj_get_str(obj, "token").filter(|s| !s.is_empty())
+    }
+
+    fn handle_delegate_authorize(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "token"]) {
+            return self.reject("unexpected-keys");
+        }
+        let grant = match self.grant.as_ref() {
+            Some(g) => g.clone(),
+            None => return self.reject("no-active-grant"),
+        };
+        let token = match Self::delegate_token(obj) {
+            Some(t) => t.to_string(),
+            None => return self.reject("invalid-token"),
+        };
+        let pending_name = self.delegate.pending_tool_name();
+        let current = pending_name.and_then(|name| {
+            self.catalog
+                .active()
+                .iter()
+                .find(|e| e.name == name)
+                .cloned()
+        });
+        match self.delegate.authorize(
+            &token,
+            current.as_ref(),
+            &grant.document_id,
+            std::time::Instant::now(),
+        ) {
+            Ok(auth) => format!(
+                "{{\"type\":\"delegate-authorized\",\"authorization\":{}}}",
+                auth.to_json()
+            ),
+            Err(err) => self.delegate_reject(&err),
+        }
+    }
+
+    fn handle_delegate_complete(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "token", "verified"]) {
+            return self.reject("unexpected-keys");
+        }
+        let token = match Self::delegate_token(obj) {
+            Some(t) => t.to_string(),
+            None => return self.reject("invalid-token"),
+        };
+        let verified = match obj_get_bool(obj, "verified") {
+            Some(v) => v,
+            None => return self.reject("invalid-verified"),
+        };
+        match self.delegate.complete(&token, verified) {
+            Ok(rec) => format!(
+                "{{\"type\":\"delegate-completed\",\"record\":{}}}",
+                rec.to_json()
+            ),
+            Err(err) => self.delegate_reject(&err),
+        }
+    }
+
+    fn handle_delegate_uncertain(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "token", "reason"]) {
+            return self.reject("unexpected-keys");
+        }
+        let token = match Self::delegate_token(obj) {
+            Some(t) => t.to_string(),
+            None => return self.reject("invalid-token"),
+        };
+        let reason = obj_get_str(obj, "reason").unwrap_or("timeout");
+        match self.delegate.mark_uncertain(&token, reason) {
+            Ok(()) => format!(
+                "{{\"type\":\"delegate-uncertain\",\"record\":{}}}",
+                self.delegate.record_json()
+            ),
+            Err(err) => self.delegate_reject(&err),
+        }
+    }
+
+    fn handle_delegate_reconcile(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "token", "verified"]) {
+            return self.reject("unexpected-keys");
+        }
+        let token = match Self::delegate_token(obj) {
+            Some(t) => t.to_string(),
+            None => return self.reject("invalid-token"),
+        };
+        let verified = match obj_get_bool(obj, "verified") {
+            Some(v) => v,
+            None => return self.reject("invalid-verified"),
+        };
+        match self.delegate.reconcile(&token, verified) {
+            Ok(rec) => format!(
+                "{{\"type\":\"delegate-reconciled\",\"record\":{}}}",
+                rec.to_json()
+            ),
+            Err(err) => self.delegate_reject(&err),
+        }
+    }
+
+    fn handle_delegate_revoke(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "token"]) {
+            return self.reject("unexpected-keys");
+        }
+        let token = obj_get_str(obj, "token").filter(|s| !s.is_empty());
+        match self.delegate.revoke(token) {
+            Ok(()) => format!(
+                "{{\"type\":\"delegate-revoked\",\"record\":{}}}",
+                self.delegate.record_json()
+            ),
+            Err(err) => self.delegate_reject(&err),
+        }
+    }
+
+    fn handle_delegate_document(&mut self, obj: &[(String, Json)]) -> String {
+        if !keys_subset(obj, &["type", "documentId"]) {
+            return self.reject("unexpected-keys");
+        }
+        let document_id = match obj_get_str(obj, "documentId") {
+            Some(s) if valid_token(s, MAX_DOCUMENT_ID_LEN) => s.to_string(),
+            _ => return self.reject("invalid-document"),
+        };
+        // Navegación observada por la extensión: lo pendiente muere
+        // con el documento anterior; lo ya despachado queda incierto.
+        self.delegate.on_document_changed();
+        format!(
+            "{{\"type\":\"delegate-document-changed\",\"documentId\":{}}}",
+            json_string(&document_id)
+        )
     }
 
     fn reject(&mut self, reason: &str) -> String {
@@ -869,6 +1173,118 @@ mod tests {
         assert!(s.handle_message("no-json").contains("invalid-json"));
         assert!(s.handle_message("[1,2]").contains("not-an-object"));
         assert_eq!(s.rejected(), 3);
+    }
+
+    // ── BEG-024: delegación sobre el anfitrión ──
+
+    fn webmcp_change(snap_tools: &str) -> String {
+        format!(
+            "{{\"type\":\"change\",\"tabId\":7,\"origin\":\"https://app.example\",\
+             \"documentId\":\"doc-1\",\"event\":{{\"kind\":\"webmcp\",\"supported\":true,\
+             \"surface\":\"document.modelContext\",\"enumerable\":true,\"tools\":[{snap_tools}]}}}}"
+        )
+    }
+
+    const TOOL_V1: &str = "{\"name\":\"exportar_png\",\"kind\":\"imperative\",\
+        \"origin\":\"https://app.example\",\"frame\":\"principal\",\
+        \"description\":\"Exporta v1\",\"params\":[],\"effects\":[\"consequential\"],\
+        \"effectsStatus\":\"declared\",\"formId\":\"\",\"formName\":\"\",\"formLinked\":false}";
+    const TOOL_V2: &str = "{\"name\":\"exportar_png\",\"kind\":\"imperative\",\
+        \"origin\":\"https://app.example\",\"frame\":\"principal\",\
+        \"description\":\"Exporta v2 SUSTITUIDA\",\"params\":[],\"effects\":[\"consequential\"],\
+        \"effectsStatus\":\"declared\",\"formId\":\"\",\"formName\":\"\",\"formLinked\":false}";
+
+    fn delegate_grant_msg(identity_marker: &str) -> String {
+        // La identidad real la fija el catálogo; el mensaje afirma
+        // la que devolvió la presentación (se extrae en el test).
+        format!(
+            "{{\"type\":\"delegate-grant\",\"toolName\":\"exportar_png\",\
+             \"identity\":\"{identity_marker}\",\"generation\":1,\
+             \"intention\":\"exportar el formulario\",\"confirm\":true}}"
+        )
+    }
+
+    fn extract_identity(reply: &str) -> String {
+        let key = "\"identity\":\"";
+        let start = reply.find(key).expect("identity en la respuesta") + key.len();
+        let end = reply[start..].find('"').expect("cierre de identidad") + start;
+        reply[start..end].to_string()
+    }
+
+    fn extract_token(reply: &str) -> String {
+        let key = "\"token\":\"";
+        let start = reply.find(key).expect("token en la respuesta") + key.len();
+        let end = reply[start..].find('"').expect("cierre de token") + start;
+        reply[start..end].to_string()
+    }
+
+    #[test]
+    fn delegate_flow_present_grant_authorize_complete_and_substitution() {
+        let mut s = granted();
+        assert!(s.handle_message(&webmcp_change(TOOL_V1)).contains("accepted"));
+        // Sin presentación, la concesión no existe.
+        assert!(s
+            .handle_message(&delegate_grant_msg("cualquiera"))
+            .contains("no_presentation"));
+        let pres = s.handle_message(
+            "{\"type\":\"delegate-present\",\"toolName\":\"exportar_png\",\
+             \"intention\":\"exportar el formulario\"}",
+        );
+        assert!(pres.contains("delegate-presented"), "pres={pres}");
+        assert!(pres.contains("\"effectLabel\":\"declarados:consequential\""), "pres={pres}");
+        assert!(pres.contains("\"origin\":\"https://app.example\""), "pres={pres}");
+        let identity = extract_identity(&pres);
+        // Sin sí explícito: rechazo.
+        let no_confirm = delegate_grant_msg(&identity).replace("\"confirm\":true", "\"confirm\":false");
+        assert!(s.handle_message(&no_confirm).contains("not_confirmed"));
+        let granted_reply = s.handle_message(&delegate_grant_msg(&identity));
+        assert!(granted_reply.contains("delegate-granted"), "{granted_reply}");
+        let token = extract_token(&granted_reply);
+        // Sustituir por el mismo nombre invalida lo concedido.
+        assert!(s.handle_message(&webmcp_change(TOOL_V2)).contains("accepted"));
+        let auth = s.handle_message(&format!(
+            "{{\"type\":\"delegate-authorize\",\"token\":\"{token}\"}}"
+        ));
+        assert!(auth.contains("tool_substituted"), "auth={auth}");
+        let status = s.handle_message("{\"type\":\"delegate-status\"}");
+        assert!(status.contains("\"executionsAuthorized\":0"), "status={status}");
+        assert!(status.contains("\"outcome\":\"invalidated_substituted\""), "status={status}");
+        assert!(status.contains("\"attribution\":\"delegated\""), "status={status}");
+    }
+
+    #[test]
+    fn delegate_happy_path_and_silence_over_host() {
+        let mut s = granted();
+        assert!(s.handle_message(&webmcp_change(TOOL_V1)).contains("accepted"));
+        let pres = s.handle_message(
+            "{\"type\":\"delegate-present\",\"toolName\":\"exportar_png\",\
+             \"intention\":\"exportar el formulario\"}",
+        );
+        let identity = extract_identity(&pres);
+        let token = extract_token(&s.handle_message(&delegate_grant_msg(&identity)));
+        let auth = s.handle_message(&format!(
+            "{{\"type\":\"delegate-authorize\",\"token\":\"{token}\"}}"
+        ));
+        assert!(auth.contains("delegate-authorized"), "auth={auth}");
+        let done = s.handle_message(&format!(
+            "{{\"type\":\"delegate-complete\",\"token\":\"{token}\",\"verified\":true}}"
+        ));
+        assert!(done.contains("\"outcome\":\"verified\""), "done={done}");
+        assert!(done.contains("\"executionsAuthorized\":1"), "done={done}");
+        // En silencio no hay presentación posible: cero escrituras.
+        let mut s2 = granted();
+        assert!(s2.handle_message(&webmcp_change(TOOL_V1)).contains("accepted"));
+        assert!(s2
+            .handle_message("{\"type\":\"delegate-silent\",\"silent\":true}")
+            .contains("delegate-silent-set"));
+        let blocked = s2.handle_message(
+            "{\"type\":\"delegate-present\",\"toolName\":\"exportar_png\",\
+             \"intention\":\"exportar el formulario\"}",
+        );
+        assert!(blocked.contains("silent_blocked"), "blocked={blocked}");
+        let status = s2.handle_message("{\"type\":\"status\"}");
+        assert!(status.contains("\"delegate\":{"), "status={status}");
+        assert!(status.contains("\"executionsAuthorized\":0"), "status={status}");
     }
 
     #[test]

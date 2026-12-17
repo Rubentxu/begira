@@ -52,6 +52,7 @@ mod tabhost;
 mod turn;
 mod uat;
 mod wasmrules;
+mod web_delegate;
 mod webmcp;
 
 use std::path::PathBuf;
