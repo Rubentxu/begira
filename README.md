@@ -208,6 +208,18 @@ Antes de asociar nada se verifica, en este orden: que el servidor seleccionado n
 
 Límites declarados: la comprobación anti-bucle es por ruta/nombre del programa e identidad declarada, no criptográfica; solo payloads JSON en `contents[0].text` (sin `blob`); el motivo viaja en la salida declarativa del cliente además de entrar el `kind` en la correlación del supervisor (que no almacena textos libres ajenos, como el resto de BEG-015). El contraste del DoD —dos servidores de lectura por stdio con los mismos IDs de objeto y ámbitos distintos, una respuesta malformada, la caída y el intento de autoconexión— se hizo con servidores stub externos en procesos separados (`tests/fixtures/mcp_stub.py`, `tests/mcp_client.rs`).
 
+## Explicar una espera local sin inspeccionar proyectos vecinos (BEG-028)
+
+Cuando varios proyectos compiten en la misma máquina, «sigue ejecutando» no basta: hace falta saber si la instancia observada sigue viva y qué presión soporta **su grupo**, sin cotillear en los procesos de los demás. `GET /process` (y `begira process --socket $SOCK`) responde eso solo para el hijo que el propio supervisor lanzó —nunca escanea `/proc` ni acepta un pid externo—:
+
+```bash
+begira process --socket $SOCK   # o curl --unix-socket $SOCK http://localhost/process
+```
+
+La identidad de la instancia es `(pid, tiempo de arranque, ámbito cgroup v2)`, nunca el pid solo. Cada consulta relee el arranque (campo 22 de `/proc/<pid>/stat`) y el ámbito (`/proc/<pid>/cgroup`): si el arranque coincide, la misma instancia sigue viva (`alive`; si cambió de grupo, `scope_changed:true` y la presión se lee del grupo actual); si el proceso ya no está, `finished`; si el pid vive con otro arranque, el kernel lo reutilizó —se declara `replaced` con `pid_reused:true` y **no** se sigue al ocupante nuevo (su grupo ni siquiera se lee). La presión es PSI de cgroup v2 (`cpu`/`memory`/`io`, líneas `some`/`full`) del ámbito elegido, con el origen `cgroup_v2:<ámbito>` y el incremento de cada `total` desde la primera observación de la sesión: es presión **del grupo**, jamás atribuida automáticamente a la orden observada (el campo `attribution` lo dice en cada respuesta). Sin permisos o sin PSI legible se conserva el estado básico de la sesión (`running`/`finished` con su resultado) y el campo afectado se declara no disponible con su motivo cerrado (`psi_missing`, `psi_unreadable`, `psi_parse_error`, `scope_unavailable`, instancia `unknown`); en ningún caso se leen `cmdline`, `environ` ni rutas de proceso alguno —ni siquiera del propio hijo más allá de pid, arranque y ámbito—. Adaptador sin privilegios: solo lecturas permitidas a nuestro usuario; nada de elevar permisos ni de tocar cgroups del sistema (solo leerlos). Sin dependencias nuevas: solo `std`.
+
+El contraste del DoD se hizo en tres capas: dos sesiones reales concurrentes con salidas aisladas por socket (tests de integración), reutilización simulada de PID y dos grupos con presiones distintas en árboles `/proc`+cgroup falsos inyectados (tests unitarios de `src/process.rs`), y sesiones reales bajo dos ámbitos `systemd-run --user --scope` distintos consultadas en esta máquina Bazzite.
+
 ## Estado
 
 Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix), la ventana de evidencia en memoria, el consumo en lectura de una sesión de Shoulder ya compartida y compartir solo la pestaña elegida del navegador ya funcionan (con el contraste en Chrome real de esta última pendiente de sesión gráfica); el resto está por construir.
