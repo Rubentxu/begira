@@ -1,0 +1,118 @@
+{
+  "tarea": "BEG-042",
+  "corrida": 1,
+  "generado_en": "2026-12-17T23:26:45.934Z",
+  "nivel_pedido": "todo",
+  "veces_pedidas": 1,
+  "equipo": {
+    "anfitrion": "bazzite-rubentxu",
+    "cpu": "Intel(R) Xeon(R) CPU E5-2682 v4 @ 2.50GHz",
+    "nucleos": 64,
+    "node": "v25.9.0",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "declaracion": "Mediciones de este equipo en esta corrida; no son tiempos de referencia de otra máquina."
+  },
+  "binario": {
+    "ruta": "/tmp/beg042-sin-host-0uARQl/begira",
+    "disponible": false,
+    "motivo": "binario no encontrado: /tmp/beg042-sin-host-0uARQl/begira",
+    "origen_ruta": "--sin-host (directorio temporal vacío; no se compila nada)",
+    "comprobacion": "una vez al inicio de la corrida",
+    "duracion_comprobacion_ms": 0,
+    "sin_host_forzado": true
+  },
+  "union": {
+    "casos_node_unicos": 58,
+    "puro_planificados": 42,
+    "integracion_planificados": 16
+  },
+  "niveles": {
+    "puro": {
+      "estado": "ok",
+      "pruebas_planificadas": 42,
+      "pruebas_ejecutadas": 42,
+      "aprobadas": 42,
+      "fallidas": 0,
+      "bloqueadas": 0,
+      "duracion_ms": 1329,
+      "ficheros": [
+        {
+          "fichero": "atspi-guide.test.mjs",
+          "planificadas": 6,
+          "ejecutadas": 6,
+          "aprobadas": 6,
+          "fallidas": 0,
+          "duracion_ms": 157
+        },
+        {
+          "fichero": "ax-inspect.test.mjs",
+          "planificadas": 11,
+          "ejecutadas": 11,
+          "aprobadas": 11,
+          "fallidas": 0,
+          "duracion_ms": 183
+        },
+        {
+          "fichero": "background.test.mjs",
+          "planificadas": 2,
+          "ejecutadas": 2,
+          "aprobadas": 2,
+          "fallidas": 0,
+          "duracion_ms": 153
+        },
+        {
+          "fichero": "content.test.mjs",
+          "planificadas": 4,
+          "ejecutadas": 4,
+          "aprobadas": 4,
+          "fallidas": 0,
+          "duracion_ms": 181
+        },
+        {
+          "fichero": "style-inspect.test.mjs",
+          "planificadas": 9,
+          "ejecutadas": 9,
+          "aprobadas": 9,
+          "fallidas": 0,
+          "duracion_ms": 163
+        },
+        {
+          "fichero": "web-delegate.test.mjs",
+          "planificadas": 3,
+          "ejecutadas": 3,
+          "aprobadas": 3,
+          "fallidas": 0,
+          "duracion_ms": 172
+        },
+        {
+          "fichero": "webmcp-content.test.mjs",
+          "planificadas": 6,
+          "ejecutadas": 6,
+          "aprobadas": 6,
+          "fallidas": 0,
+          "duracion_ms": 159
+        },
+        {
+          "fichero": "webmcp.test.mjs",
+          "planificadas": 1,
+          "ejecutadas": 1,
+          "aprobadas": 1,
+          "fallidas": 0,
+          "duracion_ms": 160
+        }
+      ]
+    },
+    "integracion": {
+      "estado": "bloqueada",
+      "pruebas_planificadas": 16,
+      "pruebas_ejecutadas": 0,
+      "aprobadas": 0,
+      "fallidas": 0,
+      "bloqueadas": 16,
+      "duracion_ms": 0,
+      "motivo": "binario no encontrado: /tmp/beg042-sin-host-0uARQl/begira — comprobado una vez al inicio; no se lanzó ningún test del nivel. Para ejecutar la integración compila el binario («cargo build») o fija BEGIRA_BIN.",
+      "ficheros": []
+    }
+  },
+  "fallo_real": null
+}

@@ -1,0 +1,29 @@
+{
+  "tarea": "BEG-042",
+  "generado_en": "2026-12-17T23:26:19.007Z",
+  "equipo": {
+    "anfitrion": "bazzite-rubentxu",
+    "cpu": "Intel(R) Xeon(R) CPU E5-2682 v4 @ 2.50GHz",
+    "nucleos": 64,
+    "node": "v25.9.0",
+    "declaracion": "Mediciones de este equipo en esta corrida; no son tiempos de referencia de otra máquina."
+  },
+  "metodo": {
+    "fria": "CARGO_TARGET_DIR=<directorio temporal vacío recién creado> cargo build (no se toca target/ del repo)",
+    "caliente": "segundo cargo build sobre el mismo target temporal (incremental)",
+    "target_temporal": "/tmp/beg042-cargo-F6wmQ6",
+    "comando": "cargo build"
+  },
+  "fria_ms": 73671,
+  "caliente_ms": 173,
+  "binario": {
+    "ruta": "/tmp/beg042-cargo-F6wmQ6/debug/begira",
+    "existe": true
+  },
+  "cargo_test": {
+    "duracion_ms": 28651,
+    "pruebas_aprobadas_segun_resumen": 471,
+    "suites_ok_en_resumen": 29,
+    "nota": "suma de los «passed» de cada «test result: ok» de la salida de cargo test"
+  }
+}
