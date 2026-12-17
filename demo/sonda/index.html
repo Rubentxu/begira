@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="es">
+<head><meta charset="utf-8"><title>BEG-032 sonda de geometría (WASM propio)</title></head>
+<body>
+<h1>BEG-032 — sonda de geometría en WASM propio</h1>
+<pre id="result">running…</pre>
+<script type="module">
+const res = document.getElementById('result');
+try {
+  const bytes = await (await fetch('./sonda.wasm')).arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const ex = instance.exports;
+  // Sobrecarga medida con el reloj del navegador sobre la matriz.
+  let acc = 0;
+  for (let i = 0; i < 3; i++) { acc += ex.sonda_measure_pass(0); acc += ex.sonda_measure_pass(1); }
+  const t0 = performance.now();
+  for (let i = 0; i < 20; i++) acc += ex.sonda_measure_pass(0);
+  const msWithout = (performance.now() - t0) / 20;
+  const t1 = performance.now();
+  for (let i = 0; i < 20; i++) acc += ex.sonda_measure_pass(1);
+  const msWith = (performance.now() - t1) / 20;
+  const overhead = msWithout > 0 ? ((msWith - msWithout) / msWithout) * 100 : 0;
+  const pass = ex.sonda_run_all(overhead, msWithout, msWith);
+  const ptr = ex.sonda_summary_ptr(), len = ex.sonda_summary_len();
+  const text = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
+  res.textContent = text + `\nwasm_pass=${pass} checksum=${acc.toFixed(3)} runtime=browser`;
+} catch (e) {
+  res.textContent = 'ERROR ' + (e && e.stack || e);
+}
+</script>
+</body>
+</html>
