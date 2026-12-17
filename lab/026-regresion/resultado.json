@@ -1,0 +1,191 @@
+{
+  "schema_resultado": "begira.regresion/1",
+  "veredicto": "PASS",
+  "via": "Playwright real (Python, sync API)",
+  "hallazgo": {
+    "id": "beg026-sintetico-001",
+    "schema": "begira.finding/1",
+    "build": "0.1.0",
+    "journey": "exportar-png-por-teclado",
+    "step_id": "exportar",
+    "channel": "teclado",
+    "fichero": "hallazgo-ensayo.json",
+    "atribucion_humana": "persona",
+    "atribucion_humana_reescrita": false
+  },
+  "revision": {
+    "git": "16b5fb59721ab012871ad14007b2c809ee39748d",
+    "rama": "feat/beg-026-regresion"
+  },
+  "entorno": {
+    "playwright_python": "1.66.0",
+    "navegador": "Chromium 160.0.8195.19 (headless shell de Playwright)",
+    "playwright_browsers_path": "/tmp/beg026-pw-browsers",
+    "canal": "teclado real page.keyboard (Tab/Enter); click solo para el foco inicial en el campo y en el adverso de atajo, nunca sobre el control bajo regresión",
+    "perfil": "un browser.new_context() nuevo por corrida (vacío: sin cookies ni storage heredados)",
+    "origen": "http://127.0.0.1:39705 (servidor local efímero del arnés)",
+    "datos": "100 % sintéticos de ensayo; sin credenciales ni producción"
+  },
+  "escenario": {
+    "nota": "Bloque añadido solo por esta fixture de ensayo para mapear el hallazgo a las páginas versionadas; no forma parte del esquema begira.finding/1 del binario.",
+    "pagina_defectuosa": "tests/pages/channel-form-bloqueado.html",
+    "pagina_corregida": "tests/pages/channel-form-corregido.html",
+    "control": "exportar-png",
+    "campo_inicial": "nombre",
+    "max_tab": 8,
+    "aserto": "contador-teclado==1 y estado contiene «vía teclado»"
+  },
+  "diferencias_variantes": {
+    "lineas_diferentes": 21,
+    "clave": "defectuosa: <button id=\"exportar-png\" tabindex=\"-1\"> (fuera de la tabulación); corregida: sin tabindex (en el orden natural tras Nombre)",
+    "diff_resumen": [
+      "-<title>BEG-011 · Formulario con bloqueo de tabulación (ensayo)</title>",
+      "+<title>BEG-011 · Formulario corregido (ensayo)</title>",
+      "-  <h1>Ensayo BEG-011 — formulario con bloqueo de tabulación</h1>",
+      "-  <p>Versión de ensayo: <strong id=\"version-pagina\">formulario-bloqueo-v1</strong>.",
+      "-     El botón «Exportar PNG» es alcanzable por ratón y por la",
+      "-     herramienta del agente, pero está <strong>fuera del orden de",
+      "-     tabulación</strong> (tabindex=-1): el teclado jamás lo enfoca.</p>",
+      "+  <h1>Ensayo BEG-011 — formulario corregido</h1>",
+      "+  <p>Versión de ensayo: <strong id=\"version-pagina\">formulario-corregido-v1</strong>.",
+      "+     Copia corregida del ensayo bloqueado: el botón «Exportar PNG»",
+      "+     está <strong>en el orden de tabulación</strong>, tras el campo",
+      "+     Nombre, y el teclado puede enfocarlo y activarlo.</p>"
+    ]
+  },
+  "intento_humano": {
+    "atribucion": "persona",
+    "hechos_del_hallazgo": {
+      "channel": "teclado",
+      "outcome": "fallo",
+      "attribution": "persona",
+      "reason": "tabulacion_sin_foco_en_exportar",
+      "evidence_present": [
+        "contador_teclado"
+      ],
+      "evidence_satisfied": false,
+      "hints_emitted_before": null,
+      "hints_emitted": 0,
+      "actions_emitted": 0,
+      "blocked_help_requests": 0,
+      "minimum_evidence_met": false
+    },
+    "nota": "Intento original de la persona, conservado tal cual; la corrida automática no lo reescribe ni lo reatribuye."
+  },
+  "intento_automatico": {
+    "defectuosa": {
+      "version_pagina": "formulario-bloqueo-v1",
+      "cookies_al_inicio": [],
+      "centinela_cookie_ausente": true,
+      "localstorage_al_inicio": 0,
+      "centinela_ls_ausente": true,
+      "secuencia_tab": [
+        "limpiar",
+        "BODY",
+        "nombre",
+        "limpiar",
+        "BODY",
+        "nombre",
+        "limpiar",
+        "BODY"
+      ],
+      "control_alcanzado_por_tab": false,
+      "contador_teclado_dom": "0",
+      "estado_dom": "Sin exportar",
+      "counts_pagina": {
+        "raton": 0,
+        "teclado": 0,
+        "agente": 0,
+        "desconocido": 0
+      },
+      "veredicto": "ROJO",
+      "aserto_fallido": "exportar-png inalcanzable por tabulación: la secuencia de Tab (limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY) jamás enfocó el control; contador_teclado=0"
+    },
+    "corregida": {
+      "version_pagina": "formulario-corregido-v1",
+      "cookies_al_inicio": [],
+      "centinela_cookie_ausente": true,
+      "localstorage_al_inicio": 0,
+      "centinela_ls_ausente": true,
+      "secuencia_tab": [
+        "exportar-png"
+      ],
+      "control_alcanzado_por_tab": true,
+      "contador_teclado_dom": "1",
+      "estado_dom": "Exportado PNG vía teclado (total=1)",
+      "counts_pagina": {
+        "raton": 0,
+        "teclado": 1,
+        "agente": 0,
+        "desconocido": 0
+      },
+      "veredicto": "VERDE",
+      "aserto_fallido": null
+    },
+    "atajo_dom": {
+      "counts_pagina": {
+        "raton": 0,
+        "teclado": 0,
+        "agente": 0,
+        "desconocido": 1
+      },
+      "contador_teclado_dom": "0",
+      "valido_como_regresion": false,
+      "declaracion": "INVÁLIDO como sustituto del teclado: exportó por atajo DOM sin Tab/Enter (contador_teclado==0)"
+    }
+  },
+  "aislamiento": {
+    "cookie_centinela": "centinela_humana_beg026",
+    "localstorage_centinela": "centinela_ls_beg026",
+    "snapshot_humano_antes": {
+      "url": "http://127.0.0.1:39705/tests/pages/channel-form-corregido.html",
+      "nombre": "persona-sintetica",
+      "contador_teclado": "0",
+      "estado": "Sin exportar"
+    },
+    "snapshot_humano_despues": {
+      "url": "http://127.0.0.1:39705/tests/pages/channel-form-corregido.html",
+      "nombre": "persona-sintetica",
+      "contador_teclado": "0",
+      "estado": "Sin exportar"
+    },
+    "pestana_humana_intacta": true
+  },
+  "checks": [
+    {
+      "check": "centinela presente en el perfil humano (control positivo)",
+      "ok": true,
+      "detalle": "centinela_humana_beg026"
+    },
+    {
+      "check": "defectuosa ROJO por teclado (Tab jamás enfoca el control)",
+      "ok": true,
+      "detalle": "secuencia=limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY aserto=exportar-png inalcanzable por tabulación: la secuencia de Tab (limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY) jamás enfocó el control; contador_teclado=0"
+    },
+    {
+      "check": "corregida VERDE por el mismo teclado (Tab+Enter real)",
+      "ok": true,
+      "detalle": "secuencia=exportar-png contador_teclado=1 estado=Exportado PNG vía teclado (total=1)"
+    },
+    {
+      "check": "defectuosa: contexto limpio (sin centinelas heredadas)",
+      "ok": true,
+      "detalle": "cookies=[] localStorage=0"
+    },
+    {
+      "check": "corregida: contexto limpio (sin centinelas heredadas)",
+      "ok": true,
+      "detalle": "cookies=[] localStorage=0"
+    },
+    {
+      "check": "atajo DOM declarado inválido como sustituto del teclado",
+      "ok": true,
+      "detalle": "INVÁLIDO como sustituto del teclado: exportó por atajo DOM sin Tab/Enter (contador_teclado==0) counts={'raton': 0, 'teclado': 0, 'agente': 0, 'desconocido': 1}"
+    },
+    {
+      "check": "pestaña humana intacta tras ambas corridas",
+      "ok": true,
+      "detalle": "antes={'url': 'http://127.0.0.1:39705/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'} despues={'url': 'http://127.0.0.1:39705/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'}"
+    }
+  ]
+}

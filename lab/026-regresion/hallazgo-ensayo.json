@@ -1,0 +1,50 @@
+{
+  "schema": "begira.finding/1",
+  "id": "beg026-sintetico-001",
+  "build": "0.1.0",
+  "created_at_ms": 0,
+  "instance": "instancia-de-ensayo-beg026",
+  "journey": "exportar-png-por-teclado",
+  "step_id": "exportar",
+  "channel": "teclado",
+  "silent": false,
+  "mark_ids": [],
+  "authorized_fragments": ["criterio", "hechos", "reproduccion"],
+  "omitted_fragments": ["hipotesis", "marcas", "pantalla"],
+  "pantalla_lineas_no_guardadas": 0,
+  "criterio": "Con el foco en el campo Nombre, tabular hasta «Exportar PNG» y pulsar Enter exporta vía teclado: el contador de teclado de la propia página vale 1 y el estado dice «Exportado PNG vía teclado».",
+  "hechos": {
+    "channel": "teclado",
+    "outcome": "fallo",
+    "attribution": "persona",
+    "reason": "tabulacion_sin_foco_en_exportar",
+    "evidence_present": ["contador_teclado"],
+    "evidence_satisfied": false,
+    "hints_emitted_before": null,
+    "hints_emitted": 0,
+    "actions_emitted": 0,
+    "blocked_help_requests": 0,
+    "minimum_evidence_met": false
+  },
+  "hipotesis": null,
+  "reproduccion": [
+    "Abrir el formulario de ensayo (datos sintéticos: nombre de prueba).",
+    "Tabular desde el campo Nombre buscando el foco en «Exportar PNG» (máximo 8 Tab).",
+    "Con el foco en el botón, pulsar Enter.",
+    "Comprobar en la propia página: contador de teclado == 1 y estado exportado vía teclado."
+  ],
+  "marcas": null,
+  "pantalla": null,
+  "informe_local": true,
+  "publicado": false,
+  "tareas_abiertas": false,
+  "escenario_ensayo": {
+    "nota": "Bloque añadido solo por esta fixture de ensayo para mapear el hallazgo a las páginas versionadas; no forma parte del esquema begira.finding/1 del binario.",
+    "pagina_defectuosa": "tests/pages/channel-form-bloqueado.html",
+    "pagina_corregida": "tests/pages/channel-form-corregido.html",
+    "control": "exportar-png",
+    "campo_inicial": "nombre",
+    "max_tab": 8,
+    "aserto": "contador-teclado==1 y estado contiene «vía teclado»"
+  }
+}
