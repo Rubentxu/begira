@@ -59,6 +59,38 @@ pub fn request(socket: &Path, method: &str, target: &str) -> std::io::Result<Res
     Ok(Response { status, body })
 }
 
+/// Como [`request`] pero con cuerpo (BEG-029: cargas OTLP/JSON a
+/// `POST /v1/traces`). Devuelve código + cuerpo de la respuesta.
+pub fn request_with_body(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    content_type: &str,
+) -> std::io::Result<Response> {
+    let mut stream = UnixStream::connect(socket)?;
+    let head = format!(
+        "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status_line = text.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = match text.find("\r\n\r\n") {
+        Some(idx) => text[idx + 4..].to_string(),
+        None => String::new(),
+    };
+    Ok(Response { status, body })
+}
+
 /// Espera el resultado consultando `/wait`. Con `timeout_ms = None`
 /// bloquea hasta que el comando termina; el servidor conserva el
 /// resultado, así que si el comando ya terminó responde al instante.

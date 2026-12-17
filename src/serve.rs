@@ -63,10 +63,11 @@ use crate::evidence::{
 };
 use crate::guide::{percent_decode, Guide};
 use crate::notice::{EventKind, NoticeConfig, NoticeEvent, NoticeStore};
+use crate::otlp::{DomainLinkView, TraceStore, MAX_BODY_BYTES};
 use crate::protocol::{
-    parse_cols_rows, parse_id_param, parse_request_head, parse_since, parse_timeout_ms,
-    query_value, render_http_response, render_state_json, Outcome, Request, Route, SessionState,
-    REVOKED_JSON,
+    content_length, parse_cols_rows, parse_id_param, parse_request_head, parse_since,
+    parse_timeout_ms, query_value, render_http_response, render_state_json, Outcome, Request,
+    Route, SessionState, REVOKED_JSON,
 };
 use crate::pty::PtyHandle;
 use crate::screen::{render_diff_json, render_snapshot_json, Screen};
@@ -118,6 +119,10 @@ struct Inner {
     /// un productor externo por el mismo socket. En memoria, como
     /// el resto; ningún estado se deriva del reloj.
     correlation: Mutex<Correlator>,
+    /// Trazas OTLP saneadas (BEG-029): ingesta por identidad
+    /// explícita y explicación medido/solapamiento/sin-señal.
+    /// En memoria, como el resto; nunca se expone contenido crudo.
+    traces: Mutex<TraceStore>,
     /// Turno de escritura revocable (BEG-022): único camino de
     /// teclas a la PTY. Su destino es la instancia de evidencia de
     /// esta sesión; en memoria, como el resto.
@@ -705,6 +710,94 @@ impl Inner {
         }
     }
 
+    /// Anota la ingesta OTLP en la ventana de evidencia
+    /// (BEG-029 sobre BEG-005): fuente `Otlp`, actor `Unknown`,
+    /// detalle solo con conteos — jamás contenido de las trazas.
+    fn record_otlp(&self, detail: &str) {
+        let mut evidence = self.evidence.lock().unwrap();
+        let _ = evidence.record(Source::Otlp, Actor::Unknown, "otlp_ingested", detail);
+    }
+
+    /// `POST /v1/traces` (BEG-029): cuerpo OTLP/JSON ya enmarcado
+    /// por `Content-Length`. Carga mal formada = 400 sin registro;
+    /// tramos inválidos individuales se descartan contados.
+    fn otlp_ingest(&self, body: &[u8]) -> (u16, &'static str, String) {
+        let report = {
+            let mut traces = self.traces.lock().unwrap();
+            traces.ingest_json(body)
+        };
+        match report {
+            Err(()) => (400, "Bad Request", "{\"error\":\"invalid_otlp\"}".to_string()),
+            Ok(report) => {
+                self.record_otlp(&format!(
+                    "traces={} accepted={} duplicates={} invalid={} dropped_attributes={} dropped_events={} dropped_fields={}",
+                    report.trace_ids.len(),
+                    report.accepted,
+                    report.duplicates,
+                    report.invalid_dropped,
+                    report.dropped.attributes,
+                    report.dropped.events,
+                    report.dropped.fields,
+                ));
+                (200, "OK", report.to_json())
+            }
+        }
+    }
+
+    /// Vista del enlace de dominio (BEG-015) de una traza, resuelta
+    /// contra el correlador: declarada sin hechos = sin resolver.
+    fn domain_view_for(&self, trace_id: &str) -> Option<DomainLinkView> {
+        let (instance, operation) = self.traces.lock().unwrap().domain_link(trace_id)?;
+        let state = self
+            .correlation
+            .lock()
+            .unwrap()
+            .operation(&instance, &operation)
+            .map(|view| view.state.as_str().to_string());
+        Some(DomainLinkView {
+            resolved: state.is_some(),
+            state,
+            instance,
+            operation,
+        })
+    }
+
+    /// `GET /v1/traces` (BEG-029): resúmenes por traza.
+    fn otlp_list(&self) -> (u16, &'static str, String) {
+        let traces = self.traces.lock().unwrap();
+        let correlation = self.correlation.lock().unwrap();
+        let body = traces.render_list_json(&|instance, operation| {
+            correlation
+                .operation(instance, operation)
+                .map(|view| view.state.as_str().to_string())
+        });
+        (200, "OK", body)
+    }
+
+    /// `GET /v1/traces/explain?trace_id=...` (BEG-029).
+    fn otlp_explain(&self, target: &str) -> (u16, &'static str, String) {
+        let bad = (400, "Bad Request", "{\"error\":\"bad_request\"}".to_string());
+        let Some(raw) = query_value(target, "trace_id") else {
+            return bad;
+        };
+        if raw.len() != 32
+            || !raw.bytes().all(|b| b.is_ascii_hexdigit())
+            || raw.bytes().all(|b| b == b'0')
+        {
+            return bad;
+        }
+        let trace_id = raw.to_ascii_lowercase();
+        let view = self.domain_view_for(&trace_id);
+        match self.traces.lock().unwrap().explain(&trace_id, view.as_ref()) {
+            Some(explanation) => (200, "OK", explanation.to_json()),
+            None => (
+                404,
+                "Not Found",
+                "{\"error\":\"trace_not_found\"}".to_string(),
+            ),
+        }
+    }
+
     fn is_revoked(&self) -> bool {
         self.state.lock().unwrap().revoked
     }
@@ -920,6 +1013,7 @@ pub fn run(
         notice: notice_arc.clone(),
         guide: Mutex::new(None),
         correlation: Mutex::new(Correlator::new()),
+        traces: Mutex::new(TraceStore::new()),
         // El destino del turno es esta sesión (BEG-022): la misma
         // instancia que identifica sus hechos de evidencia.
         turn: Mutex::new(TurnManager::new(instance_id.to_string())),
@@ -1115,7 +1209,45 @@ fn handle_connection(mut stream: UnixStream, inner: &Inner, socket: &Path) {
     } else {
         None
     };
-    let _ = respond(&mut stream, inner, socket, &req, timeout, since, dims);
+    // BEG-029: único cuerpo que se lee — el de `POST /v1/traces`,
+    // enmarcado por Content-Length (las cabeceras solo dan la
+    // longitud; nunca se conservan). Tope: MAX_BODY_BYTES.
+    let body: Vec<u8> =
+        if req.route() == Some(Route::Traces) && req.method == "POST" {
+            match content_length(&head) {
+                Some(len) if len <= MAX_BODY_BYTES => {
+                    let mut buf = vec![0u8; len];
+                    if stream.read_exact(&mut buf).is_err() {
+                        let _ = stream.write_all(&render_http_response(
+                            400,
+                            "Bad Request",
+                            "{\"error\":\"bad_request\"}",
+                        ));
+                        return;
+                    }
+                    buf
+                }
+                Some(_) => {
+                    let _ = stream.write_all(&render_http_response(
+                        413,
+                        "Payload Too Large",
+                        "{\"error\":\"payload_too_large\"}",
+                    ));
+                    return;
+                }
+                None => {
+                    let _ = stream.write_all(&render_http_response(
+                        400,
+                        "Bad Request",
+                        "{\"error\":\"bad_request\"}",
+                    ));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+    let _ = respond(&mut stream, inner, socket, &req, timeout, since, dims, &body);
 }
 
 /// Escribe la respuesta. Un error de escritura (cliente desconectado a
@@ -1128,6 +1260,7 @@ fn respond(
     timeout_ms: Option<u64>,
     since: Option<u64>,
     dims: Option<(u16, u16)>,
+    body: &[u8],
 ) -> std::io::Result<()> {
     let (status, reason, body) = match req.route() {
         Some(Route::Status) => (200, "OK", render_state_json(inner.snapshot())),
@@ -1178,6 +1311,9 @@ fn respond(
         Some(Route::DomainCapabilities) => inner.declare_domain_capabilities(&req.target),
         Some(Route::DomainFacts) => inner.ingest_domain_fact(&req.target),
         Some(Route::DomainOperations) => inner.domain_operations(&req.target),
+        Some(Route::Traces) if req.method == "POST" => inner.otlp_ingest(body),
+        Some(Route::Traces) => inner.otlp_list(),
+        Some(Route::TraceExplain) => inner.otlp_explain(&req.target),
         Some(Route::Screen) => match &inner.screen {
             None => (
                 409,
