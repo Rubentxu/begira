@@ -12,9 +12,26 @@ Los ficheros íntegramente puros son `atspi-guide`, `ax-inspect`,
 `content`, `style-inspect` y `webmcp-content`. Los ficheros mixtos son
 `background` (2 puros + 7 de integración), `web-delegate` (3 + 5) y
 `webmcp` (1 + 4); la selección por nivel se hace por nombre de caso
-según el manifiesto. Si un nombre cambia sin actualizar el manifiesto,
-el conteo ejecutado no cuadra y la corrida se marca fallida en vez de
-perder cobertura en silencio.
+según el manifiesto.
+
+Antes de ejecutar cada nivel, el ejecutor descubre los nombres
+reales de los casos que registra cada fichero del nivel y los
+compara con la unión puro+integración declarada para ese fichero
+en el manifiesto, además de comprobar que no haya ficheros
+`*.test.mjs` fuera del manifiesto. El descubrimiento carga cada
+fichero con el preload
+[`descubrir-nombres.mjs`](../../lab/042-puertas/descubrir-nombres.mjs)
+bajo `--import`: envuelve `test`/`it`, anota cada nombre registrado
+y los registra como omitidos, sin ejecutar ningún cuerpo. Si un
+caso se añade, se renombra o se borra sin actualizar el manifiesto
+—o aparece un fichero nuevo—, la corrida se marca fallida con
+código 1 y un mensaje que nombra la divergencia, antes de ejecutar
+el nivel: ni siquiera el conteo ejecutado llega a aprobar una
+adición no declarada. El conteo por fichero tras la ejecución se
+sigue comprobando como segunda guarda. Verificado en Node v25.9.0:
+filtrar con `--test-name-pattern` o `--test-skip-pattern` no
+enumera los casos omitidos en la salida TAP de esta versión, por
+eso el descubrimiento captura el registro en tiempo de carga.
 
 ## Comandos (desde la raíz del repo)
 
@@ -33,7 +50,8 @@ node lab/042-puertas/run-puertas.mjs --sin-host
 node lab/042-puertas/run-puertas.mjs --veces 5
 ```
 
-Códigos de salida: `0` todo lo ejecutado aprueba; `1` fallo real (el
+Códigos de salida: `0` todo lo ejecutado aprueba; `1` fallo real o
+divergencia con el manifiesto detectada en el descubrimiento (el
 primer fallo útil detiene la corrida: si falla el nivel puro, la
 integración ni siquiera arranca); `2` integración bloqueada por host
 ausente (ningún caso del nivel cuenta como fallo ni como éxito).

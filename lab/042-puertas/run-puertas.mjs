@@ -9,10 +9,22 @@
 //   node lab/042-puertas/run-puertas.mjs --sin-registro     no escribe en corridas.jsonl ni ultima
 //
 // Qué hace:
-// - Selecciona cada nivel por nombre de caso según el manifiesto
-//   extension/tests/puertas.json (42 puros + 16 de integración = 58).
-//   Si el conteo ejecutado por fichero no cuadra con el manifiesto,
-//   la corrida se marca fallida: un nombre cambiado no recorta cobertura en silencio.
+// - Antes de ejecutar cada nivel, DESCUBRE los nombres reales de los
+//   casos que registra cada fichero del nivel y los compara con el
+//   manifiesto extension/tests/puertas.json (42 puros + 16 de
+//   integración = 58): el conjunto descubierto de un fichero debe
+//   ser exactamente la unión puro+integración declarada para ese
+//   fichero, y el disco no debe tener ficheros *.test.mjs fuera del
+//   manifiesto. Cualquier diferencia —caso añadido, renombrado o
+//   borrado, fichero nuevo o ausente— marca el nivel fallida con
+//   exit 1 nombrando la divergencia, antes de ejecutar un solo caso.
+//   El descubrimiento usa el preload descubrir-nombres.mjs bajo
+//   --import: envuelve test/it, anota cada nombre registrado y los
+//   registra como omitidos, sin ejecutar cuerpos. Verificado en
+//   Node v25.9.0: filtrar por --test-name-pattern/--test-skip-pattern
+//   no enumera los omitidos en la salida TAP de esta versión.
+//   El conteo ejecutado por fichero se sigue comprobando después,
+//   como segunda guarda.
 // - Comprueba el binario UNA vez por corrida (BEGIRA_BIN, si no
 //   target/debug/begira local, si no el target-dir de «cargo metadata»
 //   resuelto una sola vez). Si falta o no es ejecutable, el nivel de
@@ -35,7 +47,7 @@
 import { spawnSync } from "node:child_process";
 import {
   accessSync, appendFileSync, constants, existsSync, mkdtempSync,
-  readFileSync, rmSync, writeFileSync,
+  readFileSync, readdirSync, rmSync, writeFileSync,
 } from "node:fs";
 import { hostname, cpus } from "node:os";
 import { tmpdir } from "node:os";
@@ -122,6 +134,125 @@ function escaparRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const PRELOAD_DESCUBRIR = join(LAB, "descubrir-nombres.mjs");
+const DIR_PRUEBAS = join(ROOT, "extension", "tests");
+
+// Unión puro+integración declarada por fichero, en orden de manifiesto.
+function nombresDeclaradosPorFichero(manifiesto) {
+  const union = new Map();
+  for (const nivel of ["puro", "integracion"]) {
+    for (const [fichero, nombres] of Object.entries(manifiesto.niveles[nivel].ficheros)) {
+      union.set(fichero, [...(union.get(fichero) ?? []), ...nombres]);
+    }
+  }
+  return union;
+}
+
+// Elementos de `valores` que exceden las apariciones en `referencia`
+// (diferencia como multiconjunto; los nombres repetidos cuentan).
+function excedentes(valores, referencia) {
+  const restantes = new Map();
+  for (const v of referencia) restantes.set(v, (restantes.get(v) ?? 0) + 1);
+  const extra = [];
+  for (const v of valores) {
+    const n = restantes.get(v) ?? 0;
+    if (n > 0) restantes.set(v, n - 1);
+    else extra.push(v);
+  }
+  return extra;
+}
+
+function listaCorta(valores) {
+  const visibles = valores.slice(0, 10).map((v) => JSON.stringify(v));
+  const resto = valores.length > 10 ? `, …y ${valores.length - 10} más` : "";
+  return `[${visibles.join(", ")}${resto}]`;
+}
+
+// Descubre los nombres que un fichero registra, sin ejecutar cuerpos:
+// un proceso node --test con el preload de descubrimiento, que anota
+// cada nombre en un JSONL temporal. Cualquier error de carga o del
+// mecanismo se devuelve como error: nunca como lista vacía aprobada.
+function descubrirNombres(fichero, bin, dirTemporal) {
+  const captura = join(dirTemporal, `descubiertos-${fichero}.jsonl`);
+  writeFileSync(captura, "");
+  const r = spawnSync(process.execPath, [
+    "--import", PRELOAD_DESCUBRIR,
+    "--test", "--test-reporter=tap",
+    join("extension", "tests", fichero),
+  ], {
+    cwd: ROOT, encoding: "utf8", timeout: 60000, maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, BEGIRA_BIN: bin, BEG042_DESCUBRE: captura },
+  });
+  if (r.error) return { error: `no se pudo lanzar el proceso de descubrimiento: ${r.error.message}` };
+  if (r.status !== 0) {
+    return { error: `el proceso de descubrimiento terminó con código ${r.status} (¿error de carga del fichero o del preload?)` };
+  }
+  try {
+    const nombres = readFileSync(captura, "utf8")
+      .split("\n").filter((l) => l.length > 0)
+      .map((l) => JSON.parse(l));
+    return { nombres };
+  } catch (e) {
+    return { error: `no se pudieron leer los nombres descubiertos: ${e.message}` };
+  }
+}
+
+// Devuelve el objeto de fallo si lo descubierto diverge del manifiesto
+// en algún fichero comprobado; null si todo cuadra. El fallo se
+// construye antes de ejecutar el nivel, así que una adición no
+// declarada nunca se ejecuta ni se aprueba en silencio: el proceso
+// de descubrimiento solo carga el fichero y registra los nombres.
+function verificarDescubrimiento(nivel, manifiesto, bin) {
+  const declarados = nombresDeclaradosPorFichero(manifiesto);
+  const enDisco = readdirSync(DIR_PRUEBAS)
+    .filter((f) => f.endsWith(".test.mjs")).sort();
+  const noDeclarados = excedentes(enDisco, [...declarados.keys()]);
+  const ausentesEnDisco = excedentes([...declarados.keys()], enDisco);
+  if (noDeclarados.length > 0 || ausentesEnDisco.length > 0) {
+    return {
+      nivel, fichero: noDeclarados[0] ?? ausentesEnDisco[0], prueba: null,
+      tipo: "divergencia-manifiesto",
+      anadidos: noDeclarados, ausentes: ausentesEnDisco,
+      detalle: "divergencia de ficheros con el manifiesto: "
+        + `ficheros *.test.mjs en disco no declarados=${listaCorta(noDeclarados)}; `
+        + `ficheros declarados ausentes en disco=${listaCorta(ausentesEnDisco)}. `
+        + "Si el cambio es intencionado, actualiza extension/tests/puertas.json deliberadamente.",
+    };
+  }
+  const dirTemporal = mkdtempSync(join(tmpdir(), "beg042-desc-"));
+  try {
+    for (const fichero of Object.keys(manifiesto.niveles[nivel].ficheros)) {
+      const { nombres, error } = descubrirNombres(fichero, bin, dirTemporal);
+      if (error) {
+        return {
+          nivel, fichero, prueba: null,
+          tipo: "descubrimiento-fallido",
+          detalle: `descubrimiento fallido en ${fichero}: ${error} `
+            + "La corrida no puede verificar el manifiesto y se marca fallida; nunca se aprueba por defecto.",
+        };
+      }
+      const esperados = declarados.get(fichero) ?? [];
+      const anadidos = excedentes(nombres, esperados);
+      const ausentes = excedentes(esperados, nombres);
+      if (anadidos.length > 0 || ausentes.length > 0) {
+        return {
+          nivel, fichero, prueba: null,
+          tipo: "divergencia-manifiesto",
+          anadidos, ausentes,
+          detalle: `divergencia con el manifiesto en ${fichero}: `
+            + `nombres descubiertos no declarados=${listaCorta(anadidos)}; `
+            + `nombres declarados no descubiertos=${listaCorta(ausentes)}. `
+            + "Si el cambio es intencionado, actualiza extension/tests/puertas.json y los conteos esperadas deliberadamente; "
+            + "mientras tanto la corrida no ejecuta el nivel.",
+        };
+      }
+    }
+    return null;
+  } finally {
+    try { rmSync(dirTemporal, { recursive: true, force: true }); } catch { /* ya borrado */ }
+  }
+}
+
 function cargarManifiesto() {
   const m = JSON.parse(readFileSync(MANIFEST, "utf8"));
   const vistos = new Map();
@@ -164,10 +295,40 @@ function parsearTap(salida) {
 }
 
 // Ejecuta un nivel fichero a fichero; se detiene en el primer fichero
-// con fallo real o con conteo distinto del manifiesto.
+// con fallo real o con conteo distinto del manifiesto. Antes de
+// ejecutar nada, el descubrimiento de nombres debe cuadrar con el
+// manifiesto en todos los ficheros del nivel (ver
+// verificarDescubrimiento): si diverge, el nivel queda fallida con
+// 0 ejecutadas y no se lanza ningún caso.
 function ejecutarNivel(nivel, manifiesto, bin) {
   const t0 = Date.now();
   const ficheros = Object.entries(manifiesto.niveles[nivel].ficheros);
+  let falloDescubrimiento = null;
+  try {
+    falloDescubrimiento = verificarDescubrimiento(nivel, manifiesto, bin);
+  } catch (e) {
+    falloDescubrimiento = {
+      nivel, fichero: null, prueba: null,
+      tipo: "descubrimiento-fallido",
+      detalle: `descubrimiento fallido: ${e.message} `
+        + "La corrida no puede verificar el manifiesto y se marca fallida; nunca se aprueba por defecto.",
+    };
+  }
+  if (falloDescubrimiento) {
+    return {
+      estado: "fallida",
+      pruebas_planificadas: manifiesto.niveles[nivel].esperadas,
+      pruebas_ejecutadas: 0,
+      aprobadas: 0, fallidas: 0, bloqueadas: 0,
+      duracion_ms: Date.now() - t0,
+      ficheros: [],
+      descubrimiento: {
+        verificado: false,
+        ficheros_comprobados: ficheros.map(([f]) => f),
+      },
+      fallo: falloDescubrimiento,
+    };
+  }
   const detalle = [];
   let aprobadas = 0, fallidasN = 0, ejecutadas = 0;
   let falloReal = null;
@@ -213,6 +374,7 @@ function ejecutarNivel(nivel, manifiesto, bin) {
     }
   }
   const planificadas = manifiesto.niveles[nivel].esperadas;
+  const declarados = nombresDeclaradosPorFichero(manifiesto);
   return {
     estado: falloReal ? "fallida" : (ejecutadas === planificadas ? "ok" : "fallida"),
     pruebas_planificadas: planificadas,
@@ -220,6 +382,13 @@ function ejecutarNivel(nivel, manifiesto, bin) {
     aprobadas, fallidas: fallidasN, bloqueadas: 0,
     duracion_ms: Date.now() - t0,
     ficheros: detalle,
+    descubrimiento: {
+      verificado: true,
+      ficheros_comprobados: ficheros.map(([f]) => f),
+      casos_por_fichero: Object.fromEntries(
+        ficheros.map(([f]) => [f, (declarados.get(f) ?? []).length]),
+      ),
+    },
     ...(falloReal ? { fallo: falloReal } : {}),
   };
 }

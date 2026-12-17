@@ -1,7 +1,7 @@
-Evidencia BEG-042: fallo real inyectado en un test puro (content.test.mjs, assert.equal(probe.origin, "https://inyeccion-beg042.invalid"))
-Comando: BEGIRA_BIN=/tmp/beg042-cargo-F6wmQ6/debug/begira node lab/042-puertas/run-puertas.mjs --sin-registro
-BEG-042 corrida 1 — nivel=todo binario=presente (/tmp/beg042-cargo-F6wmQ6/debug/begira)
-  puro: estado=fallida planificadas=42 ejecutadas=23 aprobadas=22 fallidas=1 bloqueadas=0 duracion_ms=660
+Evidencia BEG-042: fallo real inyectado en un test puro (content.test.mjs, assert.equal(probe.origin, "https://inyeccion-beg042.invalid")); regenerada con el ejecutor corregido. Inyeccion revertida tras capturar.
+Comando: node lab/042-puertas/run-puertas.mjs --sin-registro
+BEG-042 corrida 1 — nivel=todo binario=presente (/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-042/target/debug/begira)
+  puro: estado=fallida planificadas=42 ejecutadas=23 aprobadas=22 fallidas=1 bloqueadas=0 duracion_ms=1959
     primer fallo útil: fichero=content.test.mjs prueba=probe describe origen, documento y capacidades sin valores detalle=aserción fallida (ver salida TAP)
   integracion: estado=no-ejecutada planificadas=16 ejecutadas=0 aprobadas=0 fallidas=0 bloqueadas=0 duracion_ms=0
     motivo: no se ejecutó porque el nivel puro falló (la integración se detiene ante el primer fallo útil)

@@ -1,7 +1,7 @@
 {
   "tarea": "BEG-042",
   "corrida": 1,
-  "generado_en": "2026-12-17T23:26:45.934Z",
+  "generado_en": "2026-12-17T23:32:08.053Z",
   "nivel_pedido": "todo",
   "veces_pedidas": 1,
   "equipo": {
@@ -13,9 +13,9 @@
     "declaracion": "Mediciones de este equipo en esta corrida; no son tiempos de referencia de otra máquina."
   },
   "binario": {
-    "ruta": "/tmp/beg042-sin-host-0uARQl/begira",
+    "ruta": "/tmp/beg042-sin-host-8vulte/begira",
     "disponible": false,
-    "motivo": "binario no encontrado: /tmp/beg042-sin-host-0uARQl/begira",
+    "motivo": "binario no encontrado: /tmp/beg042-sin-host-8vulte/begira",
     "origen_ruta": "--sin-host (directorio temporal vacío; no se compila nada)",
     "comprobacion": "una vez al inicio de la corrida",
     "duracion_comprobacion_ms": 0,
@@ -34,7 +34,7 @@
       "aprobadas": 42,
       "fallidas": 0,
       "bloqueadas": 0,
-      "duracion_ms": 1329,
+      "duracion_ms": 2674,
       "ficheros": [
         {
           "fichero": "atspi-guide.test.mjs",
@@ -42,7 +42,7 @@
           "ejecutadas": 6,
           "aprobadas": 6,
           "fallidas": 0,
-          "duracion_ms": 157
+          "duracion_ms": 158
         },
         {
           "fichero": "ax-inspect.test.mjs",
@@ -50,7 +50,7 @@
           "ejecutadas": 11,
           "aprobadas": 11,
           "fallidas": 0,
-          "duracion_ms": 183
+          "duracion_ms": 176
         },
         {
           "fichero": "background.test.mjs",
@@ -58,7 +58,7 @@
           "ejecutadas": 2,
           "aprobadas": 2,
           "fallidas": 0,
-          "duracion_ms": 153
+          "duracion_ms": 156
         },
         {
           "fichero": "content.test.mjs",
@@ -66,7 +66,7 @@
           "ejecutadas": 4,
           "aprobadas": 4,
           "fallidas": 0,
-          "duracion_ms": 181
+          "duracion_ms": 159
         },
         {
           "fichero": "style-inspect.test.mjs",
@@ -74,7 +74,7 @@
           "ejecutadas": 9,
           "aprobadas": 9,
           "fallidas": 0,
-          "duracion_ms": 163
+          "duracion_ms": 171
         },
         {
           "fichero": "web-delegate.test.mjs",
@@ -82,7 +82,7 @@
           "ejecutadas": 3,
           "aprobadas": 3,
           "fallidas": 0,
-          "duracion_ms": 172
+          "duracion_ms": 162
         },
         {
           "fichero": "webmcp-content.test.mjs",
@@ -90,7 +90,7 @@
           "ejecutadas": 6,
           "aprobadas": 6,
           "fallidas": 0,
-          "duracion_ms": 159
+          "duracion_ms": 162
         },
         {
           "fichero": "webmcp.test.mjs",
@@ -98,9 +98,32 @@
           "ejecutadas": 1,
           "aprobadas": 1,
           "fallidas": 0,
-          "duracion_ms": 160
+          "duracion_ms": 151
         }
-      ]
+      ],
+      "descubrimiento": {
+        "verificado": true,
+        "ficheros_comprobados": [
+          "atspi-guide.test.mjs",
+          "ax-inspect.test.mjs",
+          "background.test.mjs",
+          "content.test.mjs",
+          "style-inspect.test.mjs",
+          "web-delegate.test.mjs",
+          "webmcp-content.test.mjs",
+          "webmcp.test.mjs"
+        ],
+        "casos_por_fichero": {
+          "atspi-guide.test.mjs": 6,
+          "ax-inspect.test.mjs": 11,
+          "background.test.mjs": 9,
+          "content.test.mjs": 4,
+          "style-inspect.test.mjs": 9,
+          "web-delegate.test.mjs": 8,
+          "webmcp-content.test.mjs": 6,
+          "webmcp.test.mjs": 5
+        }
+      }
     },
     "integracion": {
       "estado": "bloqueada",
@@ -110,7 +133,7 @@
       "fallidas": 0,
       "bloqueadas": 16,
       "duracion_ms": 0,
-      "motivo": "binario no encontrado: /tmp/beg042-sin-host-0uARQl/begira — comprobado una vez al inicio; no se lanzó ningún test del nivel. Para ejecutar la integración compila el binario («cargo build») o fija BEGIRA_BIN.",
+      "motivo": "binario no encontrado: /tmp/beg042-sin-host-8vulte/begira — comprobado una vez al inicio; no se lanzó ningún test del nivel. Para ejecutar la integración compila el binario («cargo build») o fija BEGIRA_BIN.",
       "ficheros": []
     }
   },

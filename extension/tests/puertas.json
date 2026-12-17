@@ -1,6 +1,6 @@
 {
   "tarea": "BEG-042",
-  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 58; si un nombre cambia sin actualizar este manifiesto, el conteo por fichero no cuadra y la corrida se marca fallida.",
+  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 58 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
   "niveles": {
     "puro": {
       "esperadas": 42,

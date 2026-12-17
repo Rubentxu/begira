@@ -1,0 +1,10 @@
+Evidencia BEG-042 correccion: sonda 3 - renombre de un test listado de content.test.mjs (probe describe origen, documento y capacidades sin valores -> ... (renombrado sonda)), sin tocar puertas.json. Sonda revertida tras capturar.
+Comando: node lab/042-puertas/run-puertas.mjs --informe lab/042-puertas/evidencia-sonda-renombre.json
+BEG-042 corrida 1 — nivel=todo binario=presente (/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-042/target/debug/begira)
+  puro: estado=fallida planificadas=42 ejecutadas=0 aprobadas=0 fallidas=0 bloqueadas=0 duracion_ms=662
+    primer fallo útil: fichero=content.test.mjs prueba=- detalle=divergencia con el manifiesto en content.test.mjs: nombres descubiertos no declarados=["probe describe origen, documento y capacidades sin valores (renombrado sonda)"]; nombres declarados no descubiertos=["probe describe origen, documento y capacidades sin valores"]. Si el cambio es intencionado, actualiza extension/tests/puertas.json y los conteos esperadas deliberadamente; mientras tanto la corrida no ejecuta el nivel.
+  integracion: estado=no-ejecutada planificadas=16 ejecutadas=0 aprobadas=0 fallidas=0 bloqueadas=0 duracion_ms=0
+    motivo: no se ejecutó porque el nivel puro falló (la integración se detiene ante el primer fallo útil)
+  informe escrito en lab/042-puertas/evidencia-sonda-renombre.json
+  se detiene: fallo real (no se hacen más corridas)
+codigo=1
