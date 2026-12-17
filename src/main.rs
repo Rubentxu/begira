@@ -16,7 +16,8 @@
 //! por stdio para un agente externo), mcp-query (BEG-021, cliente MCP
 //! de un recurso externo autorizado), acp (BEG-023, cliente ACP v1 de
 //! un agente configurado, con cancelación y presentación de turnos),
-//! help, version.
+//! nextdraw (BEG-017, texto vinculado de un contenedor desde lecturas
+//! WebMCP ya ejecutadas y selladas), help, version.
 
 #[allow(dead_code)]
 mod ax;
@@ -31,6 +32,7 @@ mod findings;
 mod guide;
 mod mcp;
 mod mcpclient;
+mod nextdraw;
 mod notice;
 mod obi;
 mod otlp;
@@ -120,6 +122,10 @@ fn main() {
         // BEG-021: cliente MCP de solo lectura frente a un servidor
         // externo elegido explícitamente (comando tras `--`).
         Some("mcp-query") => cmd_mcp_query(&args[1..]),
+        // BEG-017: adaptador de lectura de escena de NextDraw sobre
+        // lecturas WebMCP ya ejecutadas por el anfitrión autorizado
+        // (transcripción JSONL por stdin); nunca ejecuta el puente.
+        Some("nextdraw") => cmd_nextdraw(&args[1..]),
         // BEG-023: cliente ACP v1 frente a un agente configurado
         // explícitamente (comando tras `--`), con presentación de
         // turnos y cancelación sin nuevo turno automático.
@@ -358,6 +364,21 @@ fn print_help() {
          \x20                                servidor caído: hecho declarado, salida 1,\n\
          \x20                                sesión intacta. Begira nunca se conecta a\n\
          \x20                                sí misma ni pide catálogos ajenos.\n\
+         \n\
+         begira nextdraw resolve --container ID --instance I --document D\n\
+         \x20                                --source S --revision R --view V\n\
+         \x20                                Resuelve el texto vinculado a un\n\
+         \x20                                contenedor de NextDraw (BEG-017)\n\
+         \x20                                desde lecturas WebMCP de lectura\n\
+         \x20                                ya ejecutadas por el anfitrión\n\
+         \x20                                autorizado (JSONL por stdin, selladas\n\
+         \x20                                con instancia/documento/fuente/\n\
+         \x20                                revisión/vista). Begira nunca ejecuta\n\
+         \x20                                el puente: verifica cada sello,\n\
+         \x20                                descarta otro documento aunque el id\n\
+         \x20                                coincida y marca revisiones caducadas.\n\
+         \x20                                Sin puente: diagnose declara qué falta\n\
+         \x20                                y el recorrido humano sigue disponible.\n\
          \n\
          begira acp --prompt TEXTO [--cwd DIR] [--socket RUTA]\n\
          \x20                                [--with-mcp-context]\n\
@@ -768,6 +789,112 @@ fn cmd_mcp(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// `begira nextdraw` (BEG-017): resuelve el texto vinculado a un
+/// contenedor de NextDraw desde lecturas del puente WebMCP de lectura
+/// ya ejecutadas por el anfitrión autorizado, volcadas como
+/// transcripción JSONL por stdin (una línea por lectura, sellada con
+/// instancia/documento/fuente/revisión/vista). Begira nunca ejecuta
+/// herramientas WebMCP (BEG-010): valida cada sello contra la
+/// referencia capturada al marcar, descarta lecturas de otro
+/// documento aunque el id coincida, marca revisiones caducadas y
+/// conserva solo el texto vinculado. `diagnose` declara qué puente
+/// hace falta sin leer nada. Salida: 0 resuelto, 1 desenlace declarado
+/// (ajeno/caducado/sin puente/…), 2 uso incorrecto.
+fn cmd_nextdraw(args: &[String]) -> i32 {
+    use std::io::Read as _;
+    let usage = "uso: begira nextdraw resolve --container ID --instance I --document D \
+                 --source S --revision R --view V  (lecturas JSONL por stdin)\n\
+                 uso: begira nextdraw diagnose";
+    let mut container: Option<String> = None;
+    let mut instance_raw: Option<String> = None;
+    let mut document: Option<String> = None;
+    let mut source_id: Option<String> = None;
+    let mut revision: Option<String> = None;
+    let mut view: Option<String> = None;
+    let mut diagnose = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "resolve" => {}
+            "diagnose" => diagnose = true,
+            "--container" | "--instance" | "--document" | "--source" | "--revision"
+            | "--view" => {
+                let flag = args[i].clone();
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("begira nextdraw: {flag} necesita un valor\n{usage}");
+                    return 2;
+                };
+                match flag.as_str() {
+                    "--container" => container = Some(v.clone()),
+                    "--instance" => instance_raw = Some(v.clone()),
+                    "--document" => document = Some(v.clone()),
+                    "--source" => source_id = Some(v.clone()),
+                    "--revision" => revision = Some(v.clone()),
+                    _ => view = Some(v.clone()),
+                }
+            }
+            other => {
+                eprintln!("begira nextdraw: argumento no reconocido: {other}\n{usage}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    if diagnose {
+        let outcome = nextdraw::Resolution::NoBridge {
+            missing: "puente WebMCP de lectura de NextDraw: hace falta un navegador con \
+                      navigator.modelContext/document.modelContext, la persona consintiendo \
+                      «Agent tools (WebMCP)» en la página y las herramientas getElement \
+                      y queryElements registradas"
+                .to_string(),
+        };
+        println!("{}", outcome.to_json());
+        return 1;
+    }
+    let (Some(container_id), Some(instance_raw), Some(document), Some(source_id), Some(revision), Some(view)) =
+        (container, instance_raw, document, source_id, revision, view)
+    else {
+        eprintln!("begira nextdraw: faltan opciones obligatorias\n{usage}");
+        return 2;
+    };
+    if !nextdraw::valid_element_id(&container_id)
+        || !nextdraw::valid_revision(&revision)
+        || !nextdraw::valid_stamp_token(&document)
+        || !nextdraw::valid_stamp_token(&source_id)
+        || !nextdraw::valid_stamp_token(&view)
+    {
+        eprintln!("begira nextdraw: opciones fuera de formato\n{usage}");
+        return 2;
+    }
+    let instance = match evidence::InstanceId::new(&instance_raw) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("begira nextdraw: --instance inválido: {instance_raw}\n{usage}");
+            return 2;
+        }
+    };
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        eprintln!("begira nextdraw: no se pudo leer la transcripción de stdin");
+        return 2;
+    }
+    let lines: Vec<String> = input.lines().map(|l| l.to_string()).collect();
+    let mut source = nextdraw::TranscriptSource::from_lines(&lines);
+    let reference = nextdraw::SelectionRef {
+        container_id,
+        instance,
+        document,
+        source: source_id,
+        revision,
+        view,
+    };
+    let outcome = nextdraw::resolve(&reference, &mut source);
+    let resolved = outcome.is_resolved();
+    println!("{}", outcome.to_json());
+    if resolved { 0 } else { 1 }
 }
 
 /// `begira mcp-query` (BEG-021): consulta **un** recurso MCP de un
