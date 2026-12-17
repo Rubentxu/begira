@@ -22,6 +22,7 @@
 #[allow(dead_code)]
 mod ax;
 mod acp;
+mod channel_compare;
 mod client;
 mod clipping;
 #[cfg(test)]
@@ -64,7 +65,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -141,6 +142,9 @@ fn main() {
         // BEG-013: evaluación de intentos repetidos — JSONL por
         // stdin, grupos e hipótesis por stdout, sin puntuación.
         Some("repetition") => cmd_repetition(&args[1..]),
+        // BEG-011: comparación de recorridos por canal (ratón,
+        // teclado, agente) — JSONL por stdin, informe por stdout.
+        Some("parity") => cmd_parity(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -456,6 +460,9 @@ fn print_help() {
          \x20                                declarado, salida 1.\n\
          \n\
          begira repetition evaluate       Evalúa intentos repetidos (BEG-013) desde JSONL por stdin: grupos por intención/paso e hipótesis con comprobación pendiente; puntuación de calidad siempre null.\n\
+         \n\
+         begira parity compare [--silent] [--channels raton,teclado,agente]\n\
+         \x20                                Compara recorridos por canal (BEG-011) desde JSONL por stdin (operacion, canal, intento, actor, version, resultado, evidencia; el agente además herramienta_anunciada y ejecuciones_herramienta): resultado por canal con identidad propia, discrepancias tipadas (teclado_inalcanzable, canal_pendiente, agente_anunciado_no_ejecutado) y silencio sin invocaciones. Por defecto espera raton,teclado,agente; lector solo si se declara y sin intento queda pendiente.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
@@ -3378,6 +3385,153 @@ fn repetition_attempt_from_line(
         help,
         reproduction: required_str("reproduccion")?,
         inspection,
+    })
+}
+
+/// `begira parity compare` (BEG-011): cableado mínimo de la
+/// comparación por canal. Lee intentos JSONL por stdin (claves:
+/// `operacion`, `canal`, `intento`, `actor`, `version`,
+/// `resultado`, `evidencia`; el canal agente además
+/// `herramienta_anunciada` y `ejecuciones_herramienta`) y emite
+/// el informe de [`channel_compare::ComparisonReport`]. No invoca
+/// herramienta alguna: en `--silent` el canal agente queda
+/// pendiente declarado. Salida: 0 comparado (aunque haya
+/// discrepancias: el informe es la autoridad), 1 entrada/
+/// dominio inválido, 2 uso.
+fn cmd_parity(args: &[String]) -> i32 {
+    use std::io::Read as _;
+
+    let usage =
+        "uso: begira parity compare [--silent] [--channels raton,teclado,agente]";
+    let mut silent = false;
+    let mut expected = channel_compare::default_channels();
+    let mut i = 0;
+    if args.first().map(|s| s.as_str()) != Some("compare") {
+        eprintln!("begira parity: {usage}");
+        return 2;
+    }
+    i += 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--silent" => silent = true,
+            "--channels" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("begira parity: --channels necesita una lista\n{usage}");
+                    return 2;
+                };
+                let mut canales = Vec::new();
+                for parte in value.split(',') {
+                    match channel_compare::ChannelKind::parse(parte.trim()) {
+                        Some(c) => canales.push(c),
+                        None => {
+                            eprintln!("begira parity: canal desconocido: {parte}");
+                            return 2;
+                        }
+                    }
+                }
+                expected = canales;
+            }
+            other => {
+                eprintln!("begira parity: argumento no reconocido: {other}\n{usage}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        eprintln!("begira parity: no se pudo leer stdin");
+        return 1;
+    }
+    let mut attempts: Vec<channel_compare::ChannelAttempt> = Vec::new();
+    for (index, line) in input.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parity_attempt_from_line(line) {
+            Ok(attempt) => attempts.push(attempt),
+            Err(reason) => {
+                eprintln!(
+                    "begira parity: línea {} inválida ({reason}); nada comparado",
+                    index + 1
+                );
+                return 1;
+            }
+        }
+    }
+    if attempts.is_empty() {
+        eprintln!("begira parity: sin intentos en stdin; nada que comparar");
+        return 1;
+    }
+    match channel_compare::compare(&attempts, &expected, silent) {
+        Ok(report) => {
+            println!("{}", report.to_json());
+            0
+        }
+        Err(error) => {
+            eprintln!("begira parity: {} ({error:?})", error.as_str());
+            1
+        }
+    }
+}
+
+/// Traduce una línea JSONL a un intento por canal (BEG-011) con
+/// lista cerrada de claves: el agente lleva evidencia de
+/// herramienta; los demás canales no pueden llevarla.
+fn parity_attempt_from_line(
+    line: &str,
+) -> Result<channel_compare::ChannelAttempt, &'static str> {
+    use tabhost::Json;
+
+    let value = tabhost::parse_json(line).map_err(|_| "json_invalido")?;
+    let obj = value.as_object().ok_or("linea_no_es_objeto")?;
+    let allowed = [
+        "operacion",
+        "canal",
+        "intento",
+        "actor",
+        "version",
+        "resultado",
+        "evidencia",
+        "herramienta_anunciada",
+        "ejecuciones_herramienta",
+    ];
+    if obj.iter().any(|(k, _)| !allowed.contains(&k.as_str())) {
+        return Err("claves_desconocidas");
+    }
+    let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let required_str = |key: &str| -> Result<String, &'static str> {
+        match field(key) {
+            Some(Json::Str(s)) => Ok(s.clone()),
+            _ => Err("campo_obligatorio_ausente_o_no_texto"),
+        }
+    };
+    let canal = channel_compare::ChannelKind::parse(&required_str("canal")?)
+        .ok_or("canal_fuera_de_vocabulario")?;
+    let resultado = channel_compare::parse_outcome(&required_str("resultado")?)
+        .ok_or("resultado_fuera_de_vocabulario")?;
+    let herramienta = match (field("herramienta_anunciada"), field("ejecuciones_herramienta")) {
+        (None, None) => None,
+        (Some(Json::Bool(anunciada)), Some(Json::Num(n)))
+            if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 =>
+        {
+            Some(channel_compare::AgentToolEvidence {
+                anunciada: *anunciada,
+                ejecuciones: *n as u64,
+            })
+        }
+        _ => return Err("evidencia_herramienta_incompleta_o_invalida"),
+    };
+    Ok(channel_compare::ChannelAttempt {
+        operacion: required_str("operacion")?,
+        canal,
+        intento: required_str("intento")?,
+        actor: required_str("actor")?,
+        version: required_str("version")?,
+        resultado,
+        evidencia: required_str("evidencia")?,
+        herramienta,
     })
 }
 
