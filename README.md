@@ -85,6 +85,23 @@ Garantías de la vista:
 
 Sin dependencias externas: PTY vía `/dev/ptmx` + FFI mínimo a libc y un modelo VT propio acotado a ese subconjunto (los atributos SGR no se exponen: la vista es solo texto). Límite del modo PTY: revocar y salir cierra el máster, así que el hijo puede recibir `SIGHUP` al quedarse sin terminal (en modo normal la revocación no toca al comando, como en BEG-001).
 
+## Consumir una sesión de Shoulder ya compartida en lectura (BEG-006)
+
+Si ya compartes una terminal con [Shoulder](https://github.com/boldsoftware/shoulder) en modo de solo lectura, puedes mirarla desde Begira sin arrancar una segunda terminal:
+
+```bash
+begira shoulder discover --url http://127.0.0.1:7357/<TOKEN>   # guía: origen, versión si consta, operaciones
+begira shoulder screen   --url http://127.0.0.1:7357/<TOKEN>   # pantalla actual (capture-pane)
+begira shoulder status   --url http://127.0.0.1:7357/<TOKEN>   # estado JSON
+begira shoulder output   --url http://127.0.0.1:7357/<TOKEN>   # salida incremental
+begira shoulder wait     --url http://127.0.0.1:7357/<TOKEN> --idle
+begira shoulder disconnect --url http://127.0.0.1:7357/<TOKEN> # invalida el acceso local; la sesión sigue
+```
+
+El adaptador es de solo lectura estricta: la guía se trata como datos (nunca se ejecuta lo que sugiera), antes de consumir comprueba identidad, alcance de lectura y versión si consta (una guía incompatible no se consume y se dice por qué), y solo emite `GET` sobre las rutas locales conocidas (`capture-pane`, `status`, `output`, `wait`). Toda capacidad desconocida o de escritura (`run`, `send-keys`) aparece deshabilitada y jamás se invoca. Desconectar no envía nada al servidor: invalida el acceso local del consumidor y la sesión original permanece intacta. Transporte TCP por loopback o socket Unix (`--unix-socket RUTA --url http://shoulder/<TOKEN>`). Sin dependencias nuevas: solo `std`.
+
+El contraste de esta entrega se hizo contra un servidor stub local que implementa el contrato de la guía en dos variantes (compatible e incompatible) y registra todas las peticiones (cero no-GET); Shoulder no está instalado en esta máquina y el contraste contra una instalación real autorizada queda pendiente.
+
 ## Estado
 
-Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix) y la ventana de evidencia en memoria ya funcionan; el resto está por construir.
+Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix), la ventana de evidencia en memoria y el consumo en lectura de una sesión de Shoulder ya compartida ya funcionan; el resto está por construir.
