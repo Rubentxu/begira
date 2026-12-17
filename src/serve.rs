@@ -45,6 +45,14 @@
 //! devolución) entran en la ventana de evidencia (BEG-005) solo
 //! como metadatos; las teclas en sí nunca se registran.
 //!
+//! El adaptador OBI (BEG-030, `obi.rs`) también vive aquí: la
+//! declaración explícita del servicio objetivo (`--obi-service`)
+//! entra al almacén de trazas saneadas y `GET /v1/obi/status`
+//! expone detección del productor separado, ámbito y el límite
+//! explicado. Sin declaración o sin productor la sesión sigue
+//! intacta; ninguna ruta se bloquea por ello y jamás se instalan
+//! sondas ni se eleva privilegio alguno.
+//!
 //! La observación del proceso hijo (BEG-028, `process.rs`) vive
 //! también aquí: al lanzar al hijo se captura su identidad
 //! `(pid, arranque, ámbito cgroup)` y `GET /process` la revalida
@@ -773,7 +781,7 @@ impl Inner {
             Err(()) => (400, "Bad Request", "{\"error\":\"invalid_otlp\"}".to_string()),
             Ok(report) => {
                 self.record_otlp(&format!(
-                    "traces={} accepted={} duplicates={} invalid={} dropped_attributes={} dropped_events={} dropped_fields={}",
+                    "traces={} accepted={} duplicates={} invalid={} dropped_attributes={} dropped_events={} dropped_fields={} obi_accepted={} obi_out_of_scope={}",
                     report.trace_ids.len(),
                     report.accepted,
                     report.duplicates,
@@ -781,6 +789,8 @@ impl Inner {
                     report.dropped.attributes,
                     report.dropped.events,
                     report.dropped.fields,
+                    report.obi_accepted,
+                    report.obi_out_of_scope,
                 ));
                 (200, "OK", report.to_json())
             }
@@ -839,6 +849,15 @@ impl Inner {
                 "{\"error\":\"trace_not_found\"}".to_string(),
             ),
         }
+    }
+
+    /// `GET /v1/obi/status` (BEG-030): estado del adaptador OBI
+    /// sin tocar disco ni red: declaración, detección por
+    /// evidencia de entrega en ámbito, contadores y explicación
+    /// del límite sin productor o sin permiso.
+    fn obi_status(&self) -> (u16, &'static str, String) {
+        let body = self.traces.lock().unwrap().obi_status_json();
+        (200, "OK", body)
     }
 
     /// `POST /remote/invite?...` (BEG-036, solo socket local):
@@ -1131,6 +1150,7 @@ pub fn run(
     retain: Duration,
     pty_size: Option<(u16, u16)>,
     notice_config: NoticeConfig,
+    obi_config: crate::obi::ObiConfig,
     cmd: &[String],
 ) -> std::io::Result<i32> {
     if cmd.is_empty() {
@@ -1172,7 +1192,9 @@ pub fn run(
         notice: notice_arc.clone(),
         guide: Mutex::new(None),
         correlation: Mutex::new(Correlator::new()),
-        traces: Mutex::new(TraceStore::new()),
+        // BEG-030: el ámbito OBI declarado al arrancar acota qué
+        // mediciones del productor separado se conservan.
+        traces: Mutex::new(TraceStore::new_with_obi(obi_config)),
         // El destino del turno es esta sesión (BEG-022): la misma
         // instancia que identifica sus hechos de evidencia.
         turn: Mutex::new(TurnManager::new(instance_id.to_string())),
@@ -1487,6 +1509,7 @@ fn respond(
         Some(Route::Traces) if req.method == "POST" => inner.otlp_ingest(body),
         Some(Route::Traces) => inner.otlp_list(),
         Some(Route::TraceExplain) => inner.otlp_explain(&req.target),
+        Some(Route::ObiStatus) => inner.obi_status(),
         Some(Route::Screen) => match &inner.screen {
             None => (
                 409,
@@ -1639,6 +1662,7 @@ mod tests {
                 Duration::from_secs(5),
                 None,
                 NoticeConfig::default(),
+                crate::obi::ObiConfig::default(),
                 &["/bin/true".to_string()],
             )
             .unwrap()

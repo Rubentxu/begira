@@ -241,6 +241,17 @@ La identidad de la instancia es `(pid, tiempo de arranque, ámbito cgroup v2)`, 
 
 El contraste del DoD se hizo en tres capas: dos sesiones reales concurrentes con salidas aisladas por socket (tests de integración), reutilización simulada de PID y dos grupos con presiones distintas en árboles `/proc`+cgroup falsos inyectados (tests unitarios de `src/process.rs`), y sesiones reales bajo dos ámbitos `systemd-run --user --scope` distintos consultadas en esta máquina Bazzite.
 
+## Ver un servicio sin SDK mediante un productor OBI separado (BEG-030)
+
+Algunas aplicaciones observadas carecen de instrumentación, pero Begira **no instala sondas de kernel ni eleva privilegios**: consume la telemetría de un productor OBI separado y autorizado (un exportador OTLP/JSON externo que la persona operadora despliega fuera de Begira) a través de la misma ingesta saneada de BEG-029. El servicio objetivo se declara explícitamente al arrancar —nunca se escanea— y solo sus mediciones OBI se conservan; las de cualquier otro servicio se omiten y se declaran.
+
+```bash
+begira run --obi-service <service.name> --obi-producer <etiqueta> -- <comando>
+begira obi-status --socket $SOCK   # o curl --unix-socket $SOCK http://localhost/v1/obi/status
+```
+
+La detección es por evidencia: el estado pasa a `producer_detected` solo cuando el productor ha entregado mediciones en ámbito (`begira.source=obi` y `service.name` declarado) por `POST /v1/traces`; antes explica el límite (`not_configured` o `configured_no_producer_detected`, incluida la posibilidad de permiso sobre el socket `0600`) sin bloquear el resto de la sesión. En la explicación por traza la procedencia viaja por tramo (`obi`/`sdk`/`unknown`, enum cerrado saneado), el solapamiento OBI∩SDK se declara fusionado y la duración explicada es la unión medida: el tiempo común nunca se suma dos veces. La prueba de integración usa un servicio HTTP propio sin SDK sobre loopback y un productor *stub* fiel al contrato OTLP/JSON; la prueba con un productor OBI real queda pendiente en el entorno que lo tenga, siguiendo el procedimiento documentado en `src/obi.rs`.
+
 ## Estado
 
 Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix), la ventana de evidencia en memoria, el consumo en lectura de una sesión de Shoulder ya compartida y compartir solo la pestaña elegida del navegador ya funcionan (con el contraste en Chrome real de esta última pendiente de sesión gráfica); el resto está por construir.

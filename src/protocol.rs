@@ -165,6 +165,11 @@ pub enum Route {
     /// BEG-029: explicación de una traza
     /// (`GET /v1/traces/explain?trace_id=...`).
     TraceExplain,
+    /// BEG-030: estado del adaptador OBI
+    /// (`GET /v1/obi/status`): declarado o no, productor separado
+    /// detectado por evidencia, contadores y explicación del
+    /// límite. Solo lectura; su ausencia nunca bloquea la sesión.
+    ObiStatus,
     /// BEG-036: invitación remota de solo lectura, solo sobre el
     /// socket local del propietario. `POST /remote/invite?
     /// recipient=ID&ttl_ms=N` la crea (el token se entrega una vez);
@@ -219,6 +224,7 @@ impl Request {
             "/process" => Some(Route::Process),
             "/v1/traces" => Some(Route::Traces),
             "/v1/traces/explain" => Some(Route::TraceExplain),
+            "/v1/obi/status" => Some(Route::ObiStatus),
             "/remote/invite" => Some(Route::RemoteInvite),
             "/remote/invites" => Some(Route::RemoteInvites),
             "/remote/validate" => Some(Route::RemoteValidate),
@@ -240,7 +246,7 @@ impl Request {
             | Some(Route::Turn) => self.method == "GET",
             Some(Route::RemoteInvite) => self.method == "POST" || self.method == "DELETE",
             Some(Route::RemoteValidate) => self.method == "POST",
-            Some(Route::TraceExplain) => self.method == "GET",
+            Some(Route::TraceExplain) | Some(Route::ObiStatus) => self.method == "GET",
             Some(Route::Traces) => self.method == "GET" || self.method == "POST",
             Some(Route::Resize)
             | Some(Route::DomainCapabilities)
