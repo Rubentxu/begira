@@ -20,6 +20,9 @@
 
 mod acp;
 mod client;
+mod clipping;
+#[cfg(test)]
+mod clipping_engine_check;
 mod correlation;
 mod evidence;
 mod guide;
@@ -51,7 +54,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|mcp|remote|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|mcp|remote|clipping|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -111,6 +114,9 @@ fn main() {
         // BEG-033: anfitrión wasmtime de una regla WASM acotada sobre
         // el lote filtrado de una sesión; solo hallazgos tipados.
         Some("wasm-rules") => cmd_wasm_rules(&args[1..]),
+        // BEG-034: regla Rust de recorte compartida navegador/
+        // escritorio; este subcomando es el motor local (nativo).
+        Some("clipping") => cmd_clipping(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -349,6 +355,20 @@ fn print_help() {
          \x20                                o {{\"state\":\"error\",\"kind\":...,}} con\n\
          \x20                                el motivo declarado (salida 1); la regla\n\
          \x20                                muere sin tumbar la sesión.\n\
+         \n\
+         begira clipping [--file FICHERO]\n\
+         \x20                                Regla de recorte compartida con el navegador\n\
+         \x20                                (BEG-034, revisión begira.clipping/1): lee el\n\
+         \x20                                lote TSV de evidencia (stdin o --file; formato\n\
+         \x20                                en src/clipping.rs) y responde SOLO el resumen\n\
+         \x20                                acotado JSON (revisión, evidencia, veredicto\n\
+         \x20                                por objeto, unidades y razón): sin anchos, sin\n\
+         \x20                                eventos por glifo y sin texto medido. Sin\n\
+         \x20                                fuente, con escala/unidades distintas o con\n\
+         \x20                                hueco relevante no afirma recorte y conserva\n\
+         \x20                                la razón (falta_fuente, escala_distinta,\n\
+         \x20                                hueco_relevante). Lote inválido: error\n\
+         \x20                                declarado, salida 1.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
@@ -2590,6 +2610,65 @@ fn detach(cmd: &mut Command) {
 /// lote filtrado de una sesión y muestra hallazgos tipados o el error
 /// declarado de la regla. Salida: 0 hallazgos, 1 regla rechazada/
 /// interrumpida (motivo en el JSON), 2 uso.
+/// BEG-034: motor local (nativo) de la regla de recorte compartida.
+/// Lee el lote TSV de stdin o `--file` y responde solo el resumen
+/// acotado; el motor web ejecuta el mismo `clipping.rs` en WASM.
+fn cmd_clipping(args: &[String]) -> i32 {
+    use std::io::Read as _;
+
+    let usage = "uso: begira clipping [--file FICHERO]";
+    let mut file: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => file = Some(PathBuf::from(v)),
+                    None => {
+                        eprintln!("begira clipping: --file necesita una ruta\n{usage}");
+                        return 2;
+                    }
+                }
+            }
+            other => {
+                eprintln!("begira clipping: argumento no reconocido: {other}\n{usage}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let report_error = |kind: &str, message: &str| -> i32 {
+        println!(
+            "{{\"state\":\"error\",\"kind\":{},\"message\":{},\"rule_revision\":{}}}",
+            evidence::json_string(kind),
+            evidence::json_string(message),
+            evidence::json_string(clipping::RULE_REVISION)
+        );
+        1
+    };
+    let text = match &file {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => return report_error("io", &format!("leer {}: {e}", path.display())),
+        },
+        None => {
+            let mut t = String::new();
+            match std::io::stdin().read_to_string(&mut t) {
+                Ok(_) => t,
+                Err(e) => return report_error("io", &format!("leer stdin: {e}")),
+            }
+        }
+    };
+    match clipping::evaluate_wire(&text) {
+        Ok(summary) => {
+            println!("{}", clipping::render_json(&summary));
+            0
+        }
+        Err(e) => report_error(e.kind(), &e.to_string()),
+    }
+}
+
 fn cmd_wasm_rules(args: &[String]) -> i32 {
     let usage = "uso: begira wasm-rules --component FICHERO.wasm --session ID \
                  --op OPERACION:DUR_MS:ok|error [...] [--fuel N] [--timeout-ms N] \

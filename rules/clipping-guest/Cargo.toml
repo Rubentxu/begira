@@ -1,0 +1,14 @@
+[package]
+name = "begira-clipping-guest"
+version = "0.1.0"
+edition = "2021"
+description = "BEG-034: invitado WASM de la regla de recorte compartida (incluye src/clipping.rs por path; el motor web lo instancia en un Worker)"
+license = "MIT"
+
+[lib]
+name = "begira_clipping_guest"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[profile.release]
+opt-level = 2

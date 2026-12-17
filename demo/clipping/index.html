@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="es">
+<head><meta charset="utf-8"><title>BEG-034 regla de recorte compartida (Worker)</title></head>
+<body>
+<h1>BEG-034 — misma regla de recorte en Worker web</h1>
+<pre id="result">running…</pre>
+<script>
+const res = document.getElementById('result');
+const worker = new Worker('./worker.js');
+worker.onmessage = (e) => {
+  res.textContent = e.data.text;
+  document.body.dataset.verdict = e.data.pass ? 'PASS' : 'FAIL';
+};
+worker.onerror = (e) => {
+  res.textContent = 'WORKER ERROR ' + (e.message || e);
+  document.body.dataset.verdict = 'FAIL';
+};
+// La página solo transporta los bytes al Worker (en file:// su
+// fetch interno no resuelve en Chrome headless); instanciar y
+// evaluar ocurre íntegramente dentro del Worker.
+fetch('./clipping.wasm')
+  .then((r) => r.arrayBuffer())
+  .then((bytes) => worker.postMessage({ bytes }, [bytes]))
+  .catch((e) => {
+    res.textContent = 'FETCH ERROR ' + (e && e.stack || e);
+    document.body.dataset.verdict = 'FAIL';
+  });
+</script>
+</body>
+</html>
