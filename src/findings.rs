@@ -1,0 +1,1336 @@
+//! Informe y persistencia local de hallazgos (BEG-025):
+//! «guardar y compartir únicamente la evidencia revisada».
+//!
+//! Modelo: un hallazgo nace de una **previsualización**
+//! ([`FindingPreview`]) construida desde el informe UAT de BEG-008
+//! ([`UatReport`]): paso, canal, build, criterio (condición esperada
+//! del caso), hechos registrados, hipótesis pendientes y forma de
+//! reproducirlo. La previsualización nunca incluye texto libre de
+//! pantalla: solo conteos. Guardar es una **elección explícita** de
+//! fragmentos de la lista cerrada [`Fragment`]; por defecto no se
+//! guarda nada, y los fragmentos no elegidos quedan registrados como
+//! omitidos, nunca como contenido.
+//!
+//! Persistencia: un archivo JSON por hallazgo en el directorio local
+//! de datos (uno por identidad, sin listados cruzados de contenido),
+//! con procedencia completa (caso, paso, canal, marcas de evidencia,
+//! instancia y marcas de tiempo). Borrar un hallazgo elimina solo su
+//! archivo. Listar solo resume identidades y fragmentos autorizados:
+//! jamás vuelca contenido.
+//!
+//! Exportación: el informe JSON y el Markdown se renderizan desde el
+//! hallazgo ya guardado. Mantienen identidad y procedencia, omiten
+//! lo no autorizado y declaran en el propio informe que son locales
+//! (`publicado:false`, `tareas_abiertas:false`). Este módulo no usa
+//! la red ni lanza procesos externos: el informe nunca se publica ni
+//! abre tareas por sí mismo; compartirlo es un acto posterior de la
+//! persona con el fichero ya revisado.
+//!
+//! Único fragmento con texto libre: `pantalla` (líneas de pantalla
+//! BEG-002). Solo entra si la persona lo autoriza expresamente al
+//! guardar, y el informe lo marca entonces como contenido autorizado
+//! (`autorizado_por_la_persona`), nunca como fuga accidental. El
+//! resto de fragmentos es vocabulario cerrado derivado del informe
+//! UAT y de resúmenes de marcas de evidencia (BEG-005), sin valores
+//! de formulario, cuerpos ni textos libres.
+//!
+//! Límites declarados: la persistencia es local y por identidad; no
+//! hay gestor de trabajo paralelo ni sincronización. La identidad
+//! es estable dentro del directorio configurado (`--findings-dir`);
+//! mover el directorio mueve los hallazgos, y dos directorios son
+//! perfiles distintos sin mezcla.
+
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::evidence::{json_string, Mark};
+use crate::tabhost::{parse_json, Json};
+use crate::uat::{OutcomeKind, UatReport};
+
+/// Versión (build) del binario que acuña los hallazgos: la misma
+/// que imprime `begira version`.
+pub const BUILD: &str = env!("CARGO_PKG_VERSION");
+/// Esquema del informe persistido/exportado.
+pub const SCHEMA: &str = "begira.finding/1";
+
+/// Máximo de líneas de pantalla retenidas en el fragmento
+/// `pantalla` autorizado (recorte acotado, como la ventana BEG-005).
+pub const MAX_PANTALLA_LINEAS: usize = 200;
+/// Máximo de caracteres por línea de pantalla retenida.
+pub const MAX_PANTALLA_CHARS: usize = 512;
+
+/// Fragmento autorizable de un hallazgo: la lista es cerrada y el
+/// guardado exige elegir explícitamente cuáles entran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fragment {
+    /// Condición esperada del paso en el caso (criterio).
+    Criterio,
+    /// Hechos registrados del paso (resultado, atribución, evidencia).
+    Hechos,
+    /// Hipótesis pendientes derivadas del registro.
+    Hipotesis,
+    /// Forma de reproducir el paso (pasos del caso hasta él).
+    Reproduccion,
+    /// Resumen de marcas de evidencia (solo conteos, sin hechos).
+    Marcas,
+    /// Líneas de pantalla en el instante de guardar (texto libre:
+    /// solo con autorización expresa).
+    Pantalla,
+}
+
+impl Fragment {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Fragment::Criterio => "criterio",
+            Fragment::Hechos => "hechos",
+            Fragment::Hipotesis => "hipotesis",
+            Fragment::Reproduccion => "reproduccion",
+            Fragment::Marcas => "marcas",
+            Fragment::Pantalla => "pantalla",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "criterio" => Some(Fragment::Criterio),
+            "hechos" => Some(Fragment::Hechos),
+            "hipotesis" => Some(Fragment::Hipotesis),
+            "reproduccion" => Some(Fragment::Reproduccion),
+            "marcas" => Some(Fragment::Marcas),
+            "pantalla" => Some(Fragment::Pantalla),
+            _ => None,
+        }
+    }
+
+    /// Descripción legible para la previsualización.
+    pub fn descripcion(self) -> &'static str {
+        match self {
+            Fragment::Criterio => "condición esperada del paso según el caso",
+            Fragment::Hechos => "resultado, canal, atribución y evidencia registrada del paso",
+            Fragment::Hipotesis => "hipótesis pendientes derivadas del registro del paso",
+            Fragment::Reproduccion => "pasos del caso hasta el paso, en orden",
+            Fragment::Marcas => "resumen de marcas de evidencia (identificadores y conteos, sin contenido)",
+            Fragment::Pantalla => "líneas de pantalla en el instante de guardar (texto libre)",
+        }
+    }
+
+    /// Solo `pantalla` contiene texto libre; el resto es vocabulario
+    /// cerrado construido desde enums y códigos del registro.
+    pub fn contiene_texto_libre(self) -> bool {
+        matches!(self, Fragment::Pantalla)
+    }
+}
+
+/// Todos los fragmentos, en el orden del catálogo de la
+/// previsualización.
+pub const ALL_FRAGMENTS: [Fragment; 6] = [
+    Fragment::Criterio,
+    Fragment::Hechos,
+    Fragment::Hipotesis,
+    Fragment::Reproduccion,
+    Fragment::Marcas,
+    Fragment::Pantalla,
+];
+
+/// Parsea la lista `criterio,hechos` del parámetro `fragments`
+/// (sin espacios; duplicados tolerados y eliminados conservando el
+/// orden). `Err(())` ante cualquier fragmento desconocido o lista
+/// vacía: guardar sin elección explícita no guarda nada.
+pub fn parse_fragment_list(value: &str) -> Result<Vec<Fragment>, ()> {
+    let mut out: Vec<Fragment> = Vec::new();
+    for part in value.split(',') {
+        let fragment = Fragment::parse(part).ok_or(())?;
+        if !out.contains(&fragment) {
+            out.push(fragment);
+        }
+    }
+    if out.is_empty() {
+        Err(())
+    } else {
+        Ok(out)
+    }
+}
+
+pub fn fragments_json(fragments: &[Fragment]) -> String {
+    let parts: Vec<String> = fragments.iter().map(|f| json_string(f.as_str())).collect();
+    format!("[{}]", parts.join(","))
+}
+
+fn strings_json(values: &[String]) -> String {
+    let parts: Vec<String> = values.iter().map(|v| json_string(v)).collect();
+    format!("[{}]", parts.join(","))
+}
+
+/// Resumen de una marca de evidencia (BEG-005) sin su contenido:
+/// identificador, instante y conteos. Es lo único de las marcas que
+/// puede entrar en un hallazgo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkSummary {
+    pub mark_id: u64,
+    pub frozen_at_ms: u64,
+    pub fact_count: usize,
+    pub dropped_facts: u64,
+    pub complete: bool,
+}
+
+impl MarkSummary {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"mark_id\":{},\"frozen_at_ms\":{},\"fact_count\":{},\"dropped_facts\":{},\"complete\":{}}}",
+            self.mark_id, self.frozen_at_ms, self.fact_count, self.dropped_facts, self.complete
+        )
+    }
+}
+
+/// Resume las marcas congeladas como metadatos (nunca vuelca hechos).
+pub fn summarize_marks<'a>(marks: impl Iterator<Item = &'a Mark>) -> Vec<MarkSummary> {
+    marks
+        .map(|m| MarkSummary {
+            mark_id: m.id,
+            frozen_at_ms: m.frozen_at_ms,
+            fact_count: m.facts.len(),
+            dropped_facts: m.dropped_facts,
+            complete: m.is_complete(),
+        })
+        .collect()
+}
+
+/// Hechos registrados de un paso: vocabulario cerrado del informe
+/// UAT (BEG-008), sin líneas de pantalla ni textos libres.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindingFacts {
+    pub channel: String,
+    pub outcome: String,
+    pub attribution: Option<String>,
+    pub reason: String,
+    pub evidence_present: Vec<String>,
+    pub evidence_satisfied: Option<bool>,
+    pub hints_emitted_before: Option<u64>,
+    pub hints_emitted: u64,
+    pub actions_emitted: u64,
+    pub blocked_help_requests: u64,
+    pub minimum_evidence_met: bool,
+}
+
+impl FindingFacts {
+    fn to_json(&self) -> String {
+        let attribution = match &self.attribution {
+            Some(a) => json_string(a),
+            None => "null".to_string(),
+        };
+        let satisfied = match self.evidence_satisfied {
+            Some(b) => b.to_string(),
+            None => "null".to_string(),
+        };
+        let hints_before = match self.hints_emitted_before {
+            Some(n) => n.to_string(),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"channel\":{},\"outcome\":{},\"attribution\":{},\"reason\":{},\"evidence_present\":{},\"evidence_satisfied\":{},\"hints_emitted_before\":{},\"hints_emitted\":{},\"actions_emitted\":{},\"blocked_help_requests\":{},\"minimum_evidence_met\":{}}}",
+            json_string(&self.channel),
+            json_string(&self.outcome),
+            attribution,
+            json_string(&self.reason),
+            strings_json(&self.evidence_present),
+            satisfied,
+            hints_before,
+            self.hints_emitted,
+            self.actions_emitted,
+            self.blocked_help_requests,
+            self.minimum_evidence_met,
+        )
+    }
+}
+
+/// Por qué no se pudo previsualizar: el paso pedido no existe en el caso.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewError {
+    UnknownStep,
+}
+
+impl PreviewError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PreviewError::UnknownStep => "unknown_step",
+        }
+    }
+}
+
+/// Previsualización de un hallazgo (AC#1): lo que la persona revisa
+/// antes de elegir fragmentos. No incluye líneas de pantalla (solo
+/// su conteo) ni resúmenes de marcas (solo cuántas hay): el
+/// contenido candidato solo entra al guardar, y solo el elegido.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindingPreview {
+    pub step_id: String,
+    pub channel: String,
+    pub build: String,
+    pub criterio: String,
+    pub hechos: FindingFacts,
+    pub hipotesis_pendientes: Vec<String>,
+    pub reproduccion: Vec<String>,
+    pub journey: String,
+    pub silent: bool,
+    pub mark_count: usize,
+    pub pantalla_lineas: usize,
+}
+
+impl FindingPreview {
+    fn fragments_catalog_json(&self) -> String {
+        let parts: Vec<String> = ALL_FRAGMENTS
+            .iter()
+            .map(|f| {
+                format!(
+                    "{{\"id\":{},\"descripcion\":{},\"contiene_texto_libre\":{}}}",
+                    json_string(f.as_str()),
+                    json_string(f.descripcion()),
+                    f.contiene_texto_libre(),
+                )
+            })
+            .collect();
+        format!("[{}]", parts.join(","))
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"step_id\":{},\"channel\":{},\"build\":{},\"criterio\":{},\"hechos\":{},\"hipotesis_pendientes\":{},\"reproduccion\":{},\"journey\":{},\"silent\":{},\"marcas_disponibles\":{},\"lineas_pantalla_disponibles\":{},\"fragmentos_disponibles\":{},\"guardado\":\"requiere_eleccion_explicita\"}}",
+            json_string(&self.step_id),
+            json_string(&self.channel),
+            json_string(&self.build),
+            json_string(&self.criterio),
+            self.hechos.to_json(),
+            strings_json(&self.hipotesis_pendientes),
+            strings_json(&self.reproduccion),
+            json_string(&self.journey),
+            self.silent,
+            self.mark_count,
+            self.pantalla_lineas,
+            self.fragments_catalog_json(),
+        )
+    }
+}
+
+/// Hipótesis pendientes: preguntas abiertas que el propio registro
+/// deja sin confirmar. Son códigos cerrados derivados del resultado
+/// y el motivo del paso, nunca causas afirmadas ni texto libre.
+fn pending_hypotheses(outcome: OutcomeKind, reason: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    match outcome {
+        OutcomeKind::Failure => out.push("condition_contradicted_unconfirmed".to_string()),
+        OutcomeKind::NoEvidence => out.push("no_evidence_unconfirmed".to_string()),
+        OutcomeKind::Success => {}
+    }
+    if reason.contains("missing") {
+        out.push("missing_minimum_evidence_unconfirmed".to_string());
+    }
+    out
+}
+
+/// Forma de reproducción construida solo desde ids de paso del caso
+/// (sin condiciones ni pantalla): iniciar el caso y recorrer los
+/// pasos en orden hasta el paso del hallazgo.
+fn reproduction_steps(report: &UatReport, step_id: &str) -> Vec<String> {
+    let chain: Vec<&str> = report
+        .case
+        .steps
+        .iter()
+        .take_while(|s| s.id != step_id)
+        .map(|s| s.id)
+        .chain(std::iter::once(step_id))
+        .collect();
+    vec![
+        format!(
+            "Iniciar el caso «{}» en el canal {} (begira uat --start)",
+            report.case.journey,
+            report.case.channel.as_str()
+        ),
+        format!("Recorrer los pasos en orden hasta «{step_id}»: {}", chain.join(" → ")),
+        format!("Comprobar en pantalla la condición del paso «{step_id}»"),
+        "Contrastar el resultado con los hechos registrados de este hallazgo".to_string(),
+    ]
+}
+
+/// Construye la previsualización de un paso del informe. Sin `step`
+/// explícito: el primer paso que no es éxito (fallo o sin evidencia),
+/// o el primero del caso si todos acreditan. `mark_count` y
+/// `pantalla_lineas` son conteos del instante (sin contenido).
+pub fn build_preview(
+    report: &UatReport,
+    step: Option<&str>,
+    build: &str,
+    mark_count: usize,
+    pantalla_lineas: usize,
+) -> Result<FindingPreview, PreviewError> {
+    let case_step = match step {
+        Some(id) => report
+            .case
+            .steps
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or(PreviewError::UnknownStep)?,
+        None => report
+            .case
+            .steps
+            .iter()
+            .find(|s| {
+                report
+                    .step_outcome(s.id)
+                    .map(|o| o.outcome != OutcomeKind::Success)
+                    .unwrap_or(false)
+            })
+            .or_else(|| report.case.steps.first())
+            .ok_or(PreviewError::UnknownStep)?,
+    };
+    let step_id = case_step.id;
+    let outcome = report.step_outcome(step_id).ok_or(PreviewError::UnknownStep)?;
+    let record = report.records.iter().find(|r| r.step_id == step_id);
+    let hechos = FindingFacts {
+        channel: outcome.channel.as_str().to_string(),
+        outcome: outcome.outcome.as_str().to_string(),
+        attribution: outcome.attribution.map(|a| a.as_str().to_string()),
+        reason: outcome.reason.clone(),
+        evidence_present: record
+            .map(|r| {
+                r.evidence_present
+                    .iter()
+                    .map(|e| e.as_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        evidence_satisfied: record.map(|r| r.evidence_satisfied),
+        hints_emitted_before: record.map(|r| r.hints_emitted_before),
+        hints_emitted: report.hints_emitted,
+        actions_emitted: report.actions_emitted,
+        blocked_help_requests: report.blocked_help_requests,
+        minimum_evidence_met: report.minimum_evidence_met,
+    };
+    Ok(FindingPreview {
+        step_id: step_id.to_string(),
+        channel: hechos.channel.clone(),
+        build: build.to_string(),
+        criterio: case_step.condition.clone(),
+        hipotesis_pendientes: pending_hypotheses(outcome.outcome, &outcome.reason),
+        reproduccion: reproduction_steps(report, step_id),
+        journey: report.case.journey.clone(),
+        silent: report.case.silent,
+        hechos,
+        mark_count,
+        pantalla_lineas,
+    })
+}
+
+/// Error del almacén local de hallazgos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindingError {
+    /// Guardar sin elegir ningún fragmento: no se persiste nada.
+    EmptySelection,
+    /// Identidad mal formada (nunca se resuelve como ruta).
+    InvalidId,
+    /// No hay hallazgo con esa identidad en este directorio.
+    NotFound(String),
+    /// El fichero persistido no se reconoce como hallazgo.
+    Corrupt,
+    /// Fallo de lectura/escritura en el directorio local.
+    Io(String),
+}
+
+impl FindingError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FindingError::EmptySelection => "empty_fragment_selection",
+            FindingError::InvalidId => "invalid_finding_id",
+            FindingError::NotFound(_) => "finding_not_found",
+            FindingError::Corrupt => "finding_corrupt",
+            FindingError::Io(_) => "findings_store_io",
+        }
+    }
+}
+
+/// Una identidad de hallazgo es segura como nombre de fichero:
+/// prefijo `finding-` y resto `[A-Za-z0-9-]`, sin rutas ni puntos.
+pub fn valid_finding_id(id: &str) -> bool {
+    id.len() >= 10
+        && id.len() <= 80
+        && id.starts_with("finding-")
+        && id[8..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Genera una identidad única en esta máquina: pid + instante de
+/// pared + contador de proceso (sin dependencias externas), con el
+/// mismo criterio que `InstanceId::generate` de BEG-005.
+pub fn generate_finding_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("finding-{}-{nanos}-{n}", std::process::id())
+}
+
+/// Recorte acotado de pantalla: descarta las líneas vacías finales,
+/// retiene como mucho [`MAX_PANTALLA_LINEAS`] líneas y
+/// [`MAX_PANTALLA_CHARS`] caracteres por línea. Devuelve las líneas
+/// retenidas y si hubo recorte (líneas o caracteres perdidos).
+fn capture_pantalla(lines: &[String]) -> (Vec<String>, bool) {
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let mut truncated = end > MAX_PANTALLA_LINEAS;
+    let kept: Vec<String> = lines[..end.min(MAX_PANTALLA_LINEAS)]
+        .iter()
+        .map(|l| {
+            if l.chars().count() > MAX_PANTALLA_CHARS {
+                truncated = true;
+                l.chars().take(MAX_PANTALLA_CHARS).collect()
+            } else {
+                l.clone()
+            }
+        })
+        .collect();
+    (kept, truncated)
+}
+
+/// Un hallazgo ya guardado: sobre de procedencia siempre presente
+/// (identidad, build, caso, paso, canal, instancia, marcas e
+/// instante) más solo los fragmentos autorizados. Los no autorizados
+/// son `None` y constan en `omitted_fragments`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedFinding {
+    pub id: String,
+    pub build: String,
+    pub created_at_ms: u64,
+    pub instance: String,
+    pub journey: String,
+    pub step_id: String,
+    pub channel: String,
+    pub silent: bool,
+    /// Ids de marcas de evidencia presentes al guardar (procedencia;
+    /// solo números, nunca su contenido).
+    pub mark_ids: Vec<u64>,
+    pub authorized_fragments: Vec<Fragment>,
+    pub omitted_fragments: Vec<Fragment>,
+    /// Líneas de pantalla candidatas que no entraron (0 si
+    /// `pantalla` entró sin recorte; las perdidas por recorte si entró).
+    pub pantalla_lineas_no_guardadas: usize,
+    pub criterio: Option<String>,
+    pub hechos: Option<FindingFacts>,
+    pub hipotesis: Option<Vec<String>>,
+    pub reproduccion: Option<Vec<String>>,
+    pub marcas: Option<Vec<MarkSummary>>,
+    /// Líneas de pantalla solo si `pantalla` fue autorizada.
+    pub pantalla: Option<Vec<String>>,
+    pub pantalla_truncada: bool,
+}
+
+/// Asamblea del hallazgo desde la previsualización: único camino de
+/// creación. Exige una selección no vacía; cada fragmento no elegido
+/// queda `None` y anotado como omitido. `screen_lines` solo se lee
+/// si `pantalla` está autorizado.
+pub fn assemble_finding(
+    preview: &FindingPreview,
+    authorized: &[Fragment],
+    instance: &str,
+    marks: &[MarkSummary],
+    screen_lines: &[String],
+    created_at_ms: u64,
+) -> Result<SavedFinding, FindingError> {
+    if authorized.is_empty() {
+        return Err(FindingError::EmptySelection);
+    }
+    let omitted: Vec<Fragment> = ALL_FRAGMENTS
+        .iter()
+        .copied()
+        .filter(|f| !authorized.contains(f))
+        .collect();
+    let has = |f: Fragment| authorized.contains(&f);
+    let (pantalla, pantalla_truncada, pantalla_lineas_no_guardadas) = if has(Fragment::Pantalla) {
+        let (kept, truncated) = capture_pantalla(screen_lines);
+        // Líneas no retenidas (tope o vacías finales descartadas); el
+        // recorte por caracteres dentro de una línea retenida lo
+        // declara `pantalla_truncada`, no este conteo.
+        let no_guardadas = screen_lines.len().saturating_sub(kept.len());
+        (Some(kept), truncated, no_guardadas)
+    } else {
+        (None, false, screen_lines.len())
+    };
+    Ok(SavedFinding {
+        id: generate_finding_id(),
+        build: preview.build.clone(),
+        created_at_ms,
+        instance: instance.to_string(),
+        journey: preview.journey.clone(),
+        step_id: preview.step_id.clone(),
+        channel: preview.channel.clone(),
+        silent: preview.silent,
+        mark_ids: marks.iter().map(|m| m.mark_id).collect(),
+        authorized_fragments: authorized.to_vec(),
+        omitted_fragments: omitted,
+        pantalla_lineas_no_guardadas,
+        criterio: has(Fragment::Criterio).then(|| preview.criterio.clone()),
+        hechos: has(Fragment::Hechos).then(|| preview.hechos.clone()),
+        hipotesis: has(Fragment::Hipotesis).then(|| preview.hipotesis_pendientes.clone()),
+        reproduccion: has(Fragment::Reproduccion).then(|| preview.reproduccion.clone()),
+        marcas: has(Fragment::Marcas).then(|| marks.to_vec()),
+        pantalla,
+        pantalla_truncada,
+    })
+}
+
+fn opt_string_json(value: &Option<String>) -> String {
+    match value {
+        Some(v) => json_string(v),
+        None => "null".to_string(),
+    }
+}
+
+fn u64s_json(values: &[u64]) -> String {
+    let parts: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+    format!("[{}]", parts.join(","))
+}
+
+impl SavedFinding {
+    pub fn con_pantalla_autorizada(&self) -> bool {
+        self.pantalla.is_some()
+    }
+
+    /// JSON único del hallazgo: es a la vez el formato persistido y
+    /// la exportación JSON. Mantiene identidad y procedencia, omite
+    /// lo no autorizado (`null` por fragmento) y declara que el
+    /// informe es local y no se ha publicado nada. La pantalla, si
+    /// entró, va marcada como contenido autorizado por la persona.
+    pub fn to_json(&self) -> String {
+        let criterio = opt_string_json(&self.criterio);
+        let hechos = match &self.hechos {
+            Some(h) => h.to_json(),
+            None => "null".to_string(),
+        };
+        let hipotesis = match &self.hipotesis {
+            Some(v) => strings_json(v),
+            None => "null".to_string(),
+        };
+        let reproduccion = match &self.reproduccion {
+            Some(v) => strings_json(v),
+            None => "null".to_string(),
+        };
+        let marcas = match &self.marcas {
+            Some(v) => {
+                let parts: Vec<String> = v.iter().map(|m| m.to_json()).collect();
+                format!("[{}]", parts.join(","))
+            }
+            None => "null".to_string(),
+        };
+        let pantalla = match &self.pantalla {
+            Some(lines) => format!(
+                "{{\"autorizado_por_la_persona\":true,\"lineas\":{},\"truncada\":{}}}",
+                strings_json(lines),
+                self.pantalla_truncada
+            ),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"schema\":{},\"id\":{},\"build\":{},\"created_at_ms\":{},\"instance\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"silent\":{},\"mark_ids\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"pantalla_lineas_no_guardadas\":{},\"criterio\":{},\"hechos\":{},\"hipotesis\":{},\"reproduccion\":{},\"marcas\":{},\"pantalla\":{},\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}",
+            json_string(SCHEMA),
+            json_string(&self.id),
+            json_string(&self.build),
+            self.created_at_ms,
+            json_string(&self.instance),
+            json_string(&self.journey),
+            json_string(&self.step_id),
+            json_string(&self.channel),
+            self.silent,
+            u64s_json(&self.mark_ids),
+            fragments_json(&self.authorized_fragments),
+            fragments_json(&self.omitted_fragments),
+            self.pantalla_lineas_no_guardadas,
+            criterio,
+            hechos,
+            hipotesis,
+            reproduccion,
+            marcas,
+            pantalla,
+        )
+    }
+
+    /// Resumen para listados: identidad y metadatos de fragmentos,
+    /// nunca contenido (ni siquiera el autorizado).
+    pub fn summary_json(&self) -> String {
+        format!(
+            "{{\"id\":{},\"build\":{},\"created_at_ms\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"authorized_fragments\":{},\"con_pantalla_autorizada\":{}}}",
+            json_string(&self.id),
+            json_string(&self.build),
+            self.created_at_ms,
+            json_string(&self.journey),
+            json_string(&self.step_id),
+            json_string(&self.channel),
+            fragments_json(&self.authorized_fragments),
+            self.con_pantalla_autorizada(),
+        )
+    }
+
+    /// Informe Markdown del hallazgo guardado: misma identidad y
+    /// procedencia que el JSON, con los fragmentos no autorizados
+    /// declarados como omitidos y la pantalla, solo si fue
+    /// autorizada, bajo un encabezado de contenido autorizado.
+    pub fn to_markdown(&self) -> String {
+        let names = |fs: &[Fragment]| {
+            fs.iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut out = String::new();
+        out.push_str(&format!("# Hallazgo {}\n\n", self.id));
+        out.push_str(&format!("- Build: {}\n", self.build));
+        out.push_str(&format!("- Caso: {}\n", self.journey));
+        out.push_str(&format!("- Paso: {}\n", self.step_id));
+        out.push_str(&format!("- Canal: {}\n", self.channel));
+        out.push_str(&format!("- Creado (ms unix): {}\n", self.created_at_ms));
+        out.push_str(&format!("- Instancia: {}\n", self.instance));
+        if self.mark_ids.is_empty() {
+            out.push_str("- Marcas de evidencia al guardar: ninguna\n");
+        } else {
+            let ids: Vec<String> = self.mark_ids.iter().map(|n| n.to_string()).collect();
+            out.push_str(&format!("- Marcas de evidencia al guardar: {}\n", ids.join(", ")));
+        }
+        out.push_str(&format!("- Fragmentos autorizados: {}\n", names(&self.authorized_fragments)));
+        if self.omitted_fragments.is_empty() {
+            out.push_str("- Fragmentos omitidos: ninguno\n");
+        } else {
+            out.push_str(&format!("- Fragmentos omitidos: {}\n", names(&self.omitted_fragments)));
+        }
+        out.push_str("\n## Criterio\n\n");
+        match &self.criterio {
+            Some(c) => out.push_str(&format!("{c}\n")),
+            None => out.push_str("No autorizado: omitido.\n"),
+        }
+        out.push_str("\n## Hechos registrados\n\n");
+        match &self.hechos {
+            Some(h) => {
+                out.push_str(&format!("- Resultado: {}\n", h.outcome));
+                out.push_str(&format!("- Canal: {}\n", h.channel));
+                match &h.attribution {
+                    Some(a) => out.push_str(&format!("- Atribución: {a}\n")),
+                    None => out.push_str("- Atribución: sin acreditar\n"),
+                }
+                out.push_str(&format!("- Motivo: {}\n", h.reason));
+                out.push_str(&format!("- Evidencia presente: {}\n", h.evidence_present.join(", ")));
+                out.push_str(&format!("- Pistas emitidas: {}\n", h.hints_emitted));
+                out.push_str(&format!("- Acciones emitidas: {}\n", h.actions_emitted));
+                out.push_str(&format!("- Ayuda bloqueada (silencio): {}\n", h.blocked_help_requests));
+            }
+            None => out.push_str("No autorizado: omitido.\n"),
+        }
+        out.push_str("\n## Hipótesis pendientes\n\n");
+        match &self.hipotesis {
+            Some(v) if !v.is_empty() => {
+                for h in v {
+                    out.push_str(&format!("- {h}\n"));
+                }
+            }
+            Some(_) => out.push_str("- Ninguna abierta: el paso acreditó su condición.\n"),
+            None => out.push_str("No autorizado: omitido.\n"),
+        }
+        out.push_str("\n## Reproducción\n\n");
+        match &self.reproduccion {
+            Some(v) => {
+                for (i, s) in v.iter().enumerate() {
+                    out.push_str(&format!("{}. {}\n", i + 1, s));
+                }
+            }
+            None => out.push_str("No autorizado: omitido.\n"),
+        }
+        out.push_str("\n## Marcas de evidencia\n\n");
+        match &self.marcas {
+            Some(v) if !v.is_empty() => {
+                for m in v {
+                    out.push_str(&format!(
+                        "- marca {} (congelada en {} ms): {} hechos, {} descartados, completa: {}\n",
+                        m.mark_id, m.frozen_at_ms, m.fact_count, m.dropped_facts, m.complete
+                    ));
+                }
+            }
+            Some(_) => out.push_str("Sin marcas congeladas al guardar.\n"),
+            None => out.push_str("No autorizado: omitido.\n"),
+        }
+        match &self.pantalla {
+            Some(lines) => {
+                out.push_str("\n## Pantalla (contenido autorizado por la persona)\n\n");
+                out.push_str("La persona autorizó expresamente guardar estas líneas al crear el hallazgo.\n\n```text\n");
+                for line in lines {
+                    out.push_str(&line.replace("```", "'''"));
+                    out.push('\n');
+                }
+                out.push_str("```\n");
+            }
+            None => {
+                out.push_str("\n## Pantalla\n\n");
+                out.push_str(&format!(
+                    "No autorizada: omitida ({} líneas no guardadas).\n",
+                    self.pantalla_lineas_no_guardadas
+                ));
+            }
+        }
+        out.push_str("\n---\nInforme local generado por Begira. No se ha publicado ni se ha abierto ninguna tarea.\n");
+        out
+    }
+
+    /// Reconstruye el hallazgo desde su JSON persistido. Solo se
+    /// acepta el esquema propio ([`SCHEMA`]) con identidad válida;
+    /// cualquier otra cosa es un fichero corrupto, nunca un hallazgo
+    /// parcial en silencio.
+    pub fn from_json(text: &str) -> Result<SavedFinding, FindingError> {
+        let value = parse_json(text).map_err(|_| FindingError::Corrupt)?;
+        let obj = value.as_object().ok_or(FindingError::Corrupt)?;
+        if jstr(obj, "schema").as_deref() != Some(SCHEMA) {
+            return Err(FindingError::Corrupt);
+        }
+        let id = jstr(obj, "id").ok_or(FindingError::Corrupt)?;
+        if !valid_finding_id(&id) {
+            return Err(FindingError::Corrupt);
+        }
+        let authorized = jfragments(obj, "authorized_fragments").ok_or(FindingError::Corrupt)?;
+        let omitted = jfragments(obj, "omitted_fragments").ok_or(FindingError::Corrupt)?;
+        let pantalla_obj = match jget(obj, "pantalla") {
+            Some(Json::Null) | None => None,
+            Some(Json::Obj(p)) => Some((
+                jstrs(p, "lineas").ok_or(FindingError::Corrupt)?,
+                jbool(p, "truncada").unwrap_or(false),
+            )),
+            Some(_) => return Err(FindingError::Corrupt),
+        };
+        let (pantalla, pantalla_truncada) = match pantalla_obj {
+            Some((lines, truncada)) => (Some(lines), truncada),
+            None => (None, false),
+        };
+        Ok(SavedFinding {
+            id,
+            build: jstr(obj, "build").ok_or(FindingError::Corrupt)?,
+            created_at_ms: ju64(obj, "created_at_ms").ok_or(FindingError::Corrupt)?,
+            instance: jstr(obj, "instance").ok_or(FindingError::Corrupt)?,
+            journey: jstr(obj, "journey").ok_or(FindingError::Corrupt)?,
+            step_id: jstr(obj, "step_id").ok_or(FindingError::Corrupt)?,
+            channel: jstr(obj, "channel").ok_or(FindingError::Corrupt)?,
+            silent: jbool(obj, "silent").ok_or(FindingError::Corrupt)?,
+            mark_ids: ju64s(obj, "mark_ids").ok_or(FindingError::Corrupt)?,
+            authorized_fragments: authorized,
+            omitted_fragments: omitted,
+            pantalla_lineas_no_guardadas: ju64(obj, "pantalla_lineas_no_guardadas")
+                .ok_or(FindingError::Corrupt)? as usize,
+            criterio: jopt_str(obj, "criterio")?,
+            hechos: jhechos(obj)?,
+            hipotesis: jopt_strs(obj, "hipotesis")?,
+            reproduccion: jopt_strs(obj, "reproduccion")?,
+            marcas: jmarcas(obj)?,
+            pantalla,
+            pantalla_truncada,
+        })
+    }
+}
+
+// ── Acceso tipado al JSON propio (sin dependencias) ──
+
+fn jget<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn jstr(obj: &[(String, Json)], key: &str) -> Option<String> {
+    match jget(obj, key) {
+        Some(Json::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn jbool(obj: &[(String, Json)], key: &str) -> Option<bool> {
+    match jget(obj, key) {
+        Some(Json::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn jnum_u64(value: &Json) -> Option<u64> {
+    match value {
+        Json::Num(n) if n.fract() == 0.0 && *n >= 0.0 && *n <= u64::MAX as f64 => Some(*n as u64),
+        _ => None,
+    }
+}
+
+fn ju64(obj: &[(String, Json)], key: &str) -> Option<u64> {
+    jget(obj, key).and_then(jnum_u64)
+}
+
+fn ju64s(obj: &[(String, Json)], key: &str) -> Option<Vec<u64>> {
+    match jget(obj, key) {
+        Some(Json::Arr(items)) => items.iter().map(jnum_u64).collect(),
+        _ => None,
+    }
+}
+
+fn jstrs(obj: &[(String, Json)], key: &str) -> Option<Vec<String>> {
+    match jget(obj, key) {
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Str(s) => out.push(s.clone()),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn jfragments(obj: &[(String, Json)], key: &str) -> Option<Vec<Fragment>> {
+    jstrs(obj, key).and_then(|names| {
+        let mut out = Vec::with_capacity(names.len());
+        for name in &names {
+            out.push(Fragment::parse(name)?);
+        }
+        Some(out)
+    })
+}
+
+fn jopt_str(obj: &[(String, Json)], key: &str) -> Result<Option<String>, FindingError> {
+    match jget(obj, key) {
+        Some(Json::Null) | None => Ok(None),
+        Some(Json::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(FindingError::Corrupt),
+    }
+}
+
+fn jopt_strs(obj: &[(String, Json)], key: &str) -> Result<Option<Vec<String>>, FindingError> {
+    match jget(obj, key) {
+        Some(Json::Null) | None => Ok(None),
+        Some(Json::Arr(_)) => jstrs(obj, key).map(Some).ok_or(FindingError::Corrupt),
+        Some(_) => Err(FindingError::Corrupt),
+    }
+}
+
+fn jhechos(obj: &[(String, Json)]) -> Result<Option<FindingFacts>, FindingError> {
+    let corrupt = || FindingError::Corrupt;
+    match jget(obj, "hechos") {
+        Some(Json::Null) | None => Ok(None),
+        Some(Json::Obj(h)) => Ok(Some(FindingFacts {
+            channel: jstr(h, "channel").ok_or_else(corrupt)?,
+            outcome: jstr(h, "outcome").ok_or_else(corrupt)?,
+            attribution: jopt_str(h, "attribution")?,
+            reason: jstr(h, "reason").ok_or_else(corrupt)?,
+            evidence_present: jstrs(h, "evidence_present").ok_or_else(corrupt)?,
+            evidence_satisfied: match jget(h, "evidence_satisfied") {
+                Some(Json::Null) | None => None,
+                Some(Json::Bool(b)) => Some(*b),
+                Some(_) => return Err(FindingError::Corrupt),
+            },
+            hints_emitted_before: match jget(h, "hints_emitted_before") {
+                Some(Json::Null) | None => None,
+                Some(v) => Some(jnum_u64(v).ok_or_else(corrupt)?),
+            },
+            hints_emitted: ju64(h, "hints_emitted").ok_or_else(corrupt)?,
+            actions_emitted: ju64(h, "actions_emitted").ok_or_else(corrupt)?,
+            blocked_help_requests: ju64(h, "blocked_help_requests").ok_or_else(corrupt)?,
+            minimum_evidence_met: jbool(h, "minimum_evidence_met").ok_or_else(corrupt)?,
+        })),
+        Some(_) => Err(FindingError::Corrupt),
+    }
+}
+
+fn jmarcas(obj: &[(String, Json)]) -> Result<Option<Vec<MarkSummary>>, FindingError> {
+    let corrupt = || FindingError::Corrupt;
+    match jget(obj, "marcas") {
+        Some(Json::Null) | None => Ok(None),
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let m = item.as_object().ok_or_else(corrupt)?;
+                out.push(MarkSummary {
+                    mark_id: ju64(m, "mark_id").ok_or_else(corrupt)?,
+                    frozen_at_ms: ju64(m, "frozen_at_ms").ok_or_else(corrupt)?,
+                    fact_count: ju64(m, "fact_count").ok_or_else(corrupt)? as usize,
+                    dropped_facts: ju64(m, "dropped_facts").ok_or_else(corrupt)?,
+                    complete: jbool(m, "complete").ok_or_else(corrupt)?,
+                });
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(FindingError::Corrupt),
+    }
+}
+
+/// Almacén local de hallazgos: un directorio, un fichero
+/// `<identidad>.json` por hallazgo (`0600`, escritura por renombre
+/// desde un temporal del mismo directorio). Sin índice compartido:
+/// borrar un hallazgo toca solo su fichero y no puede alterar a los
+/// demás; listar lee cada fichero por separado y cuenta los que no
+/// se reconocen como corruptos en vez de romper el listado.
+pub struct FindingStore {
+    dir: PathBuf,
+}
+
+impl FindingStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &dir,
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        Self { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path_for(&self, id: &str) -> Result<PathBuf, FindingError> {
+        if !valid_finding_id(id) {
+            return Err(FindingError::InvalidId);
+        }
+        Ok(self.dir.join(format!("{id}.json")))
+    }
+
+    /// Persiste el hallazgo en su propio fichero. La escritura va a
+    /// un temporal del mismo directorio y se renombra: un corte a
+    /// mitad nunca deja un `.json` a medias legible como hallazgo.
+    pub fn save(&self, finding: &SavedFinding) -> Result<(), FindingError> {
+        let path = self.path_for(&finding.id)?;
+        let tmp = self.dir.join(format!("{}.tmp", finding.id));
+        std::fs::write(&tmp, format!("{}\n", finding.to_json()))
+            .map_err(|e| FindingError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| FindingError::Io(e.to_string()))
+    }
+
+    /// Recupera un hallazgo por identidad (tras reiniciar el
+    /// proceso, leyendo su fichero intacto).
+    pub fn get(&self, id: &str) -> Result<SavedFinding, FindingError> {
+        let path = self.path_for(id)?;
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FindingError::NotFound(id.to_string())
+            } else {
+                FindingError::Io(e.to_string())
+            }
+        })?;
+        SavedFinding::from_json(&text)
+    }
+
+    /// Borra solo el hallazgo indicado. `Ok(false)` si no existía:
+    /// borrar dos veces no es un éxito silencioso.
+    pub fn delete(&self, id: &str) -> Result<bool, FindingError> {
+        let path = self.path_for(id)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(FindingError::Io(e.to_string())),
+        }
+    }
+
+    /// Todos los hallazgos del directorio, ordenados por creación e
+    /// identidad, más el conteo de ficheros no reconocidos. Cada
+    /// fichero va por separado: uno corrupto no oculta a los demás.
+    pub fn load_all(&self) -> Result<(Vec<SavedFinding>, usize), FindingError> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) => return Err(FindingError::Io(e.to_string())),
+        };
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| FindingError::Io(e.to_string()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("finding-") && name.ends_with(".json") {
+                names.push(name);
+            }
+        }
+        names.sort();
+        let mut findings = Vec::new();
+        let mut corrupt = 0usize;
+        for name in names {
+            let id = &name[..name.len() - ".json".len()];
+            match self.get(id) {
+                Ok(f) => findings.push(f),
+                Err(_) => corrupt += 1,
+            }
+        }
+        findings.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok((findings, corrupt))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uat::{
+        Attribution, CaseDef, CaseStep, Channel, ChannelReport, EvidenceKind, StepOutcome,
+        UatRecord,
+    };
+
+    const SENTINEL: &str = "BEG025-SENTINEL-9f27c1-no-autorizado";
+    const PROJ_MARKER: &str = "PROJ-CRITERIO-MARKER-41";
+    const PROJ: &str = "/tmp/begira-findings-test/proyecto";
+
+    fn report() -> UatReport {
+        let case = CaseDef {
+            journey: "locate-project".to_string(),
+            objective: format!("Acreditar el recorrido en {PROJ_MARKER}"),
+            channel: Channel::Operator,
+            steps: vec![
+                CaseStep {
+                    id: "confirm-folder",
+                    channel: Channel::Operator,
+                    condition: format!("la pantalla muestra {PROJ}"),
+                },
+                CaseStep {
+                    id: "confirm-manifest",
+                    channel: Channel::Operator,
+                    condition: "la pantalla muestra Cargo.toml".to_string(),
+                },
+            ],
+            min_evidence: vec![EvidenceKind::Screen],
+            silent: false,
+        };
+        UatReport {
+            case,
+            status: "active".to_string(),
+            steps: vec![
+                StepOutcome {
+                    step_id: "confirm-folder",
+                    channel: Channel::Operator,
+                    outcome: OutcomeKind::Failure,
+                    attribution: Some(Attribution::Autonomous),
+                    reason: "screen_contradicts_condition".to_string(),
+                },
+                StepOutcome {
+                    step_id: "confirm-manifest",
+                    channel: Channel::Operator,
+                    outcome: OutcomeKind::NoEvidence,
+                    attribution: None,
+                    reason: "no_evidence".to_string(),
+                },
+            ],
+            records: vec![UatRecord {
+                step_id: "confirm-folder",
+                channel: Channel::Operator,
+                attribution: Attribution::Autonomous,
+                outcome: OutcomeKind::Failure,
+                evidence_present: vec![EvidenceKind::Screen],
+                evidence_satisfied: false,
+                hints_emitted_before: 0,
+            }],
+            preserved_through: None,
+            autonomous_prefix: Vec::new(),
+            by_channel: vec![ChannelReport {
+                channel: Channel::Operator,
+                success: 0,
+                failure: 1,
+                no_evidence: 1,
+                steps: vec!["confirm-folder", "confirm-manifest"],
+            }],
+            hints_emitted: 0,
+            actions_emitted: 0,
+            blocked_help_requests: 0,
+            minimum_evidence_met: false,
+        }
+    }
+
+    fn screen_lines() -> Vec<String> {
+        vec![
+            "salida normal del comando".to_string(),
+            format!("valor de pantalla {SENTINEL}"),
+            String::new(),
+        ]
+    }
+
+    fn marks() -> Vec<MarkSummary> {
+        vec![MarkSummary {
+            mark_id: 7,
+            frozen_at_ms: 123_456,
+            fact_count: 3,
+            dropped_facts: 0,
+            complete: true,
+        }]
+    }
+
+    fn select(fragments: &[Fragment]) -> Vec<Fragment> {
+        fragments.to_vec()
+    }
+
+    #[test]
+    fn preview_shows_step_channel_build_criterion_facts_hypotheses_reproduction() {
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, 1, 3).unwrap();
+        let json = p.to_json();
+        assert!(json.contains("\"step_id\":\"confirm-folder\""), "{json}");
+        assert!(json.contains("\"channel\":\"operator\""), "{json}");
+        assert!(json.contains(&format!("\"build\":\"{BUILD}\"")), "{json}");
+        assert!(json.contains("la pantalla muestra"), "criterio: {json}");
+        assert!(json.contains("\"outcome\":\"failure\""), "hechos: {json}");
+        assert!(json.contains("\"attribution\":\"autonomous\""), "{json}");
+        assert!(
+            json.contains("\"hipotesis_pendientes\":[\"condition_contradicted_unconfirmed\"]"),
+            "{json}"
+        );
+        assert!(json.contains("Recorrer los pasos en orden"), "reproducción: {json}");
+        assert!(json.contains("\"fragmentos_disponibles\""), "{json}");
+        assert!(json.contains("\"contiene_texto_libre\":true"), "solo pantalla: {json}");
+        assert_eq!(p.mark_count, 1);
+        assert_eq!(p.pantalla_lineas, 3);
+        // La previsualización jamás incluye el texto de pantalla.
+        assert!(!json.contains(SENTINEL), "la preview no filtra pantalla: {json}");
+        // Paso desconocido: error declarado.
+        assert_eq!(
+            build_preview(&report(), Some("no-existe"), BUILD, 0, 0).unwrap_err(),
+            PreviewError::UnknownStep
+        );
+        // Sin paso: el primero que no es éxito.
+        let auto = build_preview(&report(), None, BUILD, 0, 0).unwrap();
+        assert_eq!(auto.step_id, "confirm-folder");
+    }
+
+    #[test]
+    fn fragment_list_is_closed_and_empty_selects_nothing() {
+        assert_eq!(
+            parse_fragment_list("hechos,pantalla").unwrap(),
+            vec![Fragment::Hechos, Fragment::Pantalla]
+        );
+        assert_eq!(
+            parse_fragment_list("hechos,hechos").unwrap(),
+            vec![Fragment::Hechos]
+        );
+        assert!(parse_fragment_list("").is_err(), "sin elección = error");
+        assert!(parse_fragment_list("hechos,otra-cosa").is_err());
+        assert!(parse_fragment_list("pantalla ").is_err(), "sin espacios tolerados");
+        let p = build_preview(&report(), None, BUILD, 0, 0).unwrap();
+        assert_eq!(
+            assemble_finding(&p, &[], "inst-1", &marks(), &screen_lines(), 1).unwrap_err(),
+            FindingError::EmptySelection,
+            "guardar sin elección explícita no crea hallazgo"
+        );
+    }
+
+    #[test]
+    fn unauthorized_sentinel_never_reaches_exports_list_or_disk() {
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, 1, 3).unwrap();
+        let auth = select(&[Fragment::Hechos, Fragment::Hipotesis, Fragment::Reproduccion, Fragment::Marcas]);
+        let f = assemble_finding(&p, &auth, "inst-1", &marks(), &screen_lines(), 1_700_000_000_000).unwrap();
+        let json = f.to_json();
+        let md = f.to_markdown();
+        let summary = f.summary_json();
+        for (label, text) in [("json", &json), ("markdown", &md), ("resumen", &summary)] {
+            assert!(!text.contains(SENTINEL), "centinela en {label}: {text}");
+            assert!(!text.contains(PROJ_MARKER), "criterio no autorizado en {label}: {text}");
+        }
+        assert!(json.contains("\"pantalla\":null"), "{json}");
+        assert!(json.contains("\"criterio\":null"), "recorte excluido: {json}");
+        assert!(json.contains("\"publicado\":false"), "{json}");
+        assert!(json.contains("\"tareas_abiertas\":false"), "{json}");
+        assert!(json.contains("\"omitted_fragments\":[\"criterio\",\"pantalla\"]"), "{json}");
+        assert!(json.contains("\"mark_ids\":[7]"), "procedencia: {json}");
+        assert!(md.contains("No autorizado: omitido"), "{md}");
+        assert!(md.contains("No se ha publicado ni se ha abierto ninguna tarea"), "{md}");
+        // El fichero persistido tampoco lo contiene; al recargar
+        // (reinicio del almacén) el recorte sigue excluido.
+        let dir = std::env::temp_dir().join(format!("begira-findings-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let reopened = FindingStore::new(&dir);
+        reopened.save(&f).unwrap();
+        let on_disk = std::fs::read_to_string(dir.join(format!("{}.json", f.id))).unwrap();
+        assert!(!on_disk.contains(SENTINEL), "centinela en disco: {on_disk}");
+        assert!(!on_disk.contains(PROJ_MARKER), "criterio excluido en disco");
+        let loaded = reopened.get(&f.id).unwrap();
+        assert_eq!(loaded, f, "ida y vuelta tras reinicio");
+        assert_eq!(loaded.criterio, None);
+        assert_eq!(loaded.pantalla, None);
+        assert!(loaded.pantalla_lineas_no_guardadas >= 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authorized_pantalla_is_stored_and_marked_as_authorized_content() {
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, 1, 3).unwrap();
+        let auth = select(&[Fragment::Hechos, Fragment::Pantalla, Fragment::Criterio]);
+        let f = assemble_finding(&p, &auth, "inst-1", &marks(), &screen_lines(), 42).unwrap();
+        let json = f.to_json();
+        let md = f.to_markdown();
+        assert!(json.contains(SENTINEL), "autorizado sí entra: {json}");
+        assert!(
+            json.contains("\"autorizado_por_la_persona\":true"),
+            "marcado como autorizado, nunca fuga: {json}"
+        );
+        assert!(md.contains(SENTINEL), "{md}");
+        assert!(md.contains("contenido autorizado por la persona"), "{md}");
+        // Ni aun autorizado aparece en el resumen de listado.
+        assert!(!f.summary_json().contains(SENTINEL));
+        // Recorte acotado: la línea vacía final no se guarda.
+        assert_eq!(f.pantalla.as_ref().unwrap().len(), 2);
+        let loaded = SavedFinding::from_json(&json).unwrap();
+        assert_eq!(loaded, f);
+    }
+
+    #[test]
+    fn delete_one_finding_leaves_the_other_intact() {
+        let dir = std::env::temp_dir().join(format!("begira-findings-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FindingStore::new(&dir);
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, 0, 3).unwrap();
+        let a = assemble_finding(&p, &[Fragment::Hechos], "inst-1", &[], &screen_lines(), 100).unwrap();
+        let b = assemble_finding(&p, &[Fragment::Pantalla], "inst-1", &[], &screen_lines(), 200).unwrap();
+        store.save(&a).unwrap();
+        store.save(&b).unwrap();
+        // Almacén nuevo sobre el mismo directorio = reinicio.
+        let reopened = FindingStore::new(&dir);
+        let (all, corrupt) = reopened.load_all().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(corrupt, 0);
+        assert!(reopened.delete(&a.id).unwrap());
+        assert!(!reopened.delete(&a.id).unwrap(), "segundo borrado no es éxito");
+        assert_eq!(reopened.get(&a.id).unwrap_err().as_str(), "finding_not_found");
+        let intact = reopened.get(&b.id).unwrap();
+        assert_eq!(intact, b, "el otro hallazgo queda intacto");
+        assert!(intact.to_json().contains(SENTINEL), "conserva su pantalla autorizada");
+        // Identidades ajenas al directorio nunca se resuelven como ruta.
+        assert_eq!(reopened.get("../fuera").unwrap_err(), FindingError::InvalidId);
+        assert_eq!(reopened.delete("finding-../x").unwrap_err(), FindingError::InvalidId);
+        // Un fichero corrupto se cuenta y no oculta a los demás.
+        std::fs::write(dir.join("finding-999-1-0.json"), "basura").unwrap();
+        let (all, corrupt) = reopened.load_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(corrupt, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_surface_has_no_network_or_external_processes() {
+        // Demostrable por diseño: el fuente no contiene invocaciones
+        // de red ni de procesos externos (los fragmentos de aguja se
+        // parten para no casar consigo mismos).
+        let src = include_str!("findings.rs");
+        for needle in [
+            ["std::process::", "Command"].concat(),
+            ["Tcp", "Stream"].concat(),
+            ["Udp", "Socket"].concat(),
+            ["back", "log"].concat(),
+        ] {
+            assert!(!src.contains(&needle), "superficie inesperada en findings: {needle}");
+        }
+    }
+}

@@ -45,6 +45,16 @@
 //! `GET /uat/report` separa éxito, fallo y falta de evidencia por
 //! canal. Sin `--pty`, las rutas `/uat*` responden 409 igual.
 //!
+//! Los hallazgos locales (BEG-025, `findings.rs`) viven también
+//! aquí: `GET /findings/preview` previsualiza un paso del informe
+//! UAT sin texto libre, `POST /findings/save` persiste solo los
+//! fragmentos elegidos explícitamente en `--findings-dir` (un
+//! fichero por hallazgo), y `GET /findings`, `/findings/item`,
+//! `/findings/export` y `DELETE /findings/item` recuperan, exportan
+//! (JSON/Markdown, sin publicar nada) y borran sin tocar a los
+//! demás. Esas cuatro últimas no exigen PTY: el almacén local
+//! sobrevive al reinicio del supervisor.
+//!
 //! El turno revocable (BEG-022, `turn.rs`) es el único camino de
 //! escritura de teclas a la PTY: un arriendo único y caducable
 //! ligado a (destino, acción prevista, revisión de pantalla,
@@ -94,15 +104,21 @@ use crate::correlation::{
     IngestOutcome, OperationId,
 };
 use crate::evidence::{
-    render_marks_json, Actor, EvidenceWindow, InstanceId, Source, SystemClock, WindowConfig,
+    render_marks_json, Actor, Clock, EvidenceWindow, InstanceId, Source, SystemClock,
+    WindowConfig,
+};
+use crate::findings::{
+    assemble_finding, build_preview, fragments_json, parse_fragment_list, summarize_marks,
+    FindingError, FindingStore, BUILD,
 };
 use crate::guide::{percent_decode, Guide};
 use crate::notice::{EventKind, NoticeConfig, NoticeEvent, NoticeStore};
 use crate::otlp::{DomainLinkView, TraceStore, MAX_BODY_BYTES};
 use crate::protocol::{
     content_length, parse_cols_rows, parse_id_param, parse_request_head, parse_since,
-    parse_timeout_ms, query_value, render_http_response, render_state_json, Outcome, Request,
-    Route, SessionState, REVOKED_JSON,
+    parse_timeout_ms, query_value, render_http_response, render_http_response_typed,
+    render_state_json, Outcome,
+    Request, Route, SessionState, REVOKED_JSON,
 };
 use crate::pty::PtyHandle;
 use crate::screen::{render_diff_json, render_snapshot_json, Screen};
@@ -144,6 +160,15 @@ enum UatError {
     BadRequest(&'static str),
 }
 
+/// Error de las rutas `/findings*` (BEG-025).
+enum FindingHttpError {
+    NotPty,
+    UatNotStarted,
+    NotFound,
+    BadRequest(&'static str),
+    Store(FindingError),
+}
+
 /// Bytes de replay interno retenidos (salida de la PTY, acotado).
 const REPLAY_CAP: usize = 256 * 1024;
 
@@ -166,6 +191,14 @@ struct Inner {
     /// guía interna y separa éxito/fallo/falta de evidencia por
     /// canal. En memoria, como el resto; sin PTY no hay rutas.
     uat: Mutex<Option<UatRun>>,
+    /// Hallazgos locales persistidos (BEG-025): directorio de datos
+    /// local con un fichero por hallazgo. A diferencia del resto del
+    /// estado, sobrevive al reinicio del supervisor; listar,
+    /// recuperar, exportar y borrar no exigen PTY.
+    findings: FindingStore,
+    /// Procedencia de los hallazgos acuñados por esta sesión: la
+    /// misma instancia que identifica evidencia y turno.
+    instance: String,
     /// Correlador de hechos de dominio (BEG-015): consume hechos de
     /// un productor externo por el mismo socket. En memoria, como
     /// el resto; ningún estado se deriva del reloj.
@@ -1268,6 +1301,177 @@ impl Inner {
         let _ = run.evaluate(&lines, &events, next_cursor);
         Ok(run.report().to_json())
     }
+
+    /// Previsualiza el hallazgo de un paso (BEG-025, AC#1): evalúa
+    /// el recorrido una vez, como el informe, y compone paso, canal,
+    /// build, criterio, hechos, hipótesis pendientes y reproducción.
+    /// Nunca incluye líneas de pantalla: solo su conteo. Sin PTY o
+    /// sin recorrido UAT iniciado: 409 declarado.
+    fn findings_preview(&self, target: &str) -> Result<String, FindingHttpError> {
+        if self.screen.is_none() {
+            return Err(FindingHttpError::NotPty);
+        }
+        let step = query_value(target, "step").map(percent_decode);
+        let report = {
+            let mut slot = self.uat.lock().unwrap();
+            let Some(run) = slot.as_mut() else {
+                return Err(FindingHttpError::UatNotStarted);
+            };
+            let (events, next_cursor) = self.guide_events(run.cursor());
+            let lines = self.guide_lines();
+            let _ = run.evaluate(&lines, &events, next_cursor);
+            run.report()
+        };
+        let mark_count = self.evidence.lock().unwrap().marks().len();
+        let pantalla_lineas = self.guide_lines().len();
+        build_preview(&report, step.as_deref(), BUILD, mark_count, pantalla_lineas)
+            .map(|p| p.to_json())
+            .map_err(|e| FindingHttpError::BadRequest(e.as_str()))
+    }
+
+    /// Guarda un hallazgo local (BEG-025, AC#2): exige la lista
+    /// explícita `fragments=`; sin ella (o vacía/desconocida) no se
+    /// persiste nada. Solo entran los fragmentos elegidos; la
+    /// pantalla, solo si `pantalla` fue elegida. La respuesta resume
+    /// la elección, nunca vuelca contenido guardado.
+    fn findings_save(&self, target: &str) -> Result<String, FindingHttpError> {
+        if self.screen.is_none() {
+            return Err(FindingHttpError::NotPty);
+        }
+        let Some(raw_fragments) = query_value(target, "fragments") else {
+            return Err(FindingHttpError::BadRequest(
+                "explicit_fragment_choice_required",
+            ));
+        };
+        let authorized = parse_fragment_list(&percent_decode(raw_fragments))
+            .map_err(|_| FindingHttpError::BadRequest("invalid_fragments"))?;
+        let step = query_value(target, "step").map(percent_decode);
+        let report = {
+            let mut slot = self.uat.lock().unwrap();
+            let Some(run) = slot.as_mut() else {
+                return Err(FindingHttpError::UatNotStarted);
+            };
+            let (events, next_cursor) = self.guide_events(run.cursor());
+            let lines = self.guide_lines();
+            let _ = run.evaluate(&lines, &events, next_cursor);
+            run.report()
+        };
+        let marks = {
+            let evidence = self.evidence.lock().unwrap();
+            summarize_marks(evidence.marks().into_iter())
+        };
+        let pantalla_lineas = self.guide_lines();
+        let preview = build_preview(
+            &report,
+            step.as_deref(),
+            BUILD,
+            marks.len(),
+            pantalla_lineas.len(),
+        )
+        .map_err(|e| FindingHttpError::BadRequest(e.as_str()))?;
+        let finding = assemble_finding(
+            &preview,
+            &authorized,
+            &self.instance,
+            &marks,
+            &pantalla_lineas,
+            SystemClock.now_ms(),
+        )
+        .map_err(FindingHttpError::Store)?;
+        self.findings.save(&finding).map_err(FindingHttpError::Store)?;
+        let fragment_names: Vec<&str> = finding
+            .authorized_fragments
+            .iter()
+            .map(|f| f.as_str())
+            .collect();
+        self.record_supervisor(
+            "finding_saved",
+            &format!(
+                "fragments={} pantalla_autorizada={}",
+                fragment_names.join(","),
+                finding.con_pantalla_autorizada()
+            ),
+        );
+        Ok(format!(
+            "{{\"saved\":true,\"id\":{},\"build\":{},\"step_id\":{},\"channel\":{},\"created_at_ms\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"pantalla_lineas_no_guardadas\":{}}}",
+            crate::evidence::json_string(&finding.id),
+            crate::evidence::json_string(&finding.build),
+            crate::evidence::json_string(&finding.step_id),
+            crate::evidence::json_string(&finding.channel),
+            finding.created_at_ms,
+            fragments_json(&finding.authorized_fragments),
+            fragments_json(&finding.omitted_fragments),
+            finding.pantalla_lineas_no_guardadas,
+        ))
+    }
+
+    /// Lista los hallazgos locales (resúmenes sin contenido).
+    /// No exige PTY: funciona tras reiniciar el supervisor.
+    fn findings_list(&self) -> Result<String, FindingHttpError> {
+        let (findings, corrupt) = self.findings.load_all().map_err(FindingHttpError::Store)?;
+        let items: Vec<String> = findings.iter().map(|f| f.summary_json()).collect();
+        Ok(format!(
+            "{{\"findings\":[{}],\"count\":{},\"corrupt_files\":{}}}",
+            items.join(","),
+            findings.len(),
+            corrupt
+        ))
+    }
+
+    fn finding_by_id(&self, target: &str) -> Result<crate::findings::SavedFinding, FindingHttpError> {
+        let Some(raw_id) = query_value(target, "id") else {
+            return Err(FindingHttpError::BadRequest("missing_finding_id"));
+        };
+        let id = percent_decode(raw_id);
+        if !crate::findings::valid_finding_id(&id) {
+            return Err(FindingHttpError::BadRequest("invalid_finding_id"));
+        }
+        self.findings.get(&id).map_err(|e| match e {
+            FindingError::NotFound(_) => FindingHttpError::NotFound,
+            other => FindingHttpError::Store(other),
+        })
+    }
+
+    /// Recupera un hallazgo guardado por identidad (sin PTY).
+    fn findings_item(&self, target: &str) -> Result<String, FindingHttpError> {
+        Ok(self.finding_by_id(target)?.to_json())
+    }
+
+    /// Exporta el informe local (JSON o Markdown, BEG-025, AC#3):
+    /// identidad y procedencia, fragmentos no autorizados omitidos,
+    /// y ninguna publicación. Sin PTY: lee el almacén local.
+    fn findings_export(&self, target: &str) -> Result<String, FindingHttpError> {
+        let format = query_value(target, "format").unwrap_or("json");
+        if format != "json" && format != "md" {
+            return Err(FindingHttpError::BadRequest("invalid_format"));
+        }
+        let finding = self.finding_by_id(target)?;
+        if format == "md" {
+            Ok(finding.to_markdown())
+        } else {
+            Ok(finding.to_json())
+        }
+    }
+
+    /// Borra un hallazgo local sin tocar los demás (sin PTY).
+    fn findings_delete(&self, target: &str) -> Result<String, FindingHttpError> {
+        let Some(raw_id) = query_value(target, "id") else {
+            return Err(FindingHttpError::BadRequest("missing_finding_id"));
+        };
+        let id = percent_decode(raw_id);
+        if !crate::findings::valid_finding_id(&id) {
+            return Err(FindingHttpError::BadRequest("invalid_finding_id"));
+        }
+        let deleted = self.findings.delete(&id).map_err(FindingHttpError::Store)?;
+        if !deleted {
+            return Err(FindingHttpError::NotFound);
+        }
+        self.record_supervisor("finding_deleted", "deleted=true");
+        Ok(format!(
+            "{{\"deleted\":true,\"id\":{}}}",
+            crate::evidence::json_string(&id)
+        ))
+    }
 }
 
 /// Decrementa el contador de manejadores activos al salir de ámbito.
@@ -1288,6 +1492,7 @@ pub fn run(
     pty_size: Option<(u16, u16)>,
     notice_config: NoticeConfig,
     obi_config: crate::obi::ObiConfig,
+    findings_dir: &Path,
     cmd: &[String],
 ) -> std::io::Result<i32> {
     if cmd.is_empty() {
@@ -1329,6 +1534,11 @@ pub fn run(
         notice: notice_arc.clone(),
         guide: Mutex::new(None),
         uat: Mutex::new(None),
+        // BEG-025: el almacén local se abre sobre el directorio de
+        // datos fijado al arrancar; los hallazgos guardados por una
+        // ejecución anterior son recuperables desde el primer uso.
+        findings: FindingStore::new(findings_dir.to_path_buf()),
+        instance: instance_id.to_string(),
         correlation: Mutex::new(Correlator::new()),
         // BEG-030: el ámbito OBI declarado al arrancar acota qué
         // mediciones del productor separado se conservan.
@@ -1595,6 +1805,15 @@ fn respond(
     dims: Option<(u16, u16)>,
     body: &[u8],
 ) -> std::io::Result<()> {
+    // La exportación Markdown de hallazgos (BEG-025) es el único
+    // cuerpo que no es JSON en este socket.
+    let content_type = if matches!(req.route(), Some(Route::FindingExport))
+        && query_value(&req.target, "format") == Some("md")
+    {
+        "text/markdown"
+    } else {
+        "application/json"
+    };
     let (status, reason, body) = match req.route() {
         Some(Route::Status) => (200, "OK", render_state_json(inner.snapshot())),
         Some(Route::Wait) => {
@@ -1719,6 +1938,14 @@ fn respond(
         Some(Route::UatStart) => uat_response(inner.uat_start(&req.target)),
         Some(Route::UatHelp) => uat_response(inner.uat_help(&req.target)),
         Some(Route::UatReport) => uat_response(inner.uat_report()),
+        Some(Route::FindingPreview) => finding_response(inner.findings_preview(&req.target)),
+        Some(Route::FindingSave) => finding_response(inner.findings_save(&req.target)),
+        Some(Route::Findings) => finding_response(inner.findings_list()),
+        Some(Route::FindingItem) if req.method == "GET" => {
+            finding_response(inner.findings_item(&req.target))
+        }
+        Some(Route::FindingItem) => finding_response(inner.findings_delete(&req.target)),
+        Some(Route::FindingExport) => finding_response(inner.findings_export(&req.target)),
         Some(Route::Turn) => inner.turn_status(),
         Some(Route::TurnGrant) => inner.turn_grant(&req.target),
         Some(Route::TurnEffect) => inner.turn_effect(&req.target),
@@ -1734,7 +1961,7 @@ fn respond(
         Some(Route::RemoteValidate) => inner.remote_validate(&req.target),
         None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
-    stream.write_all(&render_http_response(status, reason, &body))?;
+    stream.write_all(&render_http_response_typed(status, reason, &body, content_type))?;
     stream.flush()
 }
 
@@ -1767,6 +1994,39 @@ fn guide_response(result: Result<String, GuideError>) -> (u16, &'static str, Str
         Err(GuideError::BadRequest(kind)) => {
             (400, "Bad Request", format!("{{\"error\":\"{kind}\"}}"))
         }
+    }
+}
+
+/// Traduce el resultado de una ruta `/findings*` (BEG-025) a
+/// respuesta HTTP: 409 sin PTY/recorrido, 400 ante elección inválida
+/// o identidad mal formada, 404 si el hallazgo no está en el
+/// almacén local y 500 ante un fallo del directorio de datos.
+fn finding_response(result: Result<String, FindingHttpError>) -> (u16, &'static str, String) {
+    match result {
+        Ok(body) => (200, "OK", body),
+        Err(FindingHttpError::NotPty) => (
+            409,
+            "Conflict",
+            "{\"error\":\"pty_not_enabled\"}".to_string(),
+        ),
+        Err(FindingHttpError::UatNotStarted) => (
+            409,
+            "Conflict",
+            "{\"error\":\"uat_not_started\"}".to_string(),
+        ),
+        Err(FindingHttpError::NotFound) => (
+            404,
+            "Not Found",
+            "{\"error\":\"finding_not_found\"}".to_string(),
+        ),
+        Err(FindingHttpError::BadRequest(kind)) => {
+            (400, "Bad Request", format!("{{\"error\":\"{kind}\"}}"))
+        }
+        Err(FindingHttpError::Store(e)) => (
+            500,
+            "Internal Server Error",
+            format!("{{\"error\":\"{}\"}}", e.as_str()),
+        ),
     }
 }
 
@@ -1836,6 +2096,7 @@ mod tests {
                 None,
                 NoticeConfig::default(),
                 crate::obi::ObiConfig::default(),
+                &std::env::temp_dir().join("begira-test-findings-fast"),
                 &["/bin/true".to_string()],
             )
             .unwrap()

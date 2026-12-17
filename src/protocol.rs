@@ -76,9 +76,20 @@ pub const REVOKED_JSON: &str = "{\"state\":\"revoked\"}";
 
 /// Respuesta HTTP completa para un cuerpo JSON dado.
 pub fn render_http_response(status: u16, reason: &str, body: &str) -> Vec<u8> {
+    render_http_response_typed(status, reason, body, "application/json")
+}
+
+/// Como [`render_http_response`] pero con tipo de contenido dado
+/// (la exportación Markdown de hallazgos, BEG-025).
+pub fn render_http_response_typed(
+    status: u16,
+    reason: &str,
+    body: &str,
+    content_type: &str,
+) -> Vec<u8> {
     format!(
         "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: application/json\r\n\
+         Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\
          \r\n\
@@ -138,6 +149,23 @@ pub enum Route {
     UatHelp,
     /// `GET /uat/report`: informe del recorrido (ver [`Route::Uat`]).
     UatReport,
+    /// Hallazgos locales (BEG-025): `GET /findings/preview?step=ID`
+    /// previsualiza un paso del informe UAT sin contenido libre;
+    /// `POST /findings/save?step=ID&fragments=LISTA` guarda solo los
+    /// fragmentos elegidos explícitamente. Solo PTY, como `/uat*`.
+    FindingPreview,
+    /// `POST /findings/save?...` (ver [`Route::FindingPreview`]).
+    FindingSave,
+    /// `GET /findings`: lista los hallazgos guardados (resúmenes,
+    /// nunca contenido). No exige PTY: sobrevive al reinicio.
+    Findings,
+    /// `GET /findings/item?id=ID` recupera un hallazgo;
+    /// `DELETE /findings/item?id=ID` lo borra sin tocar los demás.
+    /// Sin PTY: el almacén local basta.
+    FindingItem,
+    /// `GET /findings/export?id=ID&format=json|md`: informe local
+    /// del hallazgo (JSON o Markdown). Nunca publica nada.
+    FindingExport,
     /// BEG-015: declaración de capacidades de un productor externo
     /// (`POST /domain/capabilities?instance=...&acceptance=...`).
     DomainCapabilities,
@@ -228,6 +256,11 @@ impl Request {
             "/uat/start" => Some(Route::UatStart),
             "/uat/help" => Some(Route::UatHelp),
             "/uat/report" => Some(Route::UatReport),
+            "/findings/preview" => Some(Route::FindingPreview),
+            "/findings/save" => Some(Route::FindingSave),
+            "/findings" => Some(Route::Findings),
+            "/findings/item" => Some(Route::FindingItem),
+            "/findings/export" => Some(Route::FindingExport),
             "/domain/capabilities" => Some(Route::DomainCapabilities),
             "/domain/facts" => Some(Route::DomainFacts),
             "/domain/operations" => Some(Route::DomainOperations),
@@ -261,7 +294,12 @@ impl Request {
             | Some(Route::RemoteInvites)
             | Some(Route::Uat)
             | Some(Route::UatReport)
+            | Some(Route::FindingPreview)
+            | Some(Route::Findings)
+            | Some(Route::FindingExport)
             | Some(Route::Turn) => self.method == "GET",
+            Some(Route::FindingItem) => self.method == "GET" || self.method == "DELETE",
+            Some(Route::FindingSave) => self.method == "POST",
             Some(Route::RemoteInvite) => self.method == "POST" || self.method == "DELETE",
             Some(Route::RemoteValidate) => self.method == "POST",
             Some(Route::TraceExplain) | Some(Route::ObiStatus) => self.method == "GET",
@@ -651,6 +689,36 @@ mod tests {
         let r = parse_request_head("POST /process HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(r.route(), Some(Route::Process));
         assert!(!r.method_allowed());
+    }
+
+    #[test]
+    fn findings_routes_and_methods() {
+        // BEG-025: preview/save exigen la sesión PTY/UAT; el resto
+        // es almacén local y debe funcionar también tras reiniciar
+        // sin PTY (lo fija el servidor, aquí solo ruta y método).
+        for (method, target, route, allowed) in [
+            ("GET", "/findings/preview?step=confirm-folder", Route::FindingPreview, true),
+            ("POST", "/findings/preview", Route::FindingPreview, false),
+            ("POST", "/findings/save?fragments=hechos", Route::FindingSave, true),
+            ("GET", "/findings/save", Route::FindingSave, false),
+            ("GET", "/findings", Route::Findings, true),
+            ("GET", "/findings/item?id=finding-1-2-3", Route::FindingItem, true),
+            ("DELETE", "/findings/item?id=finding-1-2-3", Route::FindingItem, true),
+            ("POST", "/findings/item?id=finding-1-2-3", Route::FindingItem, false),
+            ("GET", "/findings/export?id=finding-1-2-3&format=md", Route::FindingExport, true),
+        ] {
+            let r = parse_request_head(&format!("{method} {target} HTTP/1.1\r\n\r\n")).unwrap();
+            assert_eq!(r.route(), Some(route), "{method} {target}");
+            assert_eq!(r.method_allowed(), allowed, "{method} {target}");
+        }
+        let resp = String::from_utf8(render_http_response_typed(
+            200,
+            "OK",
+            "# Hallazgo x\n",
+            "text/markdown",
+        ))
+        .unwrap();
+        assert!(resp.contains("Content-Type: text/markdown\r\n"), "{resp}");
     }
 
     #[test]
