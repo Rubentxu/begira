@@ -193,6 +193,21 @@ Todo texto procedente de la aplicación observada (pantalla, salida, evidencia) 
 
 Límites declarados: una instancia de `begira mcp` sirve una única sesión (otro agente/sesión necesita otro proceso); el recorte por presupuesto de pantalla pierde filas declaradamente (en cambios por cursor no pierde ninguno: solo reparte en varias llamadas). El contraste del DoD (handshake, cursor, marca, dos ámbitos, referencia caducada y contenido engañoso) se hizo con un arnés cliente propio por stdio (`tests/mcp_stdio.rs`), porque esta máquina no tiene instalado ningún SDK de cliente MCP; el arnés ejerce el bucle de alambre real contra procesos `serve` y `mcp` reales.
 
+## Motivo de un rechazo desde un servicio autorizado por MCP (BEG-021)
+
+Un servicio autorizado puede aportar el motivo de un rechazo que no aparece en pantalla. `begira mcp-query` actúa como **cliente** MCP (stdio, JSON-RPC 2.0 por líneas, protocolo declarado `2025-06-18`, el mismo que BEG-020) frente a un servidor **externo** elegido y declarado explícitamente por la persona tras `--` —nunca descubierto por escaneo— y lee **un** recurso autorizado (`resources/read`). Begira no se conecta a su propio servidor MCP (BEG-020) ni a ninguna instancia Begira.
+
+```bash
+begira mcp-query --socket $SOCK --server-id srv-a --expect-name scope-svc \
+  --expect-version 1.0 --resource app://rejections/op-9 \
+  --instance inst-1 --object obj-9 --operation op-9 \
+  -- /ruta/al/servidor-externo [argumentos...]
+```
+
+Antes de asociar nada se verifica, en este orden: que el servidor seleccionado no sea ambiguo (dos declaraciones con el mismo id no llegan a conectar), que no sea el propio Begira (identidad esperada `begira`, programa declarado = este binario, o `serverInfo.name == begira` al conectar), que la identidad respondida (`serverInfo`) sea exactamente la esperada, y que el `uri` devuelto y los campos `instance`/`object`/`operation`/`kind` del payload coincidan con lo seleccionado. La respuesta se filtra por una lista cerrada de campos autorizados (`instance`, `object`, `operation`, `kind`, `motive`, `code`); el resto se descarta conservando solo sus nombres en `dropped_fields`. Si todo verifica, el hecho entra en la sesión por la ingesta de dominio de BEG-015 (`POST /domain/facts`: en la ventana queda como `Source::Domain`) y la salida conserva la procedencia completa (servidor, recurso, instancia, objeto, operación y versión de protocolo). Si algo no verifica, el resultado queda **sin asociar** con la evidencia de la discrepancia —y el motivo del servidor equivocado no se filtra al hecho—; si el servidor cae o responde mal, el fallo es un hecho declarado (`associated:false`) y la sesión sigue intacta. Este cliente jamás envía `tools/list`, `tools/call` ni `resources/list`: ningún catálogo ajeno se pide, se federan herramientas ni se publica de forma transitiva (el resultado entra como hecho, no como herramientas propias); el log de métodos del servidor stub en los tests lo acredita.
+
+Límites declarados: la comprobación anti-bucle es por ruta/nombre del programa e identidad declarada, no criptográfica; solo payloads JSON en `contents[0].text` (sin `blob`); el motivo viaja en la salida declarativa del cliente además de entrar el `kind` en la correlación del supervisor (que no almacena textos libres ajenos, como el resto de BEG-015). El contraste del DoD —dos servidores de lectura por stdio con los mismos IDs de objeto y ámbitos distintos, una respuesta malformada, la caída y el intento de autoconexión— se hizo con servidores stub externos en procesos separados (`tests/fixtures/mcp_stub.py`, `tests/mcp_client.rs`).
+
 ## Estado
 
 Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix), la ventana de evidencia en memoria, el consumo en lectura de una sesión de Shoulder ya compartida y compartir solo la pestaña elegida del navegador ya funcionan (con el contraste en Chrome real de esta última pendiente de sesión gráfica); el resto está por construir.
