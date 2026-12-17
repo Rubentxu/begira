@@ -130,6 +130,21 @@ node extension/tests/run-webmcp-chrome.mjs http://127.0.0.1:18010 9225 con-flag 
 node extension/tests/run-webmcp-chrome.mjs http://127.0.0.1:18010 9225 sin-flag    # PASS, ejecuciones==0
 ```
 
+## BEG-009 — Inspección AX y teclado en perfil de QA
+
+Superficie solo de pruebas (no forma parte de la extensión en
+producción: sin `debugger` ni `host_permissions` nuevos):
+`ax-inspect.js` inspecciona el control seleccionado (rol, nombre
+calculado o ausencia declarada, estado y contexto mínimo), emite
+el veredicto de retorno de foco tras un diálogo conservando el
+orden de tabulación observado y ofrece un panel por teclado
+(`aria-activedescendant`) que no roba el foco. Páginas de ensayo
+(modal correcto, modal roto, diálogo sin trampa y panel) y arnés
+CDP en `tests/run-ax-chrome.mjs`, con contraste DOM↔árbol AX en
+Chrome real headless y modo sin AX declarado. Detalle y límites
+(sin lector real, sin locución) en `tests/ax-informe.md`; salida
+PASS/FAIL guardada en `tests/ax-evidencia.txt`.
+
 ## Contraste en Chrome real — PENDIENTE de ejecutar con sesión gráfica
 
 En esta entrega se intentó un smoke headless con el Flatpak

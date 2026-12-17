@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BEG-009 · Modal con retorno roto (no devuelve el foco)</title>
+<style>[hidden]{display:none!important}</style>
+</head>
+<body>
+  <h1>Ensayo BEG-009 — diálogo con retorno roto</h1>
+  <p>Al cerrar, el foco NO vuelve al botón de origen: salta a otro
+     control. El arnés debe declararlo como hallazgo, no como éxito.</p>
+
+  <button id="abrir-roto" type="button">Abrir diálogo roto</button>
+  <button id="btn-destino-roto" type="button">Destino tras cierre roto</button>
+
+  <div id="dlg-roto" role="dialog" aria-modal="true" aria-label="Diálogo roto" hidden>
+    <h2>Diálogo roto</h2>
+    <button id="dlg-roto-accion" type="button">Confirmar</button>
+    <button id="dlg-roto-cerrar" type="button">Cerrar</button>
+  </div>
+
+  <script>
+    window.__begiraAxEnsayo = { ready: true };
+    var dlg = document.getElementById("dlg-roto");
+
+    document.getElementById("abrir-roto").addEventListener("click", function () {
+      dlg.hidden = false;
+      document.getElementById("dlg-roto-accion").focus();
+    });
+
+    document.getElementById("dlg-roto-cerrar").addEventListener("click", function () {
+      dlg.hidden = true;
+      // Retorno roto deliberado: el foco va a otro control.
+      document.getElementById("btn-destino-roto").focus();
+    });
+  </script>
+</body>
+</html>
