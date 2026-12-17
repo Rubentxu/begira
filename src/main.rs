@@ -12,6 +12,8 @@
 
 mod client;
 mod protocol;
+mod pty;
+mod screen;
 mod serve;
 
 use std::path::PathBuf;
@@ -42,6 +44,8 @@ fn main() {
         Some("status") => cmd_client(&args[1..], "GET", "/status"),
         Some("wait") => cmd_client_wait(&args[1..]),
         Some("revoke") => cmd_client(&args[1..], "DELETE", "/revoke"),
+        Some("screen") => cmd_screen(&args[1..]),
+        Some("resize") => cmd_resize(&args[1..]),
         Some(other) => {
             eprintln!("begira: subcomando desconocido: {other} (usa begira help)");
             2
@@ -54,11 +58,13 @@ fn print_help() {
     println!(
         "begira {} — compartir la espera de un comando local (socket Unix, solo lectura)\n\
          \n\
-         begira run [--socket RUTA] [--retain-secs N] -- <comando> [argumentos...]\n\
+         begira run [--socket RUTA] [--retain-secs N] [--pty] [--cols N] [--rows N] -- <comando> [argumentos...]\n\
          \x20   Ejecuta el comando en un supervisor desacoplado, imprime una única\n\
          \x20   instrucción de descubrimiento local y espera su resultado.\n\
          \x20   El primer plano sale con el código del comando (128+señal si muere por señal).\n\
          \x20   Retención del resultado tras terminar: --retain-secs (defecto {DEFAULT_RETAIN_SECS}).\n\
+         \x20   --pty ejecuta el comando en una PTY observada (sin entrada) con vista\n\
+         \x20   en /screen; tamaño: --cols/--rows, la terminal propia o 80x24.\n\
          \n\
          begira status --socket RUTA      Estado actual: running | finished (JSON)\n\
          begira wait   --socket RUTA [--timeout-ms N]\n\
@@ -68,11 +74,18 @@ fn print_help() {
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":N}}\n\
          begira revoke --socket RUTA      Retira el acceso: la referencia caduca y el\n\
          \x20                                 comando sigue ejecutándose.\n\
+         begira screen --socket RUTA [--since N]\n\
+         \x20                                 Pantalla de la PTY (--pty): instantánea JSON o,\n\
+         \x20                                 con --since N, solo filas modificadas desde N\n\
+         \x20                                 (snapshot_required=true si debe pedir una nueva).\n\
+         begira resize --socket RUTA --cols N --rows M\n\
+         \x20                                 Redimensiona la PTY (SIGWINCH) y su modelo.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
          \x20   curl --unix-socket RUTA http://localhost/status\n\
          \x20   curl --unix-socket RUTA http://localhost/wait\n\
          \x20   curl -X DELETE --unix-socket RUTA http://localhost/revoke\n\
+         \x20   curl --unix-socket RUTA http://localhost/screen?since=N\n\
          \n\
          begira serve --socket RUTA [--retain-secs N] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
@@ -85,6 +98,9 @@ struct RunArgs {
     socket: Option<PathBuf>,
     retain_secs: u64,
     timeout_ms: Option<u64>,
+    pty: bool,
+    cols: Option<u16>,
+    rows: Option<u16>,
     cmd: Vec<String>,
 }
 
@@ -93,6 +109,9 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
         socket: None,
         retain_secs: DEFAULT_RETAIN_SECS,
         timeout_ms: None,
+        pty: false,
+        cols: None,
+        rows: None,
         cmd: Vec::new(),
     };
     let mut i = 0;
@@ -125,6 +144,25 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
                     .ok_or_else(|| "--timeout-ms necesita un número".to_string())?;
                 out.timeout_ms = Some(v.parse().map_err(|_| format!("--timeout-ms inválido: {v}"))?);
             }
+            "--pty" => {
+                out.pty = true;
+            }
+            "--cols" | "--rows" => {
+                let flag = args[i].clone();
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} necesita un número"))?;
+                let n: u32 = v.parse().map_err(|_| format!("{flag} inválido: {v}"))?;
+                if !(1..=1000).contains(&n) {
+                    return Err(format!("{flag} fuera de rango 1..=1000: {v}"));
+                }
+                if flag == "--cols" {
+                    out.cols = Some(n as u16);
+                } else {
+                    out.rows = Some(n as u16);
+                }
+            }
             other => {
                 return Err(format!(
                     "argumento no reconocido antes de --: {other}\nuso: begira run [--socket RUTA] [--retain-secs N] -- <comando> [...]"
@@ -136,10 +174,21 @@ fn parse_run_args(args: &[String], allow_timeout: bool) -> Result<RunArgs, Strin
     Ok(out)
 }
 
-/// Extrae `--socket` de los subcomandos cliente (status/wait/revoke).
-fn parse_client_socket(args: &[String]) -> Result<(PathBuf, Option<u64>), String> {
+/// Argumentos de los subcomandos cliente (status/wait/revoke/screen/resize).
+struct ClientArgs {
+    socket: PathBuf,
+    timeout_ms: Option<u64>,
+    since: Option<u64>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+}
+
+fn parse_client_socket(args: &[String]) -> Result<ClientArgs, String> {
     let mut socket: Option<PathBuf> = None;
     let mut timeout_ms: Option<u64> = None;
+    let mut since: Option<u64> = None;
+    let mut cols: Option<u16> = None;
+    let mut rows: Option<u16> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -160,14 +209,66 @@ fn parse_client_socket(args: &[String]) -> Result<(PathBuf, Option<u64>), String
                         .map_err(|_| format!("--timeout-ms inválido: {v}"))?,
                 );
             }
+            "--since" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--since necesita un número".to_string())?;
+                since = Some(v.parse().map_err(|_| format!("--since inválido: {v}"))?);
+            }
+            "--cols" | "--rows" => {
+                let flag = args[i].clone();
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} necesita un número"))?;
+                let n: u32 = v.parse().map_err(|_| format!("{flag} inválido: {v}"))?;
+                if !(1..=1000).contains(&n) {
+                    return Err(format!("{flag} fuera de rango 1..=1000: {v}"));
+                }
+                if flag == "--cols" {
+                    cols = Some(n as u16);
+                } else {
+                    rows = Some(n as u16);
+                }
+            }
             other => return Err(format!("argumento no reconocido: {other}")),
         }
         i += 1;
     }
     match socket {
-        Some(s) => Ok((s, timeout_ms)),
+        Some(socket) => Ok(ClientArgs {
+            socket,
+            timeout_ms,
+            since,
+            cols,
+            rows,
+        }),
         None => Err("falta --socket RUTA (la ruta la imprime `begira run` al iniciar)".to_string()),
     }
+}
+
+/// Tamaño inicial de la PTY: flags explícitos, luego la terminal
+/// propia (stdout), luego `COLUMNS`/`LINES`, y por último 80×24.
+fn resolve_pty_size(cols: Option<u16>, rows: Option<u16>) -> (u16, u16) {
+    fn env_dim(name: &str) -> Option<u16> {
+        std::env::var(name)
+            .ok()?
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=1000).contains(n))
+            .map(|n| n as u16)
+    }
+    let tty = pty::stdout_size();
+    let cols = cols
+        .or_else(|| tty.map(|(c, _)| c.min(1000)))
+        .or_else(|| env_dim("COLUMNS"))
+        .unwrap_or(80);
+    let rows = rows
+        .or_else(|| tty.map(|(_, r)| r.min(1000)))
+        .or_else(|| env_dim("LINES"))
+        .unwrap_or(24);
+    (cols.max(1), rows.max(1))
 }
 
 fn cmd_run(args: &[String]) -> i32 {
@@ -185,6 +286,11 @@ fn cmd_run(args: &[String]) -> i32 {
         return 2;
     }
     let socket = parsed.socket.unwrap_or_else(client::default_socket_path);
+    let pty_size: Option<(u16, u16)> = if parsed.pty {
+        Some(resolve_pty_size(parsed.cols, parsed.rows))
+    } else {
+        None
+    };
 
     // Supervisor desacoplado: sesión propia (sobrevive al cierre de la
     // terminal y a Ctrl-C del primer plano) con stdin nulo. Hereda
@@ -202,7 +308,16 @@ fn cmd_run(args: &[String]) -> i32 {
         .arg("--socket")
         .arg(&socket)
         .arg("--retain-secs")
-        .arg(parsed.retain_secs.to_string())
+        .arg(parsed.retain_secs.to_string());
+    if let Some((cols, rows)) = pty_size {
+        supervisor
+            .arg("--pty")
+            .arg("--cols")
+            .arg(cols.to_string())
+            .arg("--rows")
+            .arg(rows.to_string());
+    }
+    supervisor
         .arg("--")
         .args(&parsed.cmd)
         .stdin(Stdio::null())
@@ -231,15 +346,46 @@ fn cmd_run(args: &[String]) -> i32 {
         std::thread::sleep(Duration::from_millis(25));
     }
 
+    // Con --pty y terminal propia: seguir su tamaño y propagarlo al
+    // supervisor (la PTY y el modelo se redimensionan con SIGWINCH).
+    if let Some(initial) = pty_size {
+        if pty::stdout_size().is_some() {
+            let sock = socket.clone();
+            std::thread::spawn(move || {
+                let mut last = initial;
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Some(now) = pty::stdout_size() {
+                        let now = (now.0.min(1000), now.1.min(1000));
+                        if now != last && now.0 >= 1 && now.1 >= 1 {
+                            last = now;
+                            let target = format!("/resize?cols={}&rows={}", now.0, now.1);
+                            let _ = client::request(&sock, "POST", &target);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     // Única instrucción de descubrimiento local (una línea por stderr).
+    let screen_hint = if pty_size.is_some() {
+        format!(
+            " · pantalla: curl --unix-socket {} http://localhost/screen",
+            socket.display()
+        )
+    } else {
+        String::new()
+    };
     eprintln!(
         "begira listo: vigila este comando sin depender de esta terminal — estado: \
          curl --unix-socket {} http://localhost/status · espera: \
          curl --unix-socket {} http://localhost/wait · revocar acceso: \
-         curl -X DELETE --unix-socket {} http://localhost/revoke",
+         curl -X DELETE --unix-socket {} http://localhost/revoke{}",
         socket.display(),
         socket.display(),
-        socket.display()
+        socket.display(),
+        screen_hint
     );
 
     // Esperar como un cliente más; el supervisor conserva el resultado.
@@ -280,9 +426,18 @@ fn cmd_serve(args: &[String]) -> i32 {
         }
     };
     let socket = parsed.socket.unwrap_or_else(client::default_socket_path);
+    let pty_size: Option<(u16, u16)> = if parsed.pty {
+        Some((
+            parsed.cols.unwrap_or(80).min(1000),
+            parsed.rows.unwrap_or(24).min(1000),
+        ))
+    } else {
+        None
+    };
     match serve::run(
         &socket,
         Duration::from_secs(parsed.retain_secs),
+        pty_size,
         &parsed.cmd,
     ) {
         Ok(code) => code,
@@ -294,8 +449,8 @@ fn cmd_serve(args: &[String]) -> i32 {
 }
 
 fn cmd_client(args: &[String], method: &str, path: &str) -> i32 {
-    let (socket, _) = match parse_client_socket(args) {
-        Ok(v) => v,
+    let socket = match parse_client_socket(args) {
+        Ok(a) => a.socket,
         Err(e) => {
             eprintln!("begira: {e}");
             return 2;
@@ -322,7 +477,7 @@ fn cmd_client(args: &[String], method: &str, path: &str) -> i32 {
 
 fn cmd_client_wait(args: &[String]) -> i32 {
     let (socket, timeout_ms) = match parse_client_socket(args) {
-        Ok(v) => v,
+        Ok(a) => (a.socket, a.timeout_ms),
         Err(e) => {
             eprintln!("begira wait: {e}");
             return 2;
@@ -345,6 +500,72 @@ fn cmd_client_wait(args: &[String]) -> i32 {
             eprintln!(
                 "begira wait: no se pudo contactar el servidor en {}: {e}",
                 socket.display()
+            );
+            1
+        }
+    }
+}
+
+fn cmd_screen(args: &[String]) -> i32 {
+    let parsed = match parse_client_socket(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("begira screen: {e}");
+            return 2;
+        }
+    };
+    let target = match parsed.since {
+        Some(n) => format!("/screen?since={n}"),
+        None => "/screen".to_string(),
+    };
+    match client::request(&parsed.socket, "GET", &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira screen: no se pudo contactar el servidor en {}: {e}",
+                parsed.socket.display()
+            );
+            1
+        }
+    }
+}
+
+fn cmd_resize(args: &[String]) -> i32 {
+    let parsed = match parse_client_socket(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("begira resize: {e}");
+            return 2;
+        }
+    };
+    let (cols, rows) = match (parsed.cols, parsed.rows) {
+        (Some(c), Some(r)) => (c, r),
+        _ => {
+            eprintln!("begira resize: faltan --cols N y --rows M");
+            return 2;
+        }
+    };
+    let target = format!("/resize?cols={cols}&rows={rows}");
+    match client::request(&parsed.socket, "POST", &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira resize: no se pudo contactar el servidor en {}: {e}",
+                parsed.socket.display()
             );
             1
         }
@@ -402,9 +623,23 @@ mod tests {
     #[test]
     fn parse_client_socket_missing_is_error() {
         assert!(parse_client_socket(&[]).is_err());
-        let (s, t) = parse_client_socket(&["--socket".into(), "/tmp/x.sock".into()]).unwrap();
-        assert_eq!(s, PathBuf::from("/tmp/x.sock"));
-        assert_eq!(t, None);
+        let a = parse_client_socket(&["--socket".into(), "/tmp/x.sock".into()]).unwrap();
+        assert_eq!(a.socket, PathBuf::from("/tmp/x.sock"));
+        assert_eq!(a.timeout_ms, None);
+        let a = parse_client_socket(&[
+            "--socket".into(),
+            "/tmp/x.sock".into(),
+            "--since".into(),
+            "7".into(),
+            "--cols".into(),
+            "40".into(),
+            "--rows".into(),
+            "10".into(),
+        ])
+        .unwrap();
+        assert_eq!(a.since, Some(7));
+        assert_eq!(a.cols, Some(40));
+        assert_eq!(a.rows, Some(10));
     }
 
     #[test]

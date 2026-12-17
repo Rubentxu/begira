@@ -51,6 +51,28 @@ curl -X DELETE --unix-socket $SOCK http://localhost/revoke  # retira el acceso
 
 El resultado se conserva tras terminar el comando y distingue éxito, `exit_code` distinto de cero y `signal` de terminación. Revocar des-enlaza el socket (la referencia caduca) sin matar el comando. El primer plano sale con el código del comando (`128+señal` si muere por señal). Sin dependencias externas: solo `std` de Rust.
 
+## Terminal interactiva observada (BEG-002)
+
+Con `--pty`, el comando nace en una PTY elegida por Begira y su pantalla visible se puede consultar sin recorrer el historial:
+
+```bash
+begira run --pty -- sh -c 'make -j4'           # o tu editor/compilación
+curl --unix-socket $SOCK http://localhost/screen          # instantánea JSON
+curl --unix-socket $SOCK "http://localhost/screen?since=N" # solo filas modificadas desde N
+begira screen --socket $SOCK                  # o el subcomando cliente
+begira resize --socket $SOCK --cols 120 --rows 40
+```
+
+La instantánea incluye generación, tamaño, cursor (posición y visibilidad), pantalla alternativa activa y filas de texto. El diff desde una generación responde solo las filas tocadas después; si la base ya no sirve (resize, cambio de pantalla, reseteo o pausa) lo marca con `snapshot_required:true` y entrega la instantánea completa. Al salir de una TUI se restaura la pantalla principal (y el cursor guardado con el modo 1049).
+
+Garantías de la vista:
+
+- **Entradas privadas fuera.** Solo entra la salida de la PTY; la esclava nace sin ECHO y no existe ningún camino para escribir hacia ella desde los clientes. Tampoco se exponen argv ni entorno.
+- **Zona no depurable = pausa.** Cadenas opacas DCS/APC/PM/SOS (p. ej. gráficos kitty/sixel) congelan la proyección y la marcan (`paused:true`, `pause_reason`); se reanuda con un reseteo completo o al salir de la pantalla alternativa. Nunca se inventa texto.
+- **El visor no ejecuta nada.** El modelo consume las secuencias y el JSON devuelve solo texto escapado; la carga de un OSC (p. ej. el portapapeles de OSC 52) nunca entra en la vista.
+
+Sin dependencias externas: PTY vía `/dev/ptmx` + FFI mínimo a libc y un modelo VT propio acotado a ese subconjunto (los atributos SGR no se exponen: la vista es solo texto). Límite del modo PTY: revocar y salir cierra el máster, así que el hijo puede recibir `SIGHUP` al quedarse sin terminal (en modo normal la revocación no toca al comando, como en BEG-001).
+
 ## Estado
 
 Repositorio recién creado (diciembre de 2026). El trabajo está planificado en entregas incrementales, empezando por compartir la ejecución de un comando, observar una terminal interactiva, detectar cuándo termina realmente una operación y guiar pasos verificables. La primera entrega (espera compartida local por socket Unix) ya funciona; el resto está por construir.
