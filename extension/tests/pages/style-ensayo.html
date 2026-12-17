@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="es" class="tema-claro">
+<head>
+<meta charset="utf-8">
+<title>BEG-012 · Inspector de estilos — ensayo</title>
+<style>
+  @font-face {
+    font-family: "BegiraEnsayo";
+    src: local("DejaVu Sans"), local("Liberation Sans"), local("Arial");
+  }
+  :root {
+    --superficie: #ffffff;
+    --texto: #111111;
+    --acento: #0057b8;
+  }
+  .tema-oscuro {
+    --superficie: #16181d;
+    --texto: #f2f2f2;
+    --acento: #7ab3ff;
+  }
+  body { background: var(--superficie); color: var(--texto); font-family: Arial, sans-serif; }
+  .truncado {
+    font-family: "BegiraEnsayo", Arial, sans-serif;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    width: 50vw;
+    border: 1px solid var(--acento);
+    padding: 4px 8px;
+  }
+  /* Desviación real frente a la referencia declarada (20px): */
+  #truncado-defecto { font-size: 13px; font-weight: 400; line-height: 1.2; }
+  /* Sin referencia aplicable: cualquier tamaño es propuesta. */
+  #truncado-propuesta { font-size: 15px; font-weight: 400; line-height: 1.2; }
+  #control-negativo { font-size: 16px; }
+  #truncado-excluido { width: 320px; }
+  #truncado-excluido .texto-truncado {
+    font-family: "BegiraEnsayo", Arial, sans-serif;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    width: 280px; font-size: 14px;
+  }
+</style>
+</head>
+<body>
+  <h1>Ensayo BEG-012 — inspector de estilos</h1>
+  <p>Texto truncado en dos temas, con referencia aplicable en un caso
+     y sin ella en otro. Control negativo sin truncamiento.</p>
+
+  <div class="truncado" id="truncado-defecto"
+       data-component="tarjeta-titulo" data-variant="compacta"
+       data-token-reference="escala-tipografica/titulo=20px"
+       data-expected-font-size="20px">Título muy largo que se trunca con puntos suspensivos porque el texto completo no cabe en la caja disponible y debe recortarse</div>
+
+  <div class="truncado" id="truncado-propuesta"
+       data-component="tarjeta-titulo" data-variant="compacta"
+       data-expected-font-size="20px">Encabezado largo sin referencia aplicable que también se trunca y no debe calificarse como error</div>
+
+  <div id="truncado-excluido" data-component="bloque-mixto">
+    <div class="texto-truncado">Campo excluido dentro de la región junto a un texto truncado</div>
+    <label>Secreto <input id="campo-excluido" type="text" value="VALOR_EXCLUIDO_NO_DEBE_SALIR"></label>
+  </div>
+
+  <p class="truncado" id="control-negativo" style="white-space:normal;text-overflow:clip;overflow:visible">Corto.</p>
+
+  <script>
+    window.__begiraStyleEnsayo = { ready: true };
+  </script>
+</body>
+</html>
