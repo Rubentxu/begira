@@ -35,6 +35,16 @@
 //!   alguno en esta cola: tomar bloquea sobre un `Condvar` hasta
 //!   que haya una entrega disponible o se cierre.
 //!
+//! BEG-047: retirada no es aplicada. `take_next` retira la entrega
+//! de la cola pero esta sigue «en vuelo» hasta que el consumidor
+//! confirma con [`PressureQueue::ack`] que ya alimentó pantalla y
+//! avisos; mientras tanto el vaciado no se declara completo
+//! (`await_drained` espera también el vuelo a cero) y el libro lo
+//! expone como `in_flight`. Confirmar exige reconocer la secuencia:
+//! un `ack` ajeno o repetido no cierra nada. La cota de vuelo es la
+//! del consumidor (una entrega cada vez en el supervisor): acotada
+//! por construcción, sin crecer la retención ni frenar al productor.
+//!
 //! La fuente cableada hoy en el supervisor es `pty` (el flujo de
 //! salida que alimenta pantalla BEG-002 y avisos BEG-003; pausarla
 //! deja de pagar su evaluación sin tocar al hijo). Las demás
@@ -158,6 +168,9 @@ struct Entry {
 
 struct State {
     entries: VecDeque<Entry>,
+    /// Secuencias retiradas por `take_next` y aún no confirmadas
+    /// con `ack` (BEG-047): la barrera entre retirada y aplicación.
+    in_flight: Vec<u64>,
     paused: Vec<SourceKind>,
     closed: bool,
     next_seq: u64,
@@ -195,6 +208,7 @@ impl PressureQueue {
         PressureQueue {
             state: Mutex::new(State {
                 entries: VecDeque::new(),
+                in_flight: Vec::new(),
                 paused: Vec::new(),
                 closed: false,
                 next_seq: 1,
@@ -313,6 +327,10 @@ impl PressureQueue {
                 st.delivered += 1;
                 st.delivered_bytes += entry.payload.len() as u64;
                 st.buffered_bytes -= entry.payload.len();
+                // BEG-047: retirada ≠ aplicada. La entrega queda
+                // en vuelo hasta que el consumidor confirme con
+                // `ack` que ya la aplicó (pantalla y avisos).
+                st.in_flight.push(entry.seq);
                 let delivery = Delivery {
                     seq: entry.seq,
                     source: entry.source,
@@ -339,7 +357,34 @@ impl PressureQueue {
         }
     }
 
-    /// Espera a que la cola se vacíe (todo lo ofrecido ya evaluado)
+    /// Confirma que una entrega retirada ya fue aplicada
+    /// (pantalla y avisos alimentados). Devuelve si la secuencia
+    /// estaba en vuelo: un `ack` ajeno o repetido no cierra nada
+    /// y quien espera al vaciado no se da por satisfecho con él.
+    pub fn ack(&self, seq: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(pos) = st.in_flight.iter().position(|s| *s == seq) else {
+            return false;
+        };
+        st.in_flight.remove(pos);
+        self.cond.notify_all();
+        true
+    }
+
+    /// Si no queda nada por aplicar: ni pendiente en la cola ni
+    /// retirado sin confirmar (BEG-047). Es la condición para
+    /// declarar una vista/marca «actualizada»; con la fuente
+    /// pausada y retenciones vivas devuelve `false` a propósito,
+    /// aunque `await_drained` no haga esperar por la pausa.
+    #[allow(dead_code)]
+    pub fn is_drained(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.entries.is_empty() && st.in_flight.is_empty()
+    }
+
+    /// Espera a que la cola se vacíe (todo lo ofrecido ya evaluado:
+    /// sin pendientes **y** sin entregas retiradas sin aplicar,
+    /// BEG-047)
     /// o a que `stop_source` esté pausado —con la fuente pausada
     /// lo retenido es intencional y quien lee no espera— o venza
     /// el plazo. Devuelve si quedó vacía/pausada a tiempo.
@@ -347,7 +392,9 @@ impl PressureQueue {
         let mut st = self.state.lock().unwrap();
         let deadline = Instant::now() + timeout;
         loop {
-            if st.entries.is_empty() || st.paused.contains(&stop_source) || st.closed {
+            if st.in_flight.is_empty()
+                && (st.entries.is_empty() || st.paused.contains(&stop_source) || st.closed)
+            {
                 return true;
             }
             let now = Instant::now();
@@ -437,6 +484,7 @@ impl PressureQueue {
         let st = self.state.lock().unwrap();
         PressureSnapshot {
             pending: st.entries.len(),
+            in_flight: st.in_flight.len(),
             buffered_bytes: st.buffered_bytes,
             max_pending: MAX_PENDING,
             max_buffered_bytes: MAX_BUFFERED_BYTES,
@@ -467,6 +515,8 @@ impl PressureQueue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PressureSnapshot {
     pub pending: usize,
+    /// Entregas retiradas sin aplicar todavía (BEG-047).
+    pub in_flight: usize,
     pub buffered_bytes: usize,
     pub max_pending: usize,
     pub max_buffered_bytes: usize,
@@ -519,7 +569,7 @@ impl PressureSnapshot {
              \"evaluation\":{{\"total_ms\":{},\"max_ms\":{},\"samples\":{}}},\
              \"tool_calls\":{{\"count\":{},\"total_ms\":{}}},\
              \"model\":{{\"count\":{},\"total_ms\":{},\"note\":\"sin inferencia en el proceso local; solo atribución externa explícita\"}},\
-             \"queue\":{{\"pending\":{},\"buffered_bytes\":{},\"capacity\":{},\"max_buffered_bytes\":{},\"max_pending_seen\":{},\
+             \"queue\":{{\"pending\":{},\"in_flight\":{},\"buffered_bytes\":{},\"capacity\":{},\"max_buffered_bytes\":{},\"max_pending_seen\":{},\
              \"offered\":{},\"offered_bytes\":{},\"coalesced\":{},\"dropped_overflow\":{},\"dropped_bytes\":{},\
              \"delivered\":{},\"delivered_bytes\":{},\"paused_sources\":[{}],\"queued_sources\":[{}]}}}}",
             ms3(self.origin_wait_ns_total),
@@ -533,6 +583,7 @@ impl PressureSnapshot {
             self.model_calls,
             ms3(self.model_ns_total),
             self.pending,
+            self.in_flight,
             self.buffered_bytes,
             self.max_pending,
             self.max_buffered_bytes,
@@ -757,6 +808,75 @@ mod tests {
         assert_eq!(percentile_ms(&v, 95.0), 95.0);
         assert_eq!(percentile_ms(&v, 50.0), 50.0);
         assert_eq!(percentile_ms(&[7.0], 95.0), 7.0);
+    }
+
+    #[test]
+    fn retirada_sin_aplicar_impide_declarar_el_vaciado() {
+        // BEG-047 AC#1: barrera controlada entre retirada y
+        // aplicación — la entrega se toma y se retiene sin
+        // aplicarla (sin temporizadores: el plazo cero decide) —.
+        // La cola ya no se da por vacía ni la vista por actualizada
+        // hasta el `ack` de esa secuencia; un `ack` ajeno o
+        // repetido no cierra nada.
+        let q = queue();
+        q.offer(SourceKind::Pty, "pty-stream", b"hola".to_vec(), Coalesce::Append);
+        let delivery = q.take_next(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(q.pending(), 0, "ya retirada de la cola");
+        assert!(!q.is_drained(), "retirada sin aplicar no es vaciada");
+        assert!(
+            !q.await_drained(Duration::ZERO, SourceKind::Pty),
+            "el vaciado no puede declararse completo"
+        );
+        let held = q.snapshot();
+        assert_eq!(held.in_flight, 1, "en vuelo: {held:?}");
+        assert!(
+            held.to_json().contains("\"in_flight\":1"),
+            "json={}",
+            held.to_json()
+        );
+        assert!(!q.ack(delivery.seq + 99), "ack ajeno no cierra");
+        assert!(!q.await_drained(Duration::ZERO, SourceKind::Pty));
+        assert!(q.ack(delivery.seq), "ack de la secuencia en vuelo");
+        assert!(!q.ack(delivery.seq), "ack repetido no vuelve a cerrar");
+        assert!(q.is_drained());
+        assert!(q.await_drained(Duration::ZERO, SourceKind::Pty));
+        assert_eq!(q.snapshot().in_flight, 0);
+    }
+
+    #[test]
+    fn desbordamiento_queda_contado_y_el_vaciado_es_explicito() {
+        // BEG-047 AC#2/AC#3 en la cola: forzar el desbordamiento
+        // descarta contado sin frenar al productor, la pérdida
+        // queda en dropped_* y nada se declara actualizado hasta
+        // drenar aplicando (take + ack por entrega).
+        let q = queue();
+        for i in 0..MAX_PENDING {
+            q.offer(SourceKind::Domain, &format!("op-{i}"), b"d".to_vec(), Coalesce::Replace);
+        }
+        assert_eq!(
+            q.offer(SourceKind::Domain, "op-extra", b"x".to_vec(), Coalesce::Replace),
+            OfferOutcome::DroppedOverflow,
+            "el productor no se frena: se descarta contado"
+        );
+        let snap = q.snapshot();
+        assert_eq!(snap.pending, MAX_PENDING);
+        assert_eq!(snap.dropped_overflow, 1);
+        assert_eq!(snap.dropped_bytes, 1);
+        assert!(!q.is_drained(), "con pendientes no hay vista actualizada");
+        let mut applied = 0u64;
+        while let Some(d) = q.take_next(Some(Duration::from_secs(2))) {
+            assert!(q.ack(d.seq), "cada retirada se aplica una vez");
+            applied += 1;
+        }
+        assert_eq!(applied, MAX_PENDING as u64);
+        let done = q.snapshot();
+        assert_eq!(done.in_flight, 0);
+        assert!(q.is_drained(), "tras aplicar todo, vaciada: {done:?}");
+        assert_eq!(
+            done.offered_bytes,
+            done.delivered_bytes + done.dropped_bytes,
+            "bytes: ofrecidos = aplicados + perdidos: {done:?}"
+        );
     }
 
     #[test]
