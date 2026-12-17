@@ -1,0 +1,355 @@
+//! Integración BEG-025: informe y persistencia local de hallazgos
+//! contra un `serve --pty` real y, tras reiniciar el supervisor sin
+//! PTY, contra el almacén local solo. El guion hijo imprime en
+//! pantalla un valor centinela que Begira solo puede guardar si la
+//! persona autoriza expresamente el fragmento `pantalla`.
+//!
+//! Contraejemplos ejecutados (DoD): guardado sin elección explícita
+//! = 0 hallazgos; exclusión de fragmentos respetada tras reinicio;
+//! el centinela no autorizado no aparece en preview, listados,
+//! exportaciones ni en el fichero persistido; borrar un hallazgo no
+//! altera a otro ya guardado.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const SENTINEL: &str = "BEG025-SENTINEL-7c31-buscame-en-todas-las-salidas";
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_begira"))
+}
+
+fn wait_socket(socket: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "socket no apareció: {}",
+            socket.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn http(socket: &Path, method: &str, target: &str) -> (u16, String) {
+    let mut s = UnixStream::connect(socket).expect("conectar al socket");
+    s.write_all(
+        format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let status: u16 = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+fn wait_screen_contains(socket: &Path, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = http(socket, "GET", "/screen");
+        assert_eq!(status, 200, "GET /screen -> {status}: {body}");
+        if body.contains(needle) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timeout esperando {needle:?} en pantalla; último: {body}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn extract_id(body: &str) -> String {
+    let marker = "\"id\":\"finding-";
+    let start = body.find(marker).expect("respuesta con id") + marker.len();
+    let rest = &body[start..];
+    let end = rest.find('"').expect("cierre de id");
+    format!("finding-{}", &rest[..end])
+}
+
+fn spawn_serve1(fx_tag: &str, proj: &Path, data: &Path) -> (PathBuf, Child) {
+    let socket = std::env::temp_dir()
+        .join(format!("begira-findings-{fx_tag}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let script =
+        format!("printf 'salida normal\\n'; printf '{SENTINEL}\\n'; sleep 25\n");
+    let serve = Command::new(bin())
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--retain-secs")
+        .arg("30")
+        .arg("--pty")
+        .arg("--cols")
+        .arg("100")
+        .arg("--rows")
+        .arg("24")
+        .arg("--silence-ms")
+        .arg("60000")
+        .arg("--findings-dir")
+        .arg(data)
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(proj)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_socket(&socket);
+    (socket, serve)
+}
+
+fn spawn_serve2(fx_tag: &str, data: &Path) -> (PathBuf, Child) {
+    // Reinicio sin PTY: el almacén local debe bastar para listar,
+    // recuperar, exportar y borrar (la preview seguirá siendo 409).
+    let socket = std::env::temp_dir()
+        .join(format!("begira-findings-r-{fx_tag}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let serve = Command::new(bin())
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--retain-secs")
+        .arg("30")
+        .arg("--findings-dir")
+        .arg(data)
+        .arg("--")
+        .arg("sleep")
+        .arg("25")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_socket(&socket);
+    (socket, serve)
+}
+
+fn kill_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn cli(args: &[&str]) -> (bool, String) {
+    let out = Command::new(bin()).args(args).output().unwrap();
+    (
+        out.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+#[test]
+fn preview_save_restart_delete_and_sentinel_boundaries() {
+    let tag = "journey";
+    let base = std::env::temp_dir().join(format!("begira-findings-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let proj = base.join("proyecto");
+    let data = base.join("datos");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let proj = std::fs::canonicalize(&proj).unwrap();
+    let proj_s = proj.to_string_lossy().into_owned();
+    let (socket, mut serve1) = spawn_serve1(tag, &proj, &data);
+    let build = env!("CARGO_PKG_VERSION");
+
+    // El centinela ya está en pantalla antes de empezar.
+    wait_screen_contains(&socket, SENTINEL);
+
+    // Sin recorrido UAT: preview 409 declarado, nada que guardar.
+    let (status, body) = http(&socket, "GET", "/findings/preview?step=confirm-folder");
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("uat_not_started"), "{body}");
+
+    let (status, body) = http(
+        &socket,
+        "POST",
+        &format!("/uat/start?journey=locate-project&expected_dir={proj_s}&channel=operator&evidence=screen,notice"),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // AC#1: preview con paso, canal, build, criterio, hechos,
+    // hipótesis pendientes y reproducción; sin el centinela.
+    let (status, body) = http(&socket, "GET", "/findings/preview?step=confirm-folder");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"step_id\":\"confirm-folder\""), "{body}");
+    assert!(body.contains("\"channel\":\"operator\""), "{body}");
+    assert!(body.contains(&format!("\"build\":\"{build}\"")), "{body}");
+    assert!(body.contains(&proj_s), "criterio nombra la carpeta: {body}");
+    assert!(body.contains("\"hechos\":{"), "{body}");
+    assert!(body.contains("\"hipotesis_pendientes\":["), "{body}");
+    assert!(body.contains("Recorrer los pasos en orden"), "reproducción: {body}");
+    assert!(!body.contains(SENTINEL), "la preview no filtra pantalla: {body}");
+    // Paso desconocido: 400 declarado.
+    let (status, body) = http(&socket, "GET", "/findings/preview?step=no-existe");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("unknown_step"), "{body}");
+
+    // Guardar sin elección explícita: 400 y cero hallazgos.
+    let (status, body) = http(&socket, "POST", "/findings/save?step=confirm-folder");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("explicit_fragment_choice_required"), "{body}");
+    let (status, body) = http(&socket, "POST", "/findings/save?step=confirm-folder&fragments=otra");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid_fragments"), "{body}");
+    let (status, body) = http(&socket, "GET", "/findings");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"count\":0"), "{body}");
+    assert!(!body.contains(SENTINEL), "{body}");
+
+    // Guardado sin `criterio` ni `pantalla`: el recorte excluido no
+    // entra ni en disco.
+    let (status, body) = http(
+        &socket,
+        "POST",
+        "/findings/save?step=confirm-folder&fragments=hechos,hipotesis,reproduccion,marcas",
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(SENTINEL), "la respuesta no vuelca contenido: {body}");
+    let id1 = extract_id(&body);
+    let file1 = std::fs::read_to_string(data.join(format!("{id1}.json"))).unwrap();
+    assert!(!file1.contains(SENTINEL), "centinela en disco: {file1}");
+    assert!(!file1.contains(&proj_s), "criterio excluido en disco: {file1}");
+    assert!(file1.contains("\"criterio\":null"), "{file1}");
+
+    // Guardado autorizando `pantalla`: el centinela entra marcado
+    // como contenido autorizado, nunca en el resumen de listado.
+    let (status, body) = http(
+        &socket,
+        "POST",
+        "/findings/save?step=confirm-folder&fragments=hechos,pantalla",
+    );
+    assert_eq!(status, 200, "{body}");
+    let id2 = extract_id(&body);
+    assert_ne!(id1, id2);
+    let file2 = std::fs::read_to_string(data.join(format!("{id2}.json"))).unwrap();
+    assert!(file2.contains(SENTINEL), "autorizado sí persiste: {file2}");
+    assert!(file2.contains("\"autorizado_por_la_persona\":true"), "{file2}");
+
+    let (status, body) = http(&socket, "GET", "/findings");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&format!("\"id\":\"{id1}\"")), "{body}");
+    assert!(body.contains(&format!("\"id\":\"{id2}\"")), "{body}");
+    assert!(!body.contains(SENTINEL), "el listado nunca filtra: {body}");
+
+    // Exportaciones del hallazgo autorizado: JSON y Markdown con
+    // identidad/procedencia y marca de contenido autorizado.
+    let (status, body) = http(
+        &socket,
+        "GET",
+        &format!("/findings/export?id={id2}&format=json"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(SENTINEL), "{body}");
+    assert!(body.contains("\"autorizado_por_la_persona\":true"), "{body}");
+    assert!(body.contains("\"publicado\":false"), "{body}");
+    assert!(body.contains(&format!("\"build\":\"{build}\"")), "{body}");
+    let (status, md) = http(
+        &socket,
+        "GET",
+        &format!("/findings/export?id={id2}&format=md"),
+    );
+    assert_eq!(status, 200, "{md}");
+    assert!(md.contains(SENTINEL), "{md}");
+    assert!(md.contains("contenido autorizado por la persona"), "{md}");
+    assert!(md.contains("No se ha publicado ni se ha abierto ninguna tarea"), "{md}");
+
+    // Exportaciones del hallazgo sin pantalla: sin centinela y con
+    // la omisión declarada, en JSON y en Markdown.
+    let (status, body) = http(
+        &socket,
+        "GET",
+        &format!("/findings/export?id={id1}&format=json"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(SENTINEL), "{body}");
+    assert!(body.contains("\"pantalla\":null"), "{body}");
+    let (status, md) = http(
+        &socket,
+        "GET",
+        &format!("/findings/export?id={id1}&format=md"),
+    );
+    assert_eq!(status, 200, "{md}");
+    assert!(!md.contains(SENTINEL), "{md}");
+    assert!(md.contains("omitido"), "{md}");
+
+    // CLI: save sin --fragments no envía nada (salida de uso 2);
+    // list/show reflejan lo mismo que las rutas.
+    let sock_s = socket.to_string_lossy().into_owned();
+    let (ok, text) = cli(&["finding", "--socket", &sock_s, "save", "--step", "confirm-folder"]);
+    assert!(!ok, "save sin elección debe fallar: {text}");
+    assert!(text.contains("--fragments"), "{text}");
+    let (ok, text) = cli(&["finding", "--socket", &sock_s, "list"]);
+    assert!(ok, "{text}");
+    assert!(text.contains(&id1) && text.contains(&id2), "{text}");
+    assert!(!text.contains(SENTINEL), "{text}");
+    let (ok, text) = cli(&[
+        "finding", "--socket", &sock_s, "show", "--id", &id1, "--format", "md",
+    ]);
+    assert!(ok, "{text}");
+    assert!(!text.contains(SENTINEL), "{text}");
+    assert!(text.contains("omitido"), "{text}");
+
+    let _ = http(&socket, "DELETE", "/revoke");
+    kill_child(&mut serve1);
+    let _ = std::fs::remove_file(&socket);
+
+    // Reinicio sin PTY sobre el mismo directorio de datos: todo lo
+    // guardado sigue recuperable y borrable; la preview no (409).
+    let (socket2, mut serve2) = spawn_serve2(tag, &data);
+    let (status, body) = http(&socket2, "GET", "/findings/preview?step=confirm-folder");
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("pty_not_enabled"), "{body}");
+
+    let (status, body) = http(&socket2, "GET", "/findings");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&format!("\"id\":\"{id1}\"")), "recuperado tras reinicio: {body}");
+    assert!(body.contains(&format!("\"id\":\"{id2}\"")), "{body}");
+    assert!(!body.contains(SENTINEL), "{body}");
+
+    let (status, body) = http(
+        &socket2,
+        "GET",
+        &format!("/findings/item?id={id1}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(SENTINEL), "exclusión respetada tras reinicio: {body}");
+    assert!(!body.contains(&proj_s), "criterio excluido tras reinicio: {body}");
+    assert!(body.contains("\"created_at_ms\":"), "procedencia: {body}");
+    assert!(body.contains("\"mark_ids\":"), "{body}");
+    assert!(body.contains("\"instance\":"), "{body}");
+
+    // Borrado selectivo: el otro hallazgo queda intacto.
+    let (status, body) = http(&socket2, "DELETE", &format!("/findings/item?id={id1}"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"deleted\":true"), "{body}");
+    let (status, body) = http(&socket2, "GET", &format!("/findings/item?id={id1}"));
+    assert_eq!(status, 404, "{body}");
+    assert!(body.contains("finding_not_found"), "{body}");
+    assert!(!data.join(format!("{id1}.json")).exists(), "su fichero desaparece");
+    let (status, body) = http(&socket2, "GET", &format!("/findings/item?id={id2}"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(SENTINEL), "el otro, intacto con su autorizado: {body}");
+    assert!(data.join(format!("{id2}.json")).exists());
+
+    let sock2_s = socket2.to_string_lossy().into_owned();
+    let (ok, text) = cli(&["finding", "--socket", &sock2_s, "list"]);
+    assert!(ok, "{text}");
+    assert!(text.contains(&id2) && !text.contains(&id1), "{text}");
+
+    kill_child(&mut serve2);
+    let _ = std::fs::remove_file(&socket2);
+    let _ = std::fs::remove_dir_all(&base);
+}
