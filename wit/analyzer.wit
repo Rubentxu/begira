@@ -1,0 +1,58 @@
+// Contrato del analizador WASM de Begira (BEG-033), versión 1 = paquete
+// `@0.1.0`. El anfitrión valida ESTA versión antes de entregar datos: un
+// componente que declara otra versión es rechazado sin ejecutar su
+// lógica de análisis (AC#1).
+//
+// SUSTITUCIÓN DECLARADA DE ESTA ENTREGA: las reglas de prueba circulan
+// como módulos core wasm32-unknown-unknown con una ABI equivalente
+// documentada en `src/wasmrules.rs` (handshake `begira_contract_version`,
+// lote filtrado en memoria, hallazgos tipados empaquetados), no como
+// componentes wasmtime. El límite de la sustitución es la superficie:
+// sin modelo de componentes no hay downgrading/validación WIT en tiempo
+// de enlace; la denegación de importaciones se impone inspeccionando
+// los imports del módulo (superficie vacía: nada enlazado, sin WASI).
+// Límites de CPU/tiempo/memoria/respuesta son wasmtime reales en ambos
+// casos. Este fichero WIT es la forma normativa a la que migrar cuando
+// se adopte el modelo de componentes.
+
+package begira:analyzer@0.1.0;
+
+interface types {
+    /// Muestra permitida de la ÚNICA sesión del lote (filtrada por el
+    /// anfitrión; jamás mezcla datos de otra sesión, AC#3).
+    record operation-sample {
+        operation: string,
+        duration-ms: u64,
+        failed: bool,
+    }
+
+    /// Vocabulario cerrado de códigos de hallazgo: nada de texto libre
+    /// no validado más allá de este contrato (AC#1).
+    enum finding-code {
+        slow-operation,
+        failed-operation,
+    }
+
+    /// Único tipo de salida: hallazgos tipados.
+    record finding {
+        code: finding-code,
+        operation: string,
+        duration-ms: u64,
+    }
+}
+
+interface rules {
+    use types.{operation-sample, finding};
+
+    /// Versión del contrato que el componente declara. Debe igualar la
+    /// soportada por el anfitrión (1); si no, rechazo sin ejecución.
+    contract-version: func() -> u32;
+
+    /// Recibe SOLO el lote filtrado de una sesión y devuelve SOLO
+    /// hallazgos tipados acotados por los límites del anfitrión.
+    analyze: func(batch: list<operation-sample>) -> list<finding>;
+}
+
+world analyzer {
+    export rules;
+}
