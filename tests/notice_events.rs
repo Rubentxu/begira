@@ -175,6 +175,50 @@ fn marks_silent_and_failed_paired_certain() {
 }
 
 #[test]
+fn marks_slow_command_late_d_links_after_silence_window() {
+    // BEG-046: C, salida inmediata, silencio más largo que el umbral
+    // (300 ms) y D;7 tardío. El silencio no debe robar el cierre:
+    // un solo fin cierto, enlazado con el comienzo, sin duplicar
+    // al releer desde el cursor devuelto.
+    let socket = test_socket("marks-slow");
+    let script = format!(
+        "printf '{}{}salida\\r\\n'; sleep 1.2; printf '{}'; sleep 3",
+        osc("C"),
+        "",
+        osc("D;7")
+    );
+    let mut serve = spawn_serve_pty(&socket, &script, &["--silence-ms", "300"]);
+    wait_socket(&socket);
+    let body = wait_events_contains(&socket, "\"code\":7");
+    assert_eq!(
+        body.matches("command_finished").count(),
+        1,
+        "exactamente un cierre: {body}"
+    );
+    assert!(
+        body.contains(
+            "\"seq\":2,\"kind\":\"command_finished\",\"command_id\":1,\"started_seq\":1,\
+             \"certainty\":\"certain\",\"origin\":\"osc133_d\",\"code\":7"
+        ),
+        "el D tardío enlaza con su C: {body}"
+    );
+    assert!(
+        !body.contains("\"indication\""),
+        "el silencio no emitió indicio contra la marca: {body}"
+    );
+    let cursor = json_u64(&body, "next_cursor");
+    assert_eq!(cursor, 2, "{body}");
+    let (status, again) = http(
+        &socket,
+        "GET",
+        &format!("/events?since={cursor}&timeout_ms=150"),
+    );
+    assert_eq!(status, 200, "{again}");
+    assert!(again.contains("\"events\":[]"), "sin duplicado: {again}");
+    cleanup(&socket, &mut serve);
+}
+
+#[test]
 fn no_marks_failed_command_prompt_indicia_never_success() {
     let socket = test_socket("nomarks-failed");
     let script = "printf '$ '; printf 'fallo\\r\\n'; printf '$ '; sleep 3";
