@@ -44,6 +44,15 @@
 //! hechos de control (concesión, efecto incierto, reconciliación,
 //! devolución) entran en la ventana de evidencia (BEG-005) solo
 //! como metadatos; las teclas en sí nunca se registran.
+//!
+//! La observación del proceso hijo (BEG-028, `process.rs`) vive
+//! también aquí: al lanzar al hijo se captura su identidad
+//! `(pid, arranque, ámbito cgroup)` y `GET /process` la revalida
+//! bajo demanda, declarando salida o reutilización del PID sin
+//! seguir al ocupante nuevo, junto a la presión PSI de su grupo
+//! (nunca atribuida a la orden). Sin permisos o sin PSI degrada
+//! al estado básico de la sesión; no se lee cmdline ni entorno
+//! de ningún proceso, esté o no en PTY.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -122,6 +131,10 @@ struct Inner {
     /// teclas a la PTY. Su destino es la instancia de evidencia de
     /// esta sesión; en memoria, como el resto.
     turn: Mutex<TurnManager>,
+    /// Vigía del proceso hijo (BEG-028): identidad `(pid,
+    /// arranque, ámbito)` capturada al lanzar y línea base de
+    /// presión. `None` solo hasta la captura tras el lanzamiento.
+    process: Mutex<Option<crate::process::ProcessWatch>>,
 }
 
 impl Inner {
@@ -705,6 +718,19 @@ impl Inner {
         }
     }
 
+    /// `GET /process` (BEG-028): estado básico de la sesión más
+    /// la observación bajo demanda del hijo. Siempre 200: lo que
+    /// no sea legible se declara dentro del JSON (instancia
+    /// `unknown` o presión no disponible), nunca se inventa.
+    fn process_observe_json(&self) -> String {
+        let state = self.snapshot();
+        let guard = self.process.lock().unwrap();
+        match guard.as_ref() {
+            Some(watch) => watch.observe().to_json(state),
+            None => crate::process::unavailable_json(state),
+        }
+    }
+
     fn is_revoked(&self) -> bool {
         self.state.lock().unwrap().revoked
     }
@@ -923,6 +949,7 @@ pub fn run(
         // El destino del turno es esta sesión (BEG-022): la misma
         // instancia que identifica sus hechos de evidencia.
         turn: Mutex::new(TurnManager::new(instance_id.to_string())),
+        process: Mutex::new(None),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -958,6 +985,11 @@ pub fn run(
             std::thread::sleep(Duration::from_millis(50));
             tick_inner.notice_tick();
         });
+        // Identidad del hijo (BEG-028) antes de que el hilo de
+        // espera pueda reaparlo: `(pid, arranque, ámbito)`.
+        let child_pid = handle.pid();
+        *inner.process.lock().unwrap() =
+            Some(crate::process::ProcessWatch::system(child_pid as u32));
         let handle_arc = Arc::new(handle);
         *inner.pty.lock().unwrap() = Some(Arc::clone(&handle_arc));
         let waiter_inner = Arc::clone(&inner);
@@ -973,6 +1005,9 @@ pub fn run(
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()?;
+        // Identidad del hijo (BEG-028) nada más lanzarlo, antes
+        // de entregarlo al hilo que lo espera y reapa.
+        *inner.process.lock().unwrap() = Some(crate::process::ProcessWatch::system(child.id()));
         let waiter_inner = Arc::clone(&inner);
         std::thread::spawn(move || {
             let outcome = match child.wait() {
@@ -1251,6 +1286,7 @@ fn respond(
         Some(Route::TurnReconcile) => inner.turn_reconcile(&req.target),
         Some(Route::TurnReturn) => inner.turn_return(&req.target),
         Some(Route::TurnRevoke) => inner.turn_revoke(&req.target),
+        Some(Route::Process) => (200, "OK", inner.process_observe_json()),
         None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
     stream.write_all(&render_http_response(status, reason, &body))?;

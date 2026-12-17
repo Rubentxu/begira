@@ -1,0 +1,913 @@
+//! Observación del proceso hijo de la sesión y de la presión de
+//! su grupo (BEG-028): explicar una espera local sin inspeccionar
+//! proyectos vecinos.
+//!
+//! Modelo de identidad: la instancia observada es
+//! `(pid, tiempo de arranque, ámbito/cgroup)`, nunca el PID solo.
+//! El tiempo de arranque es el campo 22 de `/proc/<pid>/stat`
+//! (ticks desde el arranque del sistema) y el ámbito es la ruta
+//! cgroup v2 unificada de `/proc/<pid>/cgroup` (`0::/ruta`). Si
+//! al observar de nuevo el arranque no coincide, la instancia
+//! anterior terminó y el PID fue reutilizado: se declara
+//! `replaced`/`pid_reused` y **no** se sigue al ocupante nuevo.
+//! Si el arranque coincide, es la misma instancia aunque haya
+//! cambiado de ámbito (`scope_changed` declarado; la presión se
+//! lee entonces del ámbito actual, donde la instancia está).
+//!
+//! Ámbito de observación: solo el hijo que el propio supervisor
+//! de esta sesión lanzó. No se escanea `/proc` ni se inspecciona
+//! ningún proceso ajeno: el pid observado lo fija `serve` al
+//! lanzar al hijo y no se acepta ningún pid externo por la API.
+//!
+//! Presión (AC#2): PSI de cgroup v2
+//! (`<raíz>/<ámbito>/cpu.pressure`, `memory.pressure`,
+//! `io.pressure`) cuando el ámbito existe y los ficheros son
+//! legibles. Se presenta siempre como presión **del grupo**
+//! (`cgroup_v2:<ámbito>`, campo `attribution` explícito), jamás
+//! atribuida automáticamente a la orden observada: que el grupo
+//! tenga presión no dice qué proceso la causa. Junto a cada
+//! recurso viaja el incremento de `total` desde la primera
+//! observación de la sesión, para leer los cambios.
+//!
+//! Degradación (AC#3): sin permisos para leer `/proc` o sin PSI
+//! legible se conserva el estado básico de la sesión
+//! (`running`/`finished` con su resultado) y la presión o la
+//! instancia se declaran no disponibles con su motivo cerrado.
+//! En ningún caso se leen `cmdline`, `environ`, `cwd` ni `exe`
+//! de proceso alguno (ni siquiera del propio hijo más allá del
+//! pid, el arranque y el ámbito que la sesión ya conoce).
+//!
+//! Adaptador sin privilegios: solo lecturas permitidas a nuestro
+//! usuario (`/proc` propio + PSI legible). Si algo exigiera
+//! privilegios, se declara no disponible; nunca se eleva nada.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::protocol::{Outcome, SessionState};
+
+/// Raíz `/proc` del sistema (producción).
+pub const PROC_ROOT: &str = "/proc";
+/// Raíz cgroup v2 del sistema (producción).
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// Identidad capturada de la instancia observada al lanzarla:
+/// `(pid, arranque, ámbito)`. `start_ticks`/`scope` son `None`
+/// cuando no pudieron leerse en el instante de la captura (p.
+/// ej. un hijo que terminó al instante); la observación lo
+/// degrada declarando `unknown` en vez de inventar una identidad.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_ticks: Option<u64>,
+    pub scope: Option<String>,
+}
+
+/// Cómo terminó la instancia observada respecto a la capturada.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceLiveness {
+    /// El arranque coincide: sigue viva la misma instancia.
+    Alive,
+    /// `/proc/<pid>` ya no existe: la instancia terminó.
+    Finished,
+    /// El pid existe con otro arranque: reutilización del PID;
+    /// la instancia anterior terminó y no se sigue a la nueva.
+    Replaced,
+    /// No se pudo verificar (sin arranque capturado o sin permiso).
+    Unknown,
+}
+
+impl InstanceLiveness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InstanceLiveness::Alive => "alive",
+            InstanceLiveness::Finished => "finished",
+            InstanceLiveness::Replaced => "replaced",
+            InstanceLiveness::Unknown => "unknown",
+        }
+    }
+}
+
+/// Una línea `some`/`full` de un fichero PSI ya parseada.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PsiLine {
+    pub avg10: f64,
+    pub avg60: f64,
+    pub avg300: f64,
+    pub total_us: u64,
+}
+
+/// Presión de un recurso (cpu/memoria/io) del grupo observado.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResourcePressure {
+    pub some: PsiLine,
+    pub full: PsiLine,
+}
+
+/// Instantánea PSI completa del ámbito elegido.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PressureSnapshot {
+    /// Ámbito cgroup v2 del que se leyó (p. ej. `/user.slice/...`).
+    pub scope: String,
+    pub cpu: ResourcePressure,
+    pub memory: ResourcePressure,
+    pub io: ResourcePressure,
+}
+
+/// Resultado de intentar leer la presión del grupo.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PressureOutcome {
+    Available(PressureSnapshot),
+    /// Motivo cerrado: `psi_missing` (no existe el fichero PSI),
+    /// `psi_unreadable` (sin permiso u otro error de lectura),
+    /// `psi_parse_error` (contenido no interpretable) o
+    /// `scope_unavailable` (se desconoce el ámbito del proceso).
+    Unavailable {
+        reason: &'static str,
+        scope: Option<String>,
+    },
+}
+
+/// Incrementos de `total` por línea PSI desde la primera
+/// observación de la sesión (la línea base); ceros en la primera.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PressureDeltas {
+    pub cpu_some_us: u64,
+    pub cpu_full_us: u64,
+    pub memory_some_us: u64,
+    pub memory_full_us: u64,
+    pub io_some_us: u64,
+    pub io_full_us: u64,
+}
+
+/// Una observación completa en un instante: identidad, veredicto
+/// de instancia y presión del grupo (con sus incrementos).
+#[derive(Clone, Debug)]
+pub struct Observation {
+    pub identity: ProcessIdentity,
+    pub current_scope: Option<String>,
+    pub scope_changed: bool,
+    pub liveness: InstanceLiveness,
+    /// Detalle cerrado: `same_instance`, `exited`, `pid_reused`,
+    /// `start_unavailable` o `proc_unreadable`.
+    pub detail: &'static str,
+    pub pid_reused: bool,
+    pub pressure: PressureOutcome,
+    pub deltas: Option<PressureDeltas>,
+}
+
+/// Vigía de la instancia de un hijo de esta sesión: conserva la
+/// identidad capturada al lanzar y la línea base de presión de
+/// la primera observación para expresar los cambios. Las raíces
+/// `/proc` y cgroup son inyectables para pruebas deterministas
+/// con árboles falsos; en producción son las del sistema.
+pub struct ProcessWatch {
+    proc_root: PathBuf,
+    cgroup_root: PathBuf,
+    identity: ProcessIdentity,
+    baseline: Mutex<Option<[u64; 6]>>,
+}
+
+impl ProcessWatch {
+    /// Captura la identidad del `pid` recién lanzado leyendo el
+    /// sistema real. Nunca lee cmdline/environ/rutas.
+    pub fn system(pid: u32) -> Self {
+        Self::with_roots(Path::new(PROC_ROOT), Path::new(CGROUP_ROOT), pid)
+    }
+
+    /// Como [`ProcessWatch::system`] con raíces inyectables.
+    pub fn with_roots(proc_root: &Path, cgroup_root: &Path, pid: u32) -> Self {
+        let identity = ProcessIdentity {
+            pid,
+            start_ticks: read_start_ticks(proc_root, pid).ok(),
+            scope: read_scope(proc_root, pid),
+        };
+        Self {
+            proc_root: proc_root.to_path_buf(),
+            cgroup_root: cgroup_root.to_path_buf(),
+            identity,
+            baseline: Mutex::new(None),
+        }
+    }
+
+    // Lo ejercitan las pruebas del módulo; `serve` solo observa.
+    #[allow(dead_code)]
+    pub fn identity(&self) -> &ProcessIdentity {
+        &self.identity
+    }
+
+    /// Observa la instancia ahora mismo y la presión de su grupo.
+    /// Cada llamada relee `/proc` y el PSI: es una consulta bajo
+    /// demanda, sin hilo ni muestreo en segundo plano.
+    pub fn observe(&self) -> Observation {
+        let pid = self.identity.pid;
+        let current_start = read_start_ticks(&self.proc_root, pid);
+        let current_scope = read_scope(&self.proc_root, pid);
+        let (liveness, detail, pid_reused) = match current_start {
+            Ok(now) => match self.identity.start_ticks {
+                Some(captured) if now == captured => {
+                    (InstanceLiveness::Alive, "same_instance", false)
+                }
+                Some(_) => (InstanceLiveness::Replaced, "pid_reused", true),
+                None => (InstanceLiveness::Unknown, "start_unavailable", false),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                (InstanceLiveness::Finished, "exited", false)
+            }
+            Err(_) => (InstanceLiveness::Unknown, "proc_unreadable", false),
+        };
+        let scope_changed = matches!(
+            (&self.identity.scope, &current_scope),
+            (Some(a), Some(b)) if a != b
+        );
+        // Del grupo de la instancia observada, nunca del ocupante
+        // nuevo tras una reutilización: si sigue viva se lee su
+        // ámbito actual; si terminó o fue sustituida, el capturado.
+        let pressure_scope = if liveness == InstanceLiveness::Alive {
+            current_scope
+                .clone()
+                .or_else(|| self.identity.scope.clone())
+        } else {
+            self.identity
+                .scope
+                .clone()
+                .or_else(|| current_scope.clone())
+        };
+        let (pressure, deltas) = match pressure_scope {
+            None => (
+                PressureOutcome::Unavailable {
+                    reason: "scope_unavailable",
+                    scope: None,
+                },
+                None,
+            ),
+            Some(scope) => match read_pressure(&self.cgroup_root, &scope) {
+                Ok(snapshot) => {
+                    let deltas = self.update_deltas(&snapshot);
+                    (PressureOutcome::Available(snapshot), Some(deltas))
+                }
+                Err(reason) => (
+                    PressureOutcome::Unavailable {
+                        reason,
+                        scope: Some(scope),
+                    },
+                    None,
+                ),
+            },
+        };
+        Observation {
+            identity: self.identity.clone(),
+            current_scope,
+            scope_changed,
+            liveness,
+            detail,
+            pid_reused,
+            pressure,
+            deltas,
+        }
+    }
+
+    fn update_deltas(&self, snapshot: &PressureSnapshot) -> PressureDeltas {
+        let totals = [
+            snapshot.cpu.some.total_us,
+            snapshot.cpu.full.total_us,
+            snapshot.memory.some.total_us,
+            snapshot.memory.full.total_us,
+            snapshot.io.some.total_us,
+            snapshot.io.full.total_us,
+        ];
+        let mut baseline = self.baseline.lock().unwrap();
+        let base = match *baseline {
+            None => {
+                *baseline = Some(totals);
+                totals
+            }
+            Some(b) => {
+                if totals.iter().zip(b.iter()).any(|(c, b)| c < b) {
+                    // El grupo se recreó y sus contadores volvieron
+                    // a cero: la línea base anterior ya no sirve.
+                    *baseline = Some(totals);
+                    totals
+                } else {
+                    b
+                }
+            }
+        };
+        let sub = |i: usize| totals[i].saturating_sub(base[i]);
+        PressureDeltas {
+            cpu_some_us: sub(0),
+            cpu_full_us: sub(1),
+            memory_some_us: sub(2),
+            memory_full_us: sub(3),
+            io_some_us: sub(4),
+            io_full_us: sub(5),
+        }
+    }
+}
+
+/// Lee el tiempo de arranque (campo 22) de `/proc/<pid>/stat`.
+/// Solo se lee ese fichero: jamás `cmdline` ni `environ`.
+fn read_start_ticks(proc_root: &Path, pid: u32) -> io::Result<u64> {
+    let content = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat"))?;
+    parse_stat_start(&content)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat sin campo 22"))
+}
+
+/// Extrae el campo 22 de una línea `stat`. El `comm` entre
+/// paréntesis puede contener espacios y paréntesis, así que el
+/// resto de campos se cuenta desde el **último** `)`: el primer
+/// token tras él es el campo 3 (`state`) y el 22 es el índice 19.
+fn parse_stat_start(content: &str) -> Option<u64> {
+    let close = content.rfind(')')?;
+    let rest = content.get(close + 1..)?;
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Lee el ámbito cgroup v2 unificado (`0::/ruta`) de
+/// `/proc/<pid>/cgroup`. `None` si no se puede leer o si solo
+/// hay jerarquías v1 (sin línea `0::`): degradación declarada.
+fn read_scope(proc_root: &Path, pid: u32) -> Option<String> {
+    let content = std::fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")).ok()?;
+    parse_cgroup_scope(&content)
+}
+
+fn parse_cgroup_scope(content: &str) -> Option<String> {
+    for line in content.lines() {
+        if let Some(path) = line.strip_prefix("0::") {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Lee el PSI completo del ámbito: `cpu`/`memory`/`io`. Devuelve
+/// el motivo cerrado ante el primer problema (en ese orden).
+fn read_pressure(cgroup_root: &Path, scope: &str) -> Result<PressureSnapshot, &'static str> {
+    let dir = cgroup_root.join(scope.trim_start_matches('/'));
+    let cpu = read_psi_file(&dir.join("cpu.pressure"))?;
+    let memory = read_psi_file(&dir.join("memory.pressure"))?;
+    let io = read_psi_file(&dir.join("io.pressure"))?;
+    Ok(PressureSnapshot {
+        scope: scope.to_string(),
+        cpu,
+        memory,
+        io,
+    })
+}
+
+fn read_psi_file(path: &Path) -> Result<ResourcePressure, &'static str> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err("psi_missing"),
+        Err(_) => return Err("psi_unreadable"),
+    };
+    parse_pressure(&content).ok_or("psi_parse_error")
+}
+
+/// Parsea un fichero PSI (`some avg10=… total=…` + `full …`).
+/// `None` si falta alguna línea o algún valor no interpreta.
+fn parse_pressure(content: &str) -> Option<ResourcePressure> {
+    let mut some = None;
+    let mut full = None;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let kind = match parts.next() {
+            Some(k) => k,
+            None => continue,
+        };
+        let parsed = parse_psi_line(parts)?;
+        match kind {
+            "some" => some = Some(parsed),
+            "full" => full = Some(parsed),
+            _ => {}
+        }
+    }
+    Some(ResourcePressure {
+        some: some?,
+        full: full?,
+    })
+}
+
+fn parse_psi_line<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<PsiLine> {
+    let (mut avg10, mut avg60, mut avg300, mut total) = (None, None, None, None);
+    for token in tokens {
+        if let Some(v) = token.strip_prefix("avg10=") {
+            avg10 = v.parse::<f64>().ok();
+        } else if let Some(v) = token.strip_prefix("avg60=") {
+            avg60 = v.parse::<f64>().ok();
+        } else if let Some(v) = token.strip_prefix("avg300=") {
+            avg300 = v.parse::<f64>().ok();
+        } else if let Some(v) = token.strip_prefix("total=") {
+            total = v.parse::<u64>().ok();
+        }
+    }
+    Some(PsiLine {
+        avg10: avg10?,
+        avg60: avg60?,
+        avg300: avg300?,
+        total_us: total?,
+    })
+}
+
+impl Observation {
+    /// JSON aditivo de `GET /process`: primero el estado básico
+    /// de la sesión (el mismo de `/status`, siempre presente) y
+    /// después la instancia observada y la presión del grupo.
+    /// Ningún campo lleva argv, entorno ni rutas ajenas.
+    pub fn to_json(&self, state: SessionState) -> String {
+        let mut out = String::from("{");
+        out.push_str(&state_fields(state));
+        out.push_str(",\"process\":{");
+        out.push_str(&format!("\"pid\":{}", self.identity.pid));
+        out.push_str(&opt_u64_json("start_ticks", self.identity.start_ticks));
+        out.push_str(&opt_str_json("scope", self.identity.scope.as_deref()));
+        out.push_str(&opt_str_json(
+            "current_scope",
+            self.current_scope.as_deref(),
+        ));
+        out.push_str(&format!(",\"scope_changed\":{}", self.scope_changed));
+        out.push_str(&format!(
+            ",\"instance\":\"{}\",\"detail\":\"{}\",\"pid_reused\":{}",
+            self.liveness.as_str(),
+            self.detail,
+            self.pid_reused
+        ));
+        out.push('}');
+        out.push_str(",\"pressure\":");
+        out.push_str(&self.pressure_json());
+        out.push('}');
+        out
+    }
+
+    fn pressure_json(&self) -> String {
+        match &self.pressure {
+            PressureOutcome::Available(s) => {
+                let d = self.deltas.unwrap_or_default();
+                format!(
+                    "{{\"available\":true,\"origin\":\"cgroup_v2:{}\",\
+                     \"attribution\":\"group_pressure_not_attributed_to_command\",\
+                     \"cpu\":{},\"memory\":{},\"io\":{}}}",
+                    escape_json(&s.scope),
+                    resource_json(&s.cpu, d.cpu_some_us, d.cpu_full_us),
+                    resource_json(&s.memory, d.memory_some_us, d.memory_full_us),
+                    resource_json(&s.io, d.io_some_us, d.io_full_us),
+                )
+            }
+            PressureOutcome::Unavailable { reason, scope } => {
+                let origin = match scope {
+                    Some(s) => format!("\"cgroup_v2:{}\"", escape_json(s)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"available\":false,\"reason\":\"{reason}\",\"origin\":{origin},\
+                     \"attribution\":\"group_pressure_not_attributed_to_command\"}}"
+                )
+            }
+        }
+    }
+}
+
+/// Respuesta degradada sin identidad capturada (el hijo aún no
+/// se lanzó o su captura quedó vacía): solo el estado básico.
+pub fn unavailable_json(state: SessionState) -> String {
+    format!(
+        "{{{},\"process\":null,\"pressure\":{{\"available\":false,\
+         \"reason\":\"scope_unavailable\",\"origin\":null,\
+         \"attribution\":\"group_pressure_not_attributed_to_command\"}}}}",
+        state_fields(state)
+    )
+}
+
+/// Campos `state`/`outcome` con el mismo formato que `/status`.
+fn state_fields(state: SessionState) -> String {
+    match state {
+        SessionState::Running => "\"state\":\"running\"".to_string(),
+        SessionState::Finished(Outcome::Success) => {
+            "\"state\":\"finished\",\"outcome\":\"success\",\"code\":0".to_string()
+        }
+        SessionState::Finished(Outcome::ExitCode(code)) => {
+            format!("\"state\":\"finished\",\"outcome\":\"exit_code\",\"code\":{code}")
+        }
+        SessionState::Finished(Outcome::Signal(signal)) => {
+            format!("\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":{signal}")
+        }
+    }
+}
+
+fn opt_u64_json(key: &str, value: Option<u64>) -> String {
+    match value {
+        Some(v) => format!(",\"{key}\":{v}"),
+        None => format!(",\"{key}\":null"),
+    }
+}
+
+fn opt_str_json(key: &str, value: Option<&str>) -> String {
+    match value {
+        Some(v) => format!(",\"{key}\":\"{}\"", escape_json(v)),
+        None => format!(",\"{key}\":null"),
+    }
+}
+
+fn line_json(line: &PsiLine) -> String {
+    format!(
+        "{{\"avg10\":{},\"avg60\":{},\"avg300\":{},\"total_us\":{}}}",
+        line.avg10, line.avg60, line.avg300, line.total_us
+    )
+}
+
+fn resource_json(r: &ResourcePressure, delta_some: u64, delta_full: u64) -> String {
+    format!(
+        "{{\"some\":{},\"full\":{},\"delta_some_total_us\":{delta_some},\
+         \"delta_full_total_us\":{delta_full}}}",
+        line_json(&r.some),
+        line_json(&r.full)
+    )
+}
+
+/// Escape mínimo para el ámbito cgroup (ruta del kernel, sin
+/// sorpresas habituales; se escapa igual por construcción).
+fn escape_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn fake_roots(tag: &str) -> (PathBuf, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("begira-proc-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proc_root = base.join("proc");
+        let cg_root = base.join("cgroup");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&cg_root).unwrap();
+        (proc_root, cg_root)
+    }
+
+    fn write_stat(proc_root: &Path, pid: u32, start: u64) {
+        let dir = proc_root.join(pid.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        // Tokens tras `comm`: campo 3..22; el índice 19 es el arranque.
+        let line = format!(
+            "{pid} (sleep) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {start} 100000 100\n"
+        );
+        fs::write(dir.join("stat"), line).unwrap();
+    }
+
+    fn write_scope(proc_root: &Path, pid: u32, scope: &str) {
+        let dir = proc_root.join(pid.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup"), format!("0::{scope}\n")).unwrap();
+    }
+
+    fn write_pressure(cg_root: &Path, scope: &str, totals: (u64, u64, u64)) {
+        let dir = cg_root.join(scope.trim_start_matches('/'));
+        fs::create_dir_all(&dir).unwrap();
+        let body = |t: u64| {
+            format!(
+                "some avg10=1.50 avg60=2.25 avg300=3.00 total={t}\n\
+                 full avg10=0.50 avg60=0.25 avg300=0.00 total={}\n",
+                t / 2
+            )
+        };
+        fs::write(dir.join("cpu.pressure"), body(totals.0)).unwrap();
+        fs::write(dir.join("memory.pressure"), body(totals.1)).unwrap();
+        fs::write(dir.join("io.pressure"), body(totals.2)).unwrap();
+    }
+
+    const SCOPE_A: &str = "/user.slice/begira-a.scope";
+    const SCOPE_B: &str = "/user.slice/begira-b.scope";
+
+    #[test]
+    fn alive_same_instance_with_group_pressure() {
+        let (proc_root, cg_root) = fake_roots("alive");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        assert_eq!(watch.identity().start_ticks, Some(777));
+        assert_eq!(watch.identity().scope.as_deref(), Some(SCOPE_A));
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        assert_eq!(obs.detail, "same_instance");
+        assert!(!obs.pid_reused);
+        match &obs.pressure {
+            PressureOutcome::Available(s) => {
+                assert_eq!(s.scope, SCOPE_A);
+                assert_eq!(s.cpu.some.total_us, 1_000_000);
+                assert_eq!(s.cpu.some.avg10, 1.5);
+            }
+            other => panic!("presión disponible esperada: {other:?}"),
+        }
+        let json = obs.to_json(SessionState::Running);
+        assert!(json.contains("\"state\":\"running\""), "{json}");
+        assert!(json.contains("\"instance\":\"alive\""), "{json}");
+        assert!(json.contains("\"pid\":4242"), "{json}");
+        assert!(json.contains("\"start_ticks\":777"), "{json}");
+        assert!(
+            json.contains("\"attribution\":\"group_pressure_not_attributed_to_command\""),
+            "{json}"
+        );
+        // Primera observación: incrementos a cero (línea base).
+        assert!(json.contains("\"delta_some_total_us\":0"), "{json}");
+    }
+
+    #[test]
+    fn pressure_deltas_show_changes_since_first_observation() {
+        let (proc_root, cg_root) = fake_roots("deltas");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let _ = watch.observe();
+        write_pressure(&cg_root, SCOPE_A, (1_005_000, 2_000_000, 3_500_000));
+        let obs = watch.observe();
+        let d = obs.deltas.expect("deltas en segunda observación");
+        assert_eq!(d.cpu_some_us, 5_000);
+        assert_eq!(d.memory_some_us, 0);
+        assert_eq!(d.io_some_us, 500_000);
+        let json = obs.to_json(SessionState::Running);
+        assert!(json.contains("\"delta_some_total_us\":5000"), "{json}");
+    }
+
+    #[test]
+    fn finished_when_proc_entry_gone() {
+        let (proc_root, cg_root) = fake_roots("finished");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        fs::remove_dir_all(proc_root.join("4242")).unwrap();
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Finished);
+        assert_eq!(obs.detail, "exited");
+        assert!(!obs.pid_reused);
+        // La presión del grupo capturado sigue leyéndose: el
+        // grupo puede sobrevivir a la instancia observada.
+        assert!(matches!(obs.pressure, PressureOutcome::Available(_)));
+        let json = obs.to_json(SessionState::Finished(Outcome::Success));
+        assert!(json.contains("\"outcome\":\"success\""), "{json}");
+        assert!(json.contains("\"instance\":\"finished\""), "{json}");
+    }
+
+    #[test]
+    fn pid_reused_is_declared_and_not_followed() {
+        // Reutilización simulada del PID: mismo pid, otro arranque.
+        let (proc_root, cg_root) = fake_roots("reused");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        // El ocupante nuevo vive en otro grupo con otra presión.
+        write_pressure(&cg_root, SCOPE_B, (9_000_000, 9_000_000, 9_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        // El proceso original muere y el kernel reasigna el pid.
+        write_stat(&proc_root, 4242, 888);
+        write_scope(&proc_root, 4242, SCOPE_B);
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Replaced);
+        assert_eq!(obs.detail, "pid_reused");
+        assert!(obs.pid_reused);
+        // La presión se lee del grupo capturado, no del nuevo:
+        // la instancia anterior no se sigue al nuevo ocupante.
+        match &obs.pressure {
+            PressureOutcome::Available(s) => {
+                assert_eq!(s.scope, SCOPE_A);
+                assert_eq!(s.cpu.some.total_us, 1_000_000);
+            }
+            other => panic!("presión del grupo capturado esperada: {other:?}"),
+        }
+        let json = obs.to_json(SessionState::Finished(Outcome::Success));
+        assert!(json.contains("\"instance\":\"replaced\""), "{json}");
+        assert!(json.contains("\"pid_reused\":true"), "{json}");
+        assert!(!json.contains("\"instance\":\"alive\""), "{json}");
+        assert!(!json.contains("9000000"), "{json}");
+    }
+
+    #[test]
+    fn unknown_start_at_capture_degrades_instance_only() {
+        let (proc_root, cg_root) = fake_roots("unknown-start");
+        // Nada capturable al lanzar (hijo ya salido al capturar).
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        assert_eq!(watch.identity().start_ticks, None);
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Unknown);
+        assert_eq!(obs.detail, "start_unavailable");
+        // El estado básico de la sesión se conserva (AC#3).
+        let json = obs.to_json(SessionState::Running);
+        assert!(json.contains("\"state\":\"running\""), "{json}");
+        assert!(json.contains("\"start_ticks\":null"), "{json}");
+    }
+
+    #[test]
+    fn unreadable_proc_is_unknown_not_finished() {
+        let (proc_root, cg_root) = fake_roots("unreadable");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let stat = proc_root.join("4242").join("stat");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stat, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let obs = watch.observe();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&stat, fs::Permissions::from_mode(0o644));
+        }
+        assert_eq!(obs.liveness, InstanceLiveness::Unknown);
+        assert_eq!(obs.detail, "proc_unreadable");
+        let json = obs.to_json(SessionState::Running);
+        assert!(json.contains("\"instance\":\"unknown\""), "{json}");
+    }
+
+    #[test]
+    fn missing_psi_degrades_pressure_instance_stays_alive() {
+        let (proc_root, cg_root) = fake_roots("psi-missing");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        // Sin ficheros de presión en el grupo: kernel sin PSI o
+        // grupo sin controladores — se declara, no se inventa.
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        match &obs.pressure {
+            PressureOutcome::Unavailable { reason, scope } => {
+                assert_eq!(*reason, "psi_missing");
+                assert_eq!(scope.as_deref(), Some(SCOPE_A));
+            }
+            other => panic!("psi_missing esperado: {other:?}"),
+        }
+        let json = obs.to_json(SessionState::Running);
+        assert!(json.contains("\"available\":false"), "{json}");
+        assert!(json.contains("\"reason\":\"psi_missing\""), "{json}");
+        assert!(json.contains("\"instance\":\"alive\""), "{json}");
+    }
+
+    #[test]
+    fn unreadable_psi_degrades_pressure() {
+        let (proc_root, cg_root) = fake_roots("psi-unreadable");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let cpu_file = cg_root
+            .join(SCOPE_A.trim_start_matches('/'))
+            .join("cpu.pressure");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cpu_file, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let obs = watch.observe();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&cpu_file, fs::Permissions::from_mode(0o644));
+        }
+        assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        match &obs.pressure {
+            PressureOutcome::Unavailable { reason, .. } => {
+                assert_eq!(*reason, "psi_unreadable");
+            }
+            other => panic!("psi_unreadable esperado: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_scope_degrades_pressure_only() {
+        let (proc_root, cg_root) = fake_roots("no-scope");
+        write_stat(&proc_root, 4242, 777);
+        // Sin fichero cgroup: ámbito desconocido en captura y lectura.
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        assert_eq!(watch.identity().scope, None);
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        match &obs.pressure {
+            PressureOutcome::Unavailable { reason, scope } => {
+                assert_eq!(*reason, "scope_unavailable");
+                assert_eq!(*scope, None);
+            }
+            other => panic!("scope_unavailable esperado: {other:?}"),
+        }
+        let json = obs.to_json(SessionState::Running);
+        assert!(json.contains("\"scope\":null"), "{json}");
+        assert!(json.contains("\"state\":\"running\""), "{json}");
+    }
+
+    #[test]
+    fn scope_change_same_instance_reads_new_group() {
+        let (proc_root, cg_root) = fake_roots("scope-changed");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        write_pressure(&cg_root, SCOPE_B, (7_000_000, 8_000_000, 9_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        // La misma instancia (mismo arranque) cambia de grupo.
+        write_scope(&proc_root, 4242, SCOPE_B);
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        assert!(obs.scope_changed);
+        match &obs.pressure {
+            PressureOutcome::Available(s) => {
+                assert_eq!(s.scope, SCOPE_B);
+                assert_eq!(s.cpu.some.total_us, 7_000_000);
+            }
+            other => panic!("presión del grupo actual esperada: {other:?}"),
+        }
+        let json = obs.to_json(SessionState::Running);
+        assert!(json.contains("\"scope_changed\":true"), "{json}");
+    }
+
+    #[test]
+    fn two_groups_are_isolated() {
+        let (proc_root, cg_root) = fake_roots("two-groups");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_stat(&proc_root, 5151, 888);
+        write_scope(&proc_root, 5151, SCOPE_B);
+        write_pressure(&cg_root, SCOPE_A, (1_111_111, 2_222_222, 3_333_333));
+        write_pressure(&cg_root, SCOPE_B, (9_999_999, 8_888_888, 7_777_777));
+        let watch_a = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let watch_b = ProcessWatch::with_roots(&proc_root, &cg_root, 5151);
+        let json_a = watch_a.observe().to_json(SessionState::Running);
+        let json_b = watch_b.observe().to_json(SessionState::Running);
+        assert!(json_a.contains("begira-a.scope"), "{json_a}");
+        assert!(json_a.contains("1111111"), "{json_a}");
+        assert!(!json_a.contains("9999999"), "{json_a}");
+        assert!(json_b.contains("begira-b.scope"), "{json_b}");
+        assert!(json_b.contains("9999999"), "{json_b}");
+        assert!(!json_b.contains("1111111"), "{json_b}");
+        assert_ne!(json_a, json_b);
+    }
+
+    #[test]
+    fn never_reads_cmdline_environ_or_paths() {
+        let (proc_root, cg_root) = fake_roots("no-leak");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        // Centinelas en los ficheros que jamás deben leerse.
+        let dir = proc_root.join("4242");
+        fs::write(dir.join("cmdline"), b"/bin/sh\0ARGV_SENTINEL_PROC\0").unwrap();
+        fs::write(dir.join("environ"), b"ENV_SENTINEL_PROC=secreto").unwrap();
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let json = watch.observe().to_json(SessionState::Running);
+        assert!(!json.contains("ARGV_SENTINEL_PROC"), "{json}");
+        assert!(!json.contains("ENV_SENTINEL_PROC"), "{json}");
+        assert!(!json.contains("secreto"), "{json}");
+        assert!(!json.contains("/bin/sh"), "{json}");
+    }
+
+    #[test]
+    fn stat_start_survives_weird_comm_and_cgroup_parses_v2_line() {
+        // `comm` con espacios y paréntesis: manda el último `)`.
+        let line =
+            "99 (my (weird) proc) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 100 100\n";
+        assert_eq!(parse_stat_start(line), Some(12345));
+        assert_eq!(parse_stat_start("basura sin parentesis"), None);
+        let cg = "12:memory:/user.slice\n0::/user.slice/user-1000.slice\n";
+        assert_eq!(
+            parse_cgroup_scope(cg).as_deref(),
+            Some("/user.slice/user-1000.slice")
+        );
+        // Solo v1: sin línea unificada no hay ámbito declarable.
+        assert_eq!(parse_cgroup_scope("12:memory:/user.slice\n"), None);
+        let psi = "some avg10=0.03 avg60=0.05 avg300=0.03 total=5069224338\n\
+                   full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        let parsed = parse_pressure(psi).expect("PSI de ejemplo");
+        assert_eq!(parsed.some.total_us, 5_069_224_338);
+        assert_eq!(parsed.some.avg10, 0.03);
+        assert_eq!(parsed.full.total_us, 0);
+        assert_eq!(parse_pressure("some avg10=x total=1\n"), None);
+    }
+
+    #[test]
+    fn unavailable_without_identity_keeps_basic_state() {
+        let json = unavailable_json(SessionState::Finished(Outcome::ExitCode(3)));
+        assert!(json.contains("\"state\":\"finished\""), "{json}");
+        assert!(json.contains("\"code\":3"), "{json}");
+        assert!(json.contains("\"process\":null"), "{json}");
+        assert!(json.contains("\"available\":false"), "{json}");
+    }
+}

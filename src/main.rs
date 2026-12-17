@@ -8,7 +8,7 @@
 //! conserva el resultado tras terminar el comando; revocar el acceso
 //! lo expira sin matar al comando.
 //!
-//! Subcomandos: run, serve (interno), status, wait, revoke, mark,
+//! Subcomandos: run, serve (interno), status, wait, revoke, process (BEG-028), mark,
 //! evidence, discard, screen, resize, events, guide, shoulder, pipelinek (BEG-016,
 //! lector de ejecuciones de PipelineK), tab-host (BEG-007,
 //! anfitrión Native Messaging), ext-producer (BEG-015, productor externo
@@ -27,6 +27,7 @@ mod mcp;
 mod mcpclient;
 mod notice;
 mod pipelinek;
+mod process;
 mod protocol;
 mod pty;
 mod screen;
@@ -47,7 +48,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|mcp|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|process|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|mcp|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -63,6 +64,10 @@ fn main() {
         Some("status") => cmd_client(&args[1..], "GET", "/status"),
         Some("wait") => cmd_client_wait(&args[1..]),
         Some("revoke") => cmd_client(&args[1..], "DELETE", "/revoke"),
+        // BEG-028: proceso observado e instancia (pid, arranque,
+        // ámbito) con la presión PSI de su grupo, degradando
+        // por campo sin permisos o sin PSI.
+        Some("process") => cmd_client(&args[1..], "GET", "/process"),
         Some("mark") => cmd_client(&args[1..], "POST", "/mark"),
         Some("evidence") => cmd_client(&args[1..], "GET", "/evidence"),
         Some("discard") => cmd_discard(&args[1..]),
@@ -124,6 +129,15 @@ fn print_help() {
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":N}}\n\
          begira revoke --socket RUTA      Retira el acceso: la referencia caduca y el\n\
          \x20                                 comando sigue ejecutándose.\n\
+         begira process --socket RUTA     Proceso observado (BEG-028): instancia del hijo\n\
+         \x20                                 (pid, arranque, ámbito cgroup), veredicto\n\
+         \x20                                 (alive/finished/replaced/unknown; si el PID\n\
+         \x20                                 se reutiliza se declara y no se sigue al\n\
+         \x20                                 ocupante nuevo) y presión PSI del grupo\n\
+         \x20                                 (cpu/memoria/io con incrementos), declarada\n\
+         \x20                                 como presión del grupo, nunca de la orden.\n\
+         \x20                                 Sin permisos o sin PSI: estado básico y\n\
+         \x20                                 motivo; jamás argv ni entorno ajenos.\n\
          begira mark     --socket RUTA      Congela «aquí me he perdido»: hasta 30 s de\n\
          \x20                                 metadatos depurados en memoria (nunca en disco).\n\
          begira evidence --socket RUTA      Resume la ventana: instancia, época, hechos y pérdidas.\n\
@@ -980,8 +994,11 @@ fn cmd_run(args: &[String]) -> i32 {
          curl --unix-socket {} http://localhost/status · espera: \
          curl --unix-socket {} http://localhost/wait · revocar acceso: \
          curl -X DELETE --unix-socket {} http://localhost/revoke · \
+         proceso y presión del grupo: \
+         curl --unix-socket {} http://localhost/process · \
          marcar «aquí me he perdido»: \
          curl -X POST --unix-socket {} http://localhost/mark{}",
+        socket.display(),
         socket.display(),
         socket.display(),
         socket.display(),

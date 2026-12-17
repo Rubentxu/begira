@@ -153,6 +153,12 @@ pub enum Route {
     /// `POST /turn/revoke?generation=N[&token=]` intervención humana:
     /// cancela lo no enviado y devuelve el turno.
     TurnRevoke,
+    /// Proceso observado (BEG-028): `GET /process` devuelve el
+    /// estado básico de la sesión más la instancia del hijo
+    /// `(pid, arranque, ámbito)`, su veredicto (viva/terminada/
+    /// PID reutilizado) y la presión PSI de su grupo cgroup v2,
+    /// degradando por campo cuando algo no es legible.
+    Process,
 }
 
 /// Cabecera HTTP ya parseada (solo la línea de petición importa).
@@ -192,15 +198,15 @@ impl Request {
             "/turn/reconcile" => Some(Route::TurnReconcile),
             "/turn/return" => Some(Route::TurnReturn),
             "/turn/revoke" => Some(Route::TurnRevoke),
+            "/process" => Some(Route::Process),
             _ => None,
         }
     }
 
     pub fn method_allowed(&self) -> bool {
         match self.route() {
-            Some(Route::Status) | Some(Route::Wait) | Some(Route::Screen) | Some(Route::Events) => {
-                self.method == "GET"
-            }
+            Some(Route::Status) | Some(Route::Wait) | Some(Route::Screen) | Some(Route::Events)
+            | Some(Route::Process) => self.method == "GET",
             Some(Route::Revoke) => self.method == "DELETE" || self.method == "POST",
             Some(Route::Mark) => self.method == "POST" || self.method == "DELETE" || self.method == "GET",
             Some(Route::Marks)
@@ -566,6 +572,16 @@ mod tests {
             let r = parse_request_head(&format!("{wrong} {target} HTTP/1.1\r\n\r\n")).unwrap();
             assert!(!r.method_allowed(), "{wrong} {target}");
         }
+    }
+
+    #[test]
+    fn process_route_and_method() {
+        let r = parse_request_head("GET /process HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Process));
+        assert!(r.method_allowed());
+        let r = parse_request_head("POST /process HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(r.route(), Some(Route::Process));
+        assert!(!r.method_allowed());
     }
 
     #[test]
