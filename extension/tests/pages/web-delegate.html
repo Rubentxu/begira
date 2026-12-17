@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BEG-024 · Página de ensayo de delegación web</title>
+</head>
+<body>
+  <h1>Ensayo BEG-024 — delegación web acotada</h1>
+  <p>Superficie WebMCP: <strong id="superficie">comprobando…</strong>;
+     herramienta registrada: <strong id="registrada">no</strong>
+     (versión <strong id="version">0</strong>);
+     ejecuciones v1: <strong id="contador-v1">0</strong>,
+     ejecuciones v2: <strong id="contador-v2">0</strong>,
+     total: <strong id="contador-total">0</strong>
+     (descubrir jamás debe mover estos contadores).</p>
+
+  <form id="formulario-ensayo">
+    <label>Nombre <input id="nombre" name="nombre" type="text"></label>
+    <button id="exportar-png" type="button">Exportar PNG</button>
+  </form>
+
+  <p>Estado: <strong id="estado">Sin exportar</strong></p>
+  <p>Modo incierto (ensayo): <strong id="incierto">no</strong></p>
+
+  <p>Controles del ensayo (los usa el arnés CDP, no un agente):</p>
+  <button id="btn-sustituir" type="button">Sustituir exportar_png por v2 (mismo nombre)</button>
+  <button id="btn-incierto" type="button">Activar modo incierto</button>
+
+  <script>
+    // Contadores visibles de la propia página: la evidencia de la
+    // delegación es este número mirando a su sitio, por versión.
+    // v1 y v2 comparten nombre (exportar_png) pero cuentan por
+    // separado: si tras el permiso se ejecuta la versión nueva
+    // sin nueva presentación, contador-v2 lo delata.
+    window.__begiraDelegateEnsayo = {
+      versionRegistrada: 0,
+      ejecucionesV1: 0,
+      ejecucionesV2: 0,
+      modoIncierto: false,
+    };
+    var ensayo = window.__begiraDelegateEnsayo;
+    var estadoEl = document.getElementById("estado");
+    var superficieEl = document.getElementById("superficie");
+    var registradaEl = document.getElementById("registrada");
+    var versionEl = document.getElementById("version");
+    var inciertoEl = document.getElementById("incierto");
+
+    function pintar() {
+      document.getElementById("contador-v1").textContent = String(ensayo.ejecucionesV1);
+      document.getElementById("contador-v2").textContent = String(ensayo.ejecucionesV2);
+      document.getElementById("contador-total").textContent =
+        String(ensayo.ejecucionesV1 + ensayo.ejecucionesV2);
+      registradaEl.textContent = ensayo.versionRegistrada > 0 ? "sí (exportar_png)" : "no";
+      versionEl.textContent = String(ensayo.versionRegistrada);
+      inciertoEl.textContent = ensayo.modoIncierto ? "sí" : "no";
+    }
+
+    // La condición observable de la delegación: el estado pasa a
+    // «Exportado PNG vía agente-vN» solo si el execute de esa
+    // versión corrió de verdad. La palabra de la herramienta no
+    // acredita nada: acredita este texto y estos contadores.
+    function exportar(version) {
+      if (version === 2) ensayo.ejecucionesV2 += 1;
+      else ensayo.ejecucionesV1 += 1;
+      estadoEl.textContent = "Exportado PNG vía agente-v" + version;
+      pintar();
+    }
+
+    document.getElementById("exportar-png").addEventListener("click", function () {
+      // El botón confirma que la página vive; jamás sustituye a la
+      // delegación: el arnés no lo pulsa en los escenarios delegados.
+      estadoEl.textContent = "Exportado PNG vía raton";
+    });
+
+    var mc = document.modelContext || null;
+    superficieEl.textContent = mc ? "document.modelContext" : "sin superficie WebMCP";
+
+    async function registrar(version) {
+      if (!mc || typeof mc.registerTool !== "function") return false;
+      var ctrl = new AbortController();
+      var descripcion = version === 2
+        ? "Exporta el formulario a PNG (delegado BEG-024 v2 SUSTITUIDA)"
+        : "Exporta el formulario a PNG (delegado BEG-024 v1)";
+      await mc.registerTool(
+        {
+          name: "exportar_png",
+          description: descripcion,
+          inputSchema: { type: "object", properties: {} },
+          annotations: { consequentialHint: true },
+          execute: async function () {
+            exportar(version);
+            if (ensayo.modoIncierto) {
+              // El efecto ya ocurrió (contador movido) pero la
+              // respuesta nunca llega: el resultado es incierto y
+              // el arnés debe declararlo sin reenviar.
+              return new Promise(function () { /* nunca resuelve */ });
+            }
+            return { ok: true, version: version };
+          },
+        },
+        { signal: ctrl.signal },
+      );
+      ensayo.versionRegistrada = version;
+      ensayo._ctrl = ctrl;
+      pintar();
+      return true;
+    }
+
+    // Segunda herramienta sin anotación alguna: sus efectos son
+    // desconocidos y jamás pueden presentarse como seguros.
+    async function registrarAnunciar() {
+      if (!mc || typeof mc.registerTool !== "function") return false;
+      var ctrl = new AbortController();
+      await mc.registerTool(
+        {
+          name: "anunciar",
+          description: "Anuncia el estado (ensayo BEG-024, sin efectos declarados)",
+          inputSchema: { type: "object", properties: {} },
+          execute: async function () { return { ok: true }; },
+        },
+        { signal: ctrl.signal },
+      );
+      return true;
+    }
+
+    registrar(1).catch(function () { /* sin superficie: declarada arriba */ });
+    registrarAnunciar().catch(function () { /* sin superficie */ });
+
+    document.getElementById("btn-sustituir").addEventListener("click", async function () {
+      if (ensayo._ctrl) ensayo._ctrl.abort();
+      await registrar(2).catch(function () { /* sin superficie */ });
+    });
+    document.getElementById("btn-incierto").addEventListener("click", function () {
+      ensayo.modoIncierto = true;
+      pintar();
+    });
+    pintar();
+  </script>
+</body>
+</html>
