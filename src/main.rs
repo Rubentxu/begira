@@ -30,6 +30,7 @@ mod screen;
 mod serve;
 mod shoulder;
 mod tabhost;
+mod turn;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -43,7 +44,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|shoulder|pipelinek|tab-host|ext-producer|mcp|help> ... (begira help para detalle)");
+            eprintln!("uso: begira <run|status|wait|revoke|mark|evidence|discard|screen|resize|events|guide|turn|shoulder|pipelinek|tab-host|ext-producer|mcp|help> ... (begira help para detalle)");
             2
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -64,6 +65,9 @@ fn main() {
         Some("discard") => cmd_discard(&args[1..]),
         Some("events") => cmd_events(&args[1..]),
         Some("guide") => cmd_guide(&args[1..]),
+        // BEG-022: turno de escritura único y revocable (único
+        // camino de teclas a la PTY, revalidado antes de cada efecto).
+        Some("turn") => cmd_turn(&args[1..]),
         Some("screen") => cmd_screen(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
@@ -139,6 +143,28 @@ fn print_help() {
          \x20                                 reanudan (mismo paso), --abandon termina la guía.\n\
          \x20                                 El estado vive en el supervisor: sigue funcionando\n\
          \x20                                 aunque el agente o proveedor de IA desaparezca.\n\
+         \n\
+         begira turn --socket RUTA grant --holder H --action A --rev N [--ttl-ms T]\n\
+         \x20                                 Cede UN único turno revocable (--pty): arriendo\n\
+         \x20                                 ligado a destino, acción prevista, revisión de\n\
+         \x20                                 pantalla, vencimiento y generación. Un segundo\n\
+         \x20                                 escritor recibe conflicto (turn_held), sin cola.\n\
+         begira turn --socket RUTA status\n\
+         \x20                                 Estado del turno (sin token ni contenido).\n\
+         begira turn --socket RUTA effect --token T --generation G --destination D\n\
+         \x20                                 --action A --rev N --seq S --data TEXTO\n\
+         \x20                                 Envía TEXTO a la PTY revalidando el arriendo;\n\
+         \x20                                 queda incierto hasta reconciliar observando.\n\
+         begira turn --socket RUTA reconcile --token T --generation G --seq S\n\
+         \x20                                 --verdict applied|not_applied\n\
+         \x20                                 applied desbloquea el siguiente efecto;\n\
+         \x20                                 not_applied devuelve el turno (nada se reenvía\n\
+         \x20                                 a ciegas: repetir exige un turno nuevo).\n\
+         begira turn --socket RUTA return --token T --generation G\n\
+         begira turn --socket RUTA revoke --generation G [--token T]\n\
+         \x20                                 Devolver/revocar cancela lo no enviado sin\n\
+         \x20                                 interrumpir lo ya enviado. Si el programa en\n\
+         \x20                                 primer plano cambió, no se envían teclas.\n\
          \n\
          begira shoulder discover --url http://127.0.0.1:PUERTO/TOKEN [--state FICHERO]\n\
          \x20                                 Descubre la guía de una sesión de Shoulder ya\n\
@@ -1143,6 +1169,146 @@ fn cmd_guide(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!(
                 "begira guide: no se pudo contactar el servidor en {}: {e}",
+                socket.display()
+            );
+            1
+        }
+    }
+}
+
+/// `begira turn` (BEG-022): cliente del turno de escritura único y
+/// revocable. Subverbos: `grant`, `status`, `effect`, `reconcile`,
+/// `return`, `revoke`. Imprime el JSON del supervisor; sale 0 solo
+/// con HTTP 200 (1 en conflicto/error del servidor, 2 en uso).
+fn cmd_turn(args: &[String]) -> i32 {
+    let turn_usage = "uso: begira turn --socket RUTA <grant|status|effect|reconcile|return|revoke> [opciones]";
+    fn find_opt(args: &[String], name: &str) -> Option<String> {
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == name {
+                return Some(args[i + 1].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+    // El verbo es el primer token que es uno de los seis: así da
+    // igual que `--socket RUTA` preceda o siga al verbo.
+    let Some(verb) = args
+        .iter()
+        .map(|s| s.as_str())
+        .find(|a| matches!(*a, "grant" | "status" | "effect" | "reconcile" | "return" | "revoke"))
+    else {
+        eprintln!("begira turn: falta el verbo (grant|status|effect|reconcile|return|revoke)\n{turn_usage}");
+        return 2;
+    };
+    let socket: Option<PathBuf> = find_opt(args, "--socket").map(PathBuf::from);
+    let Some(socket) = socket else {
+        eprintln!("begira turn: falta --socket RUTA (la ruta la imprime `begira run` al iniciar)\n{turn_usage}");
+        return 2;
+    };
+    let enc = |v: &str| guide::percent_encode(v);
+    let target: String = match verb {
+        "status" => "/turn".to_string(),
+        "grant" => {
+            let (Some(holder), Some(action), Some(rev)) = (
+                find_opt(args, "--holder"),
+                find_opt(args, "--action"),
+                find_opt(args, "--rev"),
+            ) else {
+                return 2;
+            };
+            let ttl = match find_opt(args, "--ttl-ms") {
+                Some(v) => format!("&ttl_ms={}", enc(&v)),
+                None => String::new(),
+            };
+            format!(
+                "/turn/grant?holder={}&action={}&rev={}{}",
+                enc(&holder),
+                enc(&action),
+                enc(&rev),
+                ttl
+            )
+        }
+        "effect" => {
+            let (Some(token), Some(generation), Some(destination), Some(action), Some(rev), Some(seq), Some(data)) = (
+                find_opt(args, "--token"),
+                find_opt(args, "--generation"),
+                find_opt(args, "--destination"),
+                find_opt(args, "--action"),
+                find_opt(args, "--rev"),
+                find_opt(args, "--seq"),
+                find_opt(args, "--data"),
+            ) else {
+                return 2;
+            };
+            format!(
+                "/turn/effect?token={}&generation={}&destination={}&action={}&rev={}&seq={}&data={}",
+                enc(&token),
+                enc(&generation),
+                enc(&destination),
+                enc(&action),
+                enc(&rev),
+                enc(&seq),
+                enc(&data)
+            )
+        }
+        "reconcile" => {
+            let (Some(token), Some(generation), Some(seq), Some(verdict)) = (
+                find_opt(args, "--token"),
+                find_opt(args, "--generation"),
+                find_opt(args, "--seq"),
+                find_opt(args, "--verdict"),
+            ) else {
+                return 2;
+            };
+            if !matches!(verdict.as_str(), "applied" | "not_applied") {
+                eprintln!("begira turn reconcile: --verdict debe ser applied o not_applied");
+                return 2;
+            }
+            format!(
+                "/turn/reconcile?token={}&generation={}&seq={}&verdict={}",
+                enc(&token),
+                enc(&generation),
+                enc(&seq),
+                enc(&verdict)
+            )
+        }
+        "return" => {
+            let (Some(token), Some(generation)) = (find_opt(args, "--token"), find_opt(args, "--generation")) else {
+                return 2;
+            };
+            format!(
+                "/turn/return?token={}&generation={}",
+                enc(&token),
+                enc(&generation)
+            )
+        }
+        "revoke" => {
+            let Some(generation) = find_opt(args, "--generation") else {
+                return 2;
+            };
+            let token_suffix = match find_opt(args, "--token") {
+                Some(v) => format!("&token={}", enc(&v)),
+                None => String::new(),
+            };
+            format!("/turn/revoke?generation={}{token_suffix}", enc(&generation))
+        }
+        _ => unreachable!("verbo validado arriba"),
+    };
+    let method = if verb == "status" { "GET" } else { "POST" };
+    match client::request(&socket, method, &target) {
+        Ok(resp) => {
+            println!("{}", resp.body.trim());
+            if resp.status == 200 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "begira turn: no se pudo contactar el servidor en {}: {e}",
                 socket.display()
             );
             1

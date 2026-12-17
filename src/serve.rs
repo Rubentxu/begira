@@ -35,6 +35,15 @@
 //! (BEG-003); pista/pausa/reanudar/abandono son acciones locales que
 //! nunca escriben en la PTY ni repiten órdenes dadas. Sin `--pty`,
 //! las rutas `/guide*` responden 409 como `/screen` y `/events`.
+//!
+//! El turno revocable (BEG-022, `turn.rs`) es el único camino de
+//! escritura de teclas a la PTY: un arriendo único y caducable
+//! ligado a (destino, acción prevista, revisión de pantalla,
+//! vencimiento, generación), revalidado antes de cada efecto. Sin
+//! `--pty`, las rutas `/turn*` responden 409 como las demás. Sus
+//! hechos de control (concesión, efecto incierto, reconciliación,
+//! devolución) entran en la ventana de evidencia (BEG-005) solo
+//! como metadatos; las teclas en sí nunca se registran.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -61,6 +70,10 @@ use crate::protocol::{
 };
 use crate::pty::PtyHandle;
 use crate::screen::{render_diff_json, render_snapshot_json, Screen};
+use crate::turn::{
+    decode_payload, valid_id, valid_token_format, BeginEffect, DeadReason, TurnError,
+    TurnEvent, TurnManager, DEFAULT_TTL_MS, MAX_TTL_MS, MIN_TTL_MS,
+};
 
 struct Shared {
     outcome: Option<Outcome>,
@@ -105,6 +118,10 @@ struct Inner {
     /// un productor externo por el mismo socket. En memoria, como
     /// el resto; ningún estado se deriva del reloj.
     correlation: Mutex<Correlator>,
+    /// Turno de escritura revocable (BEG-022): único camino de
+    /// teclas a la PTY. Su destino es la instancia de evidencia de
+    /// esta sesión; en memoria, como el resto.
+    turn: Mutex<TurnManager>,
 }
 
 impl Inner {
@@ -152,6 +169,14 @@ impl Inner {
             Outcome::Signal(signal) => format!("outcome=signal signal={signal}"),
         };
         self.record_supervisor("session_finished", &detail);
+        // El turno muere con la sesión (BEG-022): sin hijo no hay
+        // efecto que revalidar.
+        let turn_events = self
+            .turn
+            .lock()
+            .unwrap()
+            .terminate_session(DeadReason::SessionFinished);
+        self.record_turn_events(turn_events);
         if let Some(notice) = &self.notice {
             notice.mark_closed();
         }
@@ -163,6 +188,14 @@ impl Inner {
         s.revoked = true;
         drop(s);
         self.record_supervisor("session_revoked", "state=revoked");
+        // Revocar la sesión (BEG-001) también devuelve el turno sin
+        // interrumpir una orden ya enviada (BEG-022, AC#2).
+        let turn_events = self
+            .turn
+            .lock()
+            .unwrap()
+            .terminate_session(DeadReason::SessionRevoked);
+        self.record_turn_events(turn_events);
         if let Some(notice) = &self.notice {
             notice.mark_closed();
         }
@@ -176,6 +209,319 @@ impl Inner {
     fn record_supervisor(&self, kind: &str, detail: &str) {
         let mut evidence = self.evidence.lock().unwrap();
         let _ = evidence.record(Source::Supervisor, Actor::Supervisor, kind, detail);
+    }
+
+    /// Vuelca los hechos de control del turno (BEG-022) en la
+    /// evidencia (BEG-005) como metadatos depurados. El titular se
+    /// autodeclara (sin autenticar más allá del socket `0600`), así
+    /// que el actor es `Unknown`, nunca inventado; las teclas en sí
+    /// no se registran jamás.
+    fn record_turn_events(&self, events: Vec<TurnEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut evidence = self.evidence.lock().unwrap();
+        for event in &events {
+            let (kind, detail) = event.to_fact();
+            let _ = evidence.record(Source::Supervisor, Actor::Unknown, kind, &detail);
+        }
+    }
+
+    /// Contexto vivo para revalidar un turno (BEG-022): revisión de
+    /// pantalla y grupo en primer plano de la PTY, leídos en el
+    /// momento de la petición. `None` en el primer plano si
+    /// `tcgetpgrp` falla: el gestor falla cerrado ante `None`.
+    fn turn_context(&self) -> (u64, Option<i32>) {
+        let rev = self
+            .screen
+            .as_ref()
+            .map(|s| s.lock().unwrap().gen())
+            .unwrap_or(0);
+        let fg = self
+            .pty
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|h| h.foreground_pgrp());
+        (rev, fg)
+    }
+
+    fn turn_not_pty() -> (u16, &'static str, String) {
+        (
+            409,
+            "Conflict",
+            "{\"error\":\"pty_not_enabled\"}".to_string(),
+        )
+    }
+
+    fn turn_bad_request() -> (u16, &'static str, String) {
+        (400, "Bad Request", "{\"error\":\"bad_request\"}".to_string())
+    }
+
+    fn turn_finished() -> (u16, &'static str, String) {
+        (
+            409,
+            "Conflict",
+            "{\"error\":\"session_finished\"}".to_string(),
+        )
+    }
+
+    fn turn_error(&self, error: TurnError, events: Vec<TurnEvent>) -> (u16, &'static str, String) {
+        let (status, reason) = error.http_status();
+        let body = error.to_json();
+        self.record_turn_events(events);
+        (status, reason, body)
+    }
+
+    /// `POST /turn/grant` (BEG-022).
+    fn turn_grant(&self, target: &str) -> (u16, &'static str, String) {
+        if self.screen.is_none() {
+            return Self::turn_not_pty();
+        }
+        if matches!(self.snapshot(), SessionState::Finished(_)) {
+            return Self::turn_finished();
+        }
+        let holder = query_value(target, "holder").unwrap_or("");
+        let action = query_value(target, "action").unwrap_or("");
+        let rev = query_value(target, "rev").and_then(|v| v.parse::<u64>().ok());
+        let ttl_ms = match query_value(target, "ttl_ms") {
+            None => DEFAULT_TTL_MS,
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) if (MIN_TTL_MS..=MAX_TTL_MS).contains(&n) => n,
+                _ => return Self::turn_bad_request(),
+            },
+        };
+        let Some(rev) = rev else {
+            return Self::turn_bad_request();
+        };
+        if !valid_id(holder) || !valid_id(action) {
+            return Self::turn_bad_request();
+        }
+        let (current_rev, fg) = self.turn_context();
+        let result = self.turn.lock().unwrap().grant(
+            Instant::now(),
+            holder,
+            action,
+            rev,
+            current_rev,
+            fg,
+            ttl_ms,
+        );
+        match result {
+            Ok((view, events)) => {
+                self.record_turn_events(events);
+                (200, "OK", view.to_json())
+            }
+            Err(f) => self.turn_error(f.error, f.events),
+        }
+    }
+
+    /// `GET /turn` (BEG-022): estado sin token ni contenido.
+    fn turn_status(&self) -> (u16, &'static str, String) {
+        if self.screen.is_none() {
+            return Self::turn_not_pty();
+        }
+        let (current_rev, _) = self.turn_context();
+        let (view, events) = self
+            .turn
+            .lock()
+            .unwrap()
+            .status(Instant::now(), current_rev);
+        self.record_turn_events(events);
+        (200, "OK", view.to_json())
+    }
+
+    /// `POST /turn/effect` (BEG-022): el único camino de teclas.
+    /// Revalida (turno, token, generación, destino, acción,
+    /// secuencia, revisión, vencimiento, primer plano) y solo
+    /// entonces escribe; el efecto queda incierto hasta reconciliar.
+    fn turn_effect(&self, target: &str) -> (u16, &'static str, String) {
+        if self.screen.is_none() {
+            return Self::turn_not_pty();
+        }
+        if matches!(self.snapshot(), SessionState::Finished(_)) {
+            return Self::turn_finished();
+        }
+        let token = query_value(target, "token").unwrap_or("");
+        let destination = query_value(target, "destination").unwrap_or("");
+        let action = query_value(target, "action").unwrap_or("");
+        let generation = query_value(target, "generation")
+            .and_then(|v| v.parse::<u64>().ok());
+        let rev = query_value(target, "rev").and_then(|v| v.parse::<u64>().ok());
+        let seq = query_value(target, "seq").and_then(|v| v.parse::<u64>().ok());
+        let payload = query_value(target, "data")
+            .and_then(|v| decode_payload(v).ok());
+        let (Some(generation), Some(rev), Some(seq), Some(payload)) =
+            (generation, rev, seq, payload)
+        else {
+            return Self::turn_bad_request();
+        };
+        if !valid_token_format(token) || !valid_id(action) || seq == 0 || destination.is_empty()
+        {
+            return Self::turn_bad_request();
+        }
+        let Some(handle) = self.pty.lock().unwrap().clone() else {
+            return Self::turn_not_pty();
+        };
+        let (current_rev, fg) = self.turn_context();
+        // El candado del turno se mantiene durante la escritura: es
+        // breve (≤512 bytes) y serializa concesión/efecto/revocación
+        // entre sí, sin bloquear al resto de rutas.
+        let mut turn = self.turn.lock().unwrap();
+        let begun = turn.begin_effect(
+            Instant::now(),
+            token,
+            generation,
+            destination,
+            action,
+            rev,
+            seq,
+            payload.len(),
+            current_rev,
+            fg,
+        );
+        let begun = match begun {
+            Ok(pair) => pair,
+            Err(f) => {
+                let error = f.error;
+                let events = f.events;
+                drop(turn);
+                return self.turn_error(error, events);
+            }
+        };
+        let (begin, mut events) = begun;
+        match begin {
+            BeginEffect::InquireUncertain { seq, len } => {
+                // Respuesta perdida: consulta idempotente. No se
+                // reenvía ninguna tecla.
+                drop(turn);
+                self.record_turn_events(events);
+                (
+                    200,
+                    "OK",
+                    format!(
+                        "{{\"effect\":\"uncertain\",\"state\":\"uncertain\",\"generation\":{generation},\"seq\":{seq},\"len\":{len},\"reconcile\":\"required\"}}"
+                    ),
+                )
+            }
+            BeginEffect::Proceed { seq } => {
+                let written = handle.write_input(&payload).is_ok();
+                events.extend(turn.complete_write(seq, written));
+                drop(turn);
+                self.record_turn_events(events);
+                if written {
+                    (
+                        200,
+                        "OK",
+                        format!(
+                            "{{\"effect\":\"written\",\"state\":\"uncertain\",\"generation\":{generation},\"seq\":{seq},\"len\":{},\"reconcile\":\"required\"}}",
+                            payload.len()
+                        ),
+                    )
+                } else {
+                    (
+                        500,
+                        "Internal Server Error",
+                        format!(
+                            "{{\"error\":\"effect_write_failed\",\"state\":\"uncertain\",\"generation\":{generation},\"seq\":{seq},\"reconcile\":\"required\"}}"
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    /// `POST /turn/reconcile` (BEG-022).
+    fn turn_reconcile(&self, target: &str) -> (u16, &'static str, String) {
+        if self.screen.is_none() {
+            return Self::turn_not_pty();
+        }
+        let token = query_value(target, "token").unwrap_or("");
+        let verdict = query_value(target, "verdict").unwrap_or("");
+        let generation = query_value(target, "generation")
+            .and_then(|v| v.parse::<u64>().ok());
+        let seq = query_value(target, "seq").and_then(|v| v.parse::<u64>().ok());
+        let (Some(generation), Some(seq)) = (generation, seq) else {
+            return Self::turn_bad_request();
+        };
+        if !valid_token_format(token) || seq == 0 {
+            return Self::turn_bad_request();
+        }
+        let applied = match verdict {
+            "applied" => true,
+            "not_applied" => false,
+            _ => return Self::turn_bad_request(),
+        };
+        let result = self
+            .turn
+            .lock()
+            .unwrap()
+            .reconcile(Instant::now(), token, generation, seq, applied);
+        match result {
+            Ok((view, events)) => {
+                self.record_turn_events(events);
+                (200, "OK", view.to_json())
+            }
+            Err(f) => self.turn_error(f.error, f.events),
+        }
+    }
+
+    /// `POST /turn/return` (BEG-022).
+    fn turn_return(&self, target: &str) -> (u16, &'static str, String) {
+        if self.screen.is_none() {
+            return Self::turn_not_pty();
+        }
+        let token = query_value(target, "token").unwrap_or("");
+        let generation = query_value(target, "generation")
+            .and_then(|v| v.parse::<u64>().ok());
+        let Some(generation) = generation else {
+            return Self::turn_bad_request();
+        };
+        if !valid_token_format(token) {
+            return Self::turn_bad_request();
+        }
+        let result = self
+            .turn
+            .lock()
+            .unwrap()
+            .return_turn(Instant::now(), token, generation);
+        match result {
+            Ok((view, events)) => {
+                self.record_turn_events(events);
+                (200, "OK", view.to_json())
+            }
+            Err(f) => self.turn_error(f.error, f.events),
+        }
+    }
+
+    /// `POST /turn/revoke` (BEG-022): intervención humana.
+    fn turn_revoke(&self, target: &str) -> (u16, &'static str, String) {
+        if self.screen.is_none() {
+            return Self::turn_not_pty();
+        }
+        let generation = query_value(target, "generation")
+            .and_then(|v| v.parse::<u64>().ok());
+        let Some(generation) = generation else {
+            return Self::turn_bad_request();
+        };
+        let token = query_value(target, "token");
+        if let Some(t) = token {
+            if !valid_token_format(t) {
+                return Self::turn_bad_request();
+            }
+        }
+        let result = self
+            .turn
+            .lock()
+            .unwrap()
+            .revoke(Instant::now(), generation, token);
+        match result {
+            Ok((view, events)) => {
+                self.record_turn_events(events);
+                (200, "OK", view.to_json())
+            }
+            Err(f) => self.turn_error(f.error, f.events),
+        }
     }
 
     /// Alimenta la salida de la PTY al detector de fin de comando
@@ -556,6 +902,7 @@ pub fn run(
         .map(|(cols, rows)| Arc::new(Mutex::new(Screen::new(cols as usize, rows as usize))));
     let notice_arc: Option<Arc<NoticeStore>> =
         pty_size.map(|_| Arc::new(NoticeStore::new(notice_config)));
+    let instance_id = InstanceId::generate();
     let inner = Arc::new(Inner {
         state: Mutex::new(Shared {
             outcome: None,
@@ -565,7 +912,7 @@ pub fn run(
         cond: Condvar::new(),
         evidence: Mutex::new(EvidenceWindow::new(
             WindowConfig::default(),
-            InstanceId::generate(),
+            instance_id.clone(),
             SystemClock,
         )),
         screen: screen_arc.clone(),
@@ -573,6 +920,9 @@ pub fn run(
         notice: notice_arc.clone(),
         guide: Mutex::new(None),
         correlation: Mutex::new(Correlator::new()),
+        // El destino del turno es esta sesión (BEG-022): la misma
+        // instancia que identifica sus hechos de evidencia.
+        turn: Mutex::new(TurnManager::new(instance_id.to_string())),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -895,6 +1245,12 @@ fn respond(
         Some(Route::GuidePause) => guide_response(inner.guide_pause()),
         Some(Route::GuideResume) => guide_response(inner.guide_resume()),
         Some(Route::GuideAbandon) => guide_response(inner.guide_abandon()),
+        Some(Route::Turn) => inner.turn_status(),
+        Some(Route::TurnGrant) => inner.turn_grant(&req.target),
+        Some(Route::TurnEffect) => inner.turn_effect(&req.target),
+        Some(Route::TurnReconcile) => inner.turn_reconcile(&req.target),
+        Some(Route::TurnReturn) => inner.turn_return(&req.target),
+        Some(Route::TurnRevoke) => inner.turn_revoke(&req.target),
         None => (404, "Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
     stream.write_all(&render_http_response(status, reason, &body))?;
