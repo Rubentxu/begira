@@ -399,136 +399,169 @@ impl ClienteRemoto {
     }
 }
 
-/// Casos dorados (wire TSV -> resumen TSV esperado) del medidor.
-///
-/// COPIA de `clipping::CASES` de producción: aquella constante es
-/// `#[cfg(test)] pub(crate)`, inalcanzable desde un binario del
-/// laboratorio. La igualdad con el original se verifica en el test
-/// `copia_dorada_igual_a_produccion` de este mismo módulo: si la
-/// matriz de producción cambia y esta copia no, el test lo declara
-/// en vez de dejar que el ensayo compare contra una dorada vieja.
-pub const CASOS_DORADOS: &[(&str, &str, &str)] = &[
-    (
-        "borde_exacto",
-        "H\tev-borde\tcomplete\nE\t1\tobj-x\t100000\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-borde\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n",
-    ),
-    (
-        "justo_sobre",
-        "H\tev-sobre\tcomplete\nE\t1\tobj-x\t100001\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-sobre\t1\t1\t0\t0\nV\tobj-x\trecorte_confirmado\tpx\t-\n",
-    ),
-    (
-        "justo_bajo",
-        "H\tev-bajo\tcomplete\nE\t1\tobj-x\t99999\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-bajo\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n",
-    ),
-    (
-        "cero_a_cero",
-        "H\tev-cero\tcomplete\nE\t1\tobj-x\t0\tpx\t1000\t0\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-cero\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n",
-    ),
-    (
-        "falta_medida",
-        "H\tev-falta\tcomplete\nE\t1\tobj-x\t-\t-\t-\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-falta\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "falta_caja",
-        "H\tev-falta2\tcomplete\nE\t1\tobj-x\t100000\tpx\t1000\t-\t-\t-\n",
-        "S\tbegira.clipping/1\tev-falta2\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "falta_parcial",
-        "H\tev-parcial\tcomplete\nE\t1\tobj-x\t100000\t-\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-parcial\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "escala_unidades",
-        "H\tev-uni\tcomplete\nE\t1\tobj-x\t100000\tpx\t1000\t100000\tpt\t1000\n",
-        "S\tbegira.clipping/1\tev-uni\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tescala_distinta\n",
-    ),
-    (
-        "escala_factor",
-        "H\tev-esc\tcomplete\nE\t1\tobj-x\t100000\tpx\t1000\t100000\tpx\t2000\n",
-        "S\tbegira.clipping/1\tev-esc\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tescala_distinta\n",
-    ),
-    (
-        "desorden",
-        "H\tev-orden\tcomplete\nE\t3\tobj-c\t-\t-\t-\t50000\tpx\t1000\nE\t1\tobj-a\t10000\tpx\t1000\t20000\tpx\t1000\nE\t2\tobj-b\t30000\tpx\t1000\t20000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-orden\t3\t1\t1\t1\nV\tobj-a\tsin_recorte\tpx\t-\nV\tobj-b\trecorte_confirmado\tpx\t-\nV\tobj-c\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "perdida_interior",
-        "H\tev-hueco\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\nE\t3\tobj-y\t10000\tpx\t1000\t20000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-hueco\t2\t0\t0\t2\nV\tobj-x\tno_afirmable\t-\thueco_relevante\nV\tobj-y\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "perdida_inicial",
-        "H\tev-hueco0\tcomplete\nE\t2\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-hueco0\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "duplicado",
-        "H\tev-dup\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\nE\t1\tobj-y\t10000\tpx\t1000\t20000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-dup\t2\t0\t0\t2\nV\tobj-x\tno_afirmable\t-\thueco_relevante\nV\tobj-y\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "incompleto_declarado",
-        "H\tev-inc\tincomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-inc\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "hueco_antes_que_falta",
-        "H\tev-prec\tcomplete\nE\t1\tobj-a\t-\t-\t-\t100000\tpx\t1000\nE\t3\tobj-b\t10000\tpx\t1000\t20000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-prec\t2\t0\t0\t2\nV\tobj-a\tno_afirmable\t-\thueco_relevante\nV\tobj-b\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "ultimo_gana",
-        "H\tev-ult\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\nE\t2\tobj-x\t100000\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-ult\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n",
-    ),
-    (
-        "ultimo_sin_fuente",
-        "H\tev-ult2\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\nE\t2\tobj-x\t-\t-\t-\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-ult2\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "vacio",
-        "H\tev-vacio\tcomplete\n",
-        "S\tbegira.clipping/1\tev-vacio\t0\t0\t0\t0\n",
-    ),
+/// Los 18 casos heredados de BEG-038 (el antiguo `clipping::CASES`
+/// suprimido por BEG-070), en el orden en que ocupan los primeros
+/// 18 puestos de la colección versionada v1 (23 casos). Son solo
+/// nombres: ni el cable ni el resultado esperado viven aquí. El
+/// test de este módulo comprueba que siguen ahí, en ese orden y
+/// vigentes; si la colección los renombra o reordena, lo declara.
+pub const CASOS_HEREDADOS: &[&str] = &[
+    "borde_exacto",
+    "justo_sobre",
+    "justo_bajo",
+    "cero_a_cero",
+    "falta_medida",
+    "falta_caja",
+    "falta_parcial",
+    "escala_unidades",
+    "escala_factor",
+    "desorden",
+    "perdida_interior",
+    "perdida_inicial",
+    "duplicado",
+    "incompleto_declarado",
+    "hueco_antes_que_falta",
+    "ultimo_gana",
+    "ultimo_sin_fuente",
+    "vacio",
 ];
+
+/// Ruta de la colección versionada única (BEG-070) vista desde
+/// este paquete: `lab/038-wrpc` -> `demo/clipping/casos-v1.txt`.
+fn ruta_coleccion() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demo/clipping/casos-v1.txt")
+}
+
+/// Carga la colección versionada única con el LECTOR VIGENTE de
+/// producción (`clipping::parse_collection_cases`, el mismo que
+/// usan la prueba nativa, el oráculo wasmtime, el Worker web,
+/// Node y el invitado WASM tras BEG-070). Sin copia paralela: ni
+/// los casos ni los resultados esperados viven en este
+/// laboratorio. Un corpus mal formado se rechaza con el error
+/// declarado del lector (nombre de línea y caso), nunca se
+/// ignora ni se sustituye en silencio.
+pub fn cargar_coleccion() -> Result<Vec<clipping::CollectionCase>, String> {
+    let ruta = ruta_coleccion();
+    let texto = std::fs::read_to_string(&ruta)
+        .map_err(|e| format!("leer {}: {e}", ruta.display()))?;
+    clipping::parse_collection_cases(&texto)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn coleccion() -> Vec<clipping::CollectionCase> {
+        cargar_coleccion().expect("colección v1 válida")
+    }
+
     #[test]
-    fn copia_dorada_igual_a_produccion() {
-        // La copia del medidor debe ser EXACTAMENTE la matriz de
-        // producción (o este test declara la deriva).
-        assert_eq!(CASOS_DORADOS, clipping::CASES);
+    fn los_18_heredados_siguen_dentro_de_los_23() {
+        // Alcance explícito (BEG-077): los 18 casos anteriores a
+        // BEG-070 ocupan los primeros puestos de la colección v1,
+        // en el mismo orden y vigentes; el resto son los 5 que
+        // BEG-070 añadió. Si la colección cambia, este test lo
+        // declara en vez de dejar al laboratorio contra una
+        // matriz vieja.
+        let casos = coleccion();
+        assert_eq!(casos.len(), 23, "colección v1: 18 heredados + 5 de BEG-070");
+        let nombres: Vec<&str> = casos.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            &nombres[..CASOS_HEREDADOS.len()],
+            CASOS_HEREDADOS,
+            "los 18 heredados deben abrir la colección, en orden"
+        );
+        for nombre in CASOS_HEREDADOS {
+            let caso = casos
+                .iter()
+                .find(|c| c.name == *nombre)
+                .unwrap_or_else(|| panic!("heredado {nombre} ausente"));
+            assert!(caso.valid, "heredado {nombre} debe seguir siendo válido");
+        }
+        assert_eq!(
+            &nombres[CASOS_HEREDADOS.len()..],
+            [
+                "falsa_correlacion_a",
+                "falsa_correlacion_b",
+                "invalido_unidad",
+                "escala_max_exacta",
+                "escala_sobre_max",
+            ],
+            "los 5 casos añadidos por BEG-070, en orden"
+        );
+    }
+
+    #[test]
+    fn corpus_mal_formado_se_rechaza() {
+        // Un caso mal formado se RECHAZA con el error declarado
+        // del lector vigente (no se ignora): sin cabecera, tipo
+        // desconocido, duplicado y colección truncada sin FIN.
+        let malos = [
+            "",
+            "CASO\tx\tvalido\nWIRE\nH\tev\tcomplete\nESPERADO\nS\tbegira.clipping/1\tev\t0\t0\t0\t0\nFIN\n",
+            "# beg070-casos version=1\nCASO\tx\tinventado\nWIRE\nH\tev\tcomplete\nESPERADO\nS\tbegira.clipping/1\tev\t0\t0\t0\t0\nFIN\n",
+            "# beg070-casos version=1\nCASO\tx\tvalido\nWIRE\nH\tev\tcomplete\n",
+            "# beg070-casos version=1\nCASO\tx\tvalido\nWIRE\nH\tev\tcomplete\nESPERADO\nS\tbegira.clipping/1\tev\t0\t0\t0\t0\nFIN\nCASO\tx\tvalido\nWIRE\nH\tev\tcomplete\nESPERADO\nS\tbegira.clipping/1\tev\t0\t0\t0\t0\nFIN\n",
+        ];
+        for (i, malo) in malos.iter().enumerate() {
+            assert!(
+                clipping::parse_collection_cases(malo).is_err(),
+                "corpus mal formado {i} debe rechazarse"
+            );
+        }
     }
 
     #[test]
     fn ida_y_vuelta_tipado_conserva_el_resumen() {
-        // Para cada caso dorado: cable -> Batch -> tipado -> Batch
-        // -> resumen -> tipado -> Summary -> TSV == dorado. Sin red:
-        // la equivalencia de la conversión queda fijada aquí y la
+        // Para cada caso válido de la colección versionada:
+        // cable -> Batch -> tipado -> Batch -> resumen -> tipado
+        // -> Summary -> TSV == ESPERADO de la colección (el mismo
+        // veredicto que la superficie nativa, que comprueba la
+        // misma colección en `src/clipping.rs`). Sin red: la
+        // equivalencia de la conversión queda fijada aquí y la
         // de transporte la ejercita `beg038-medir`.
-        for (nombre, wire, esperado) in CASOS_DORADOS {
-            let lote = clipping::parse_wire(wire).expect("caso válido");
+        for caso in coleccion().iter().filter(|c| c.valid) {
+            let lote = clipping::parse_wire(&caso.wire).expect("caso válido");
             let tipado = lote_cliente_a_servidor(&batch_a_tipado(&lote));
             let reconstruido = batch_desde_tipado(&tipado).expect("tipado válido");
-            assert_eq!(&reconstruido, &lote, "caso {nombre}");
+            assert_eq!(&reconstruido, &lote, "caso {}", caso.name);
             let resumen = clipping::evaluate(&reconstruido);
             let resumen_tipado = resumen_servidor_a_cliente(&resumen_a_tipado(&resumen));
             let resumen_vuelta = resumen_desde_tipado(&resumen_tipado).expect("resumen válido");
             assert_eq!(
                 &clipping::render_tsv(&resumen_vuelta),
-                esperado,
-                "caso {nombre}"
+                &caso.expected,
+                "caso {}",
+                caso.name
+            );
+        }
+    }
+
+    #[test]
+    fn casos_invalidos_se_rechazan_como_en_nativo() {
+        // Los casos `invalido` de la colección no producen
+        // veredicto: el lector de cable vigente los rechaza y la
+        // línea X resultante es la ESPERADO de la colección, el
+        // mismo contraste que hace la prueba nativa.
+        let casos = coleccion();
+        let invalidos: Vec<&clipping::CollectionCase> =
+            casos.iter().filter(|c| !c.valid).collect();
+        assert_eq!(invalidos.len(), 2, "invalido_unidad y escala_sobre_max");
+        for caso in invalidos {
+            let err = clipping::evaluate_wire(&caso.wire)
+                .expect_err(&format!("caso {} debe ser inválido", caso.name));
+            assert_eq!(err.kind(), "invalid_batch", "caso {}", caso.name);
+            let reason: String = err
+                .to_string()
+                .chars()
+                .filter(|c| *c != '\t' && *c != '\n')
+                .collect();
+            assert_eq!(
+                format!("X\t{}\t{reason}\n", err.kind()),
+                caso.expected,
+                "caso {}",
+                caso.name
             );
         }
     }
@@ -537,8 +570,13 @@ mod tests {
     fn tipado_invalido_se_rechaza_antes_de_evaluar() {
         // Unidad fuera del vocabulario y escala cero en el tipado:
         // rechazo declarado, sin veredicto (espejo del cable local).
+        let casos = coleccion();
+        let primer_valido = casos
+            .iter()
+            .find(|c| c.valid)
+            .expect("la colección tiene casos válidos");
         let mut tipado = lote_cliente_a_servidor(&batch_a_tipado(
-            &clipping::parse_wire(CASOS_DORADOS[0].1).expect("caso válido"),
+            &clipping::parse_wire(&primer_valido.wire).expect("caso válido"),
         ));
         tipado.entries[0].measured.as_mut().unwrap().units = "yd".to_string();
         assert!(matches!(
@@ -546,7 +584,7 @@ mod tests {
             Err(ErrorRemoto::LoteInvalido(_))
         ));
         let mut tipado = lote_cliente_a_servidor(&batch_a_tipado(
-            &clipping::parse_wire(CASOS_DORADOS[0].1).expect("caso válido"),
+            &clipping::parse_wire(&primer_valido.wire).expect("caso válido"),
         ));
         tipado.entries[0].measured.as_mut().unwrap().scale_permille = 0;
         assert!(matches!(
