@@ -1058,11 +1058,18 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
                 Ok(input) => {
                     let report = representation::compare(&input.request, &input.samples);
                     let reference = internal_measure::reference_from(&input.samples);
+                    // BEG-091: la caja observada del artefacto de la
+                    // operación acota la vinculación de la muestra.
+                    let observed_box = internal_measure::observed_export_box(
+                        &input.samples,
+                        &input.origin.operation,
+                    );
                     let mut origin = internal_measure::explain(
                         &input.origin,
                         &input.bridge,
                         input.internal_measure.as_ref(),
                         reference,
+                        observed_box,
                         report.verdict,
                         report.stage,
                         &report.clipping,

@@ -708,12 +708,18 @@ pub fn resolve(reference: &SelectionRef, source: &mut dyn SceneSource) -> Resolu
                     .to_string(),
             };
         }
-        let expected_next = offset
-            .saturating_add(page.elements.len())
-            .min(page.total);
+        // BEG-091: la página debe avanzar y caber en el total
+        // declarado. `nextOffset` es exactamente el fin de la
+        // ventana (sin recorte por el mínimo, que enmascaraba
+        // páginas más anchas que el total) y, antes del fin, debe
+        // superar el offset: una página vacía sin avance no es un
+        // escaneo, es una lista incoherente.
+        let page_end = offset.checked_add(page.elements.len());
         if page.offset != offset
             || page.elements.len() > MAX_PAGE_LIMIT
-            || page.next_offset != expected_next
+            || page_end.is_none_or(|end| end > page.total)
+            || page_end.is_none_or(|end| page.next_offset != end)
+            || (page.next_offset < page.total && page.next_offset <= offset)
         {
             return Resolution::ReadFailed {
                 reason: "página incoherente (offset/nextOffset/total)".to_string(),
@@ -1172,6 +1178,24 @@ mod tests {
         fn page(&mut self, stamp: Stamp, jsons: &[&str], total: usize, offset: usize) {
             let elements: Vec<ContractElement> = jsons.iter().map(|j| Self::element(j)).collect();
             let next_offset = offset.saturating_add(elements.len()).min(total);
+            self.pages.push_back(PageRead {
+                stamp,
+                elements,
+                total,
+                offset,
+                next_offset,
+                dropped_fields: vec!["bounds".to_string(), "meta".to_string()],
+            });
+        }
+        fn page_raw(
+            &mut self,
+            stamp: Stamp,
+            jsons: &[&str],
+            total: usize,
+            offset: usize,
+            next_offset: usize,
+        ) {
+            let elements: Vec<ContractElement> = jsons.iter().map(|j| Self::element(j)).collect();
             self.pages.push_back(PageRead {
                 stamp,
                 elements,
@@ -1678,6 +1702,57 @@ mod tests {
         assert!(json.contains(r#""outcome":"no_bridge""#), "{json}");
         assert!(json.contains(r#""bridge_state":"unknown""#), "{json}");
         assert_eq!(doble.get_calls + doble.page_calls, 0, "sin declaración no hay lecturas: {json}");
+    }
+
+    const BOX_SIN_VINCULO: &str = r#"{"id":"box-2","kind":"rectangle","order":0,
+        "label":{"text":null,"source":"none"},
+        "meta":{"name":null,"alt":null,"description":null},
+        "bounds":{"x":0.0,"y":0.0,"width":90.0,"height":40.0,"angle":0.0},
+        "frame":null,"groups":[],"locked":false,"container":null,"directed":false,
+        "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+        "capabilities":{"readable":true,"editable":true}}"#;
+    const TEXT_DE_BOX2: &str = r#"{"id":"txt-9","kind":"text","order":5,
+        "label":{"text":"Texto de box-2","source":"text"},
+        "meta":{"name":null,"alt":null,"description":null},
+        "bounds":{"x":0.0,"y":0.0,"width":60.0,"height":10.0,"angle":0.0},
+        "frame":null,"groups":[],"locked":false,"container":"box-2","directed":false,
+        "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+        "capabilities":{"readable":true,"editable":true}}"#;
+
+    #[test]
+    fn pagina_sin_avance_detiene_el_escaneo_sin_resolver() {
+        // BEG-091: página vacía con nextOffset == offset habiendo
+        // total pendiente no es continuación válida del escaneo.
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), BOX_SIN_VINCULO);
+        doble.page_raw(DobleFiel::stamp("7", "100%"), &[], 2, 0, 0);
+        doble.page_raw(DobleFiel::stamp("7", "100%"), &[TEXT_DE_BOX2], 2, 0, 1);
+        let out = resolve(&reference("box-2"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""outcome":"read_failed""#), "{json}");
+        assert!(!json.contains("Texto de box-2"), "{json}");
+        assert_eq!(doble.page_calls, 1, "falla en la primera página: {json}");
+    }
+
+    #[test]
+    fn pagina_mas_ancha_que_el_total_detiene_el_escaneo() {
+        // total=1 pero la ventana trae 2 elementos y nextOffset=1
+        // (recorte por el mínimo): la página se sale del total.
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), BOX_SIN_VINCULO);
+        doble.page_raw(
+            DobleFiel::stamp("7", "100%"),
+            &[TEXT_2, TEXT_DE_BOX2],
+            1,
+            0,
+            1,
+        );
+        let out = resolve(&reference("box-2"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""outcome":"read_failed""#), "{json}");
+        assert!(!json.contains("Texto de box-2"), "{json}");
     }
 
     #[test]

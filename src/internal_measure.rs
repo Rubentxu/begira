@@ -67,6 +67,16 @@
 //! esta máquina no hay medida `autorizada` real que informar, y
 //! los tests usan el doble fiel etiquetado, nunca presentado
 //! como real.
+//!
+//! BEG-091 — la muestra vincula además a la caja observada: su
+//! `export_box` debe ser exactamente la caja (`available`) de la
+//! muestra de la etapa que la operación describe (`export-svg` →
+//! SVG, `export-png` → PNG). Sin caja observada o con una caja
+//! declarada distinta, el origen queda indeterminado
+//! (`not_assertable`: `missing_observed_box` /
+//! `export_box_not_observed`), conservando el diagnóstico de
+//! representación; nunca se atribuye medición/caja de otra
+//! exportación.
 
 use crate::clipping::Measurement;
 use crate::nextdraw::{self, BridgeStatus, Stamp};
@@ -244,6 +254,23 @@ pub fn reference_from(samples: &[StageSample]) -> Option<Measurement> {
         .and_then(|s| s.measured)
 }
 
+/// Caja observada en el artefacto de la operación declarada
+/// (BEG-091): la caja (`available`) de la muestra de etapa que la
+/// operación de exportación describe —SVG para `export-svg`, PNG
+/// para `export-png`—. Sin esa muestra o sin su caja no hay caja
+/// observada contra la que vincular la medida interna.
+pub fn observed_export_box(samples: &[StageSample], operation: &str) -> Option<Measurement> {
+    let stage = match operation {
+        "export-svg" => Stage::Svg,
+        "export-png" => Stage::Png,
+        _ => return None,
+    };
+    samples
+        .iter()
+        .find(|s| s.stage == stage)
+        .and_then(|s| s.available)
+}
+
 fn push_reason(reasons: &mut Vec<String>, reason: &str) {
     if !reasons.iter().any(|r| r == reason) {
         reasons.push(reason.to_string());
@@ -283,6 +310,7 @@ pub fn explain(
     bridge: &BridgeStatus,
     sample: Option<&InternalMeasureSample>,
     reference: Option<Measurement>,
+    observed_box: Option<Measurement>,
     verdict: VerdictKind,
     stage: Option<Stage>,
     clipping: &ClippingMatrix,
@@ -374,6 +402,24 @@ pub fn explain(
         report.status = OriginStatus::NotAssertable;
         return report;
     };
+    // BEG-091: la muestra solo acota el origen si su caja de
+    // exportación es exactamente la caja observada en el
+    // artefacto de la operación. Una caja declarada distinta de
+    // la observada describe otra exportación: la causa queda
+    // indeterminada (`not_assertable`), nunca atribuida.
+    let Some(observed_box) = observed_box else {
+        push_reason(&mut report.not_assertable_reasons, "missing_observed_box");
+        report.status = OriginStatus::NotAssertable;
+        return report;
+    };
+    if sample.export_box != observed_box {
+        push_reason(
+            &mut report.not_assertable_reasons,
+            "export_box_not_observed",
+        );
+        report.status = OriginStatus::NotAssertable;
+        return report;
+    }
     let compatible = sample.measured.units == reference.units
         && sample.export_box.units == reference.units
         && sample.measured.scale_permille == reference.scale_permille
@@ -740,11 +786,15 @@ mod tests {
         sample: &InternalMeasureSample,
         verdict: VerdictKind,
     ) -> OriginReport {
+        // Por defecto la caja observada es la declarada por la
+        // muestra (vinculación exacta); los casos BEG-091 de caja
+        // no observada llaman a `explain` directamente.
         explain(
             &request(),
             &BridgeStatus::Available,
             Some(sample),
             Some(meas(90000, Unit::Px)),
+            Some(sample.export_box),
             verdict,
             Some(Stage::Png),
             &matrix(),
@@ -826,6 +876,7 @@ mod tests {
             },
             Some(&s),
             Some(meas(90000, Unit::Px)),
+            Some(s.export_box),
             VerdictKind::RecorteExclusivoPng,
             Some(Stage::Png),
             &matrix(),
@@ -846,6 +897,7 @@ mod tests {
             &BridgeStatus::Available,
             None,
             Some(meas(90000, Unit::Px)),
+            None,
             VerdictKind::RecorteExclusivoPng,
             Some(Stage::Png),
             &matrix(),
@@ -870,5 +922,53 @@ mod tests {
             "{r:?}"
         );
         assert_eq!(r.origin, None, "{r:?}");
+    }
+
+    #[test]
+    fn caja_declarada_distinta_de_la_observada_deja_el_origen_indeterminado() {
+        // BEG-091: la muestra declara export_box 50000, pero la
+        // caja observada en el artefacto es 60000: describe otra
+        // exportación y no acota origen alguno.
+        let s = sample(meas(90000, Unit::Px), meas(50000, Unit::Px));
+        let r = explain(
+            &request(),
+            &BridgeStatus::Available,
+            Some(&s),
+            Some(meas(90000, Unit::Px)),
+            Some(meas(60000, Unit::Px)),
+            VerdictKind::RecorteExclusivoPng,
+            Some(Stage::Png),
+            &matrix(),
+        );
+        assert_eq!(r.status, OriginStatus::NotAssertable, "{r:?}");
+        assert_eq!(r.origin, None, "{r:?}");
+        assert!(
+            r.not_assertable_reasons
+                .contains(&"export_box_not_observed".to_string()),
+            "{r:?}"
+        );
+        assert_eq!(r.internal_presence, "presente", "{r:?}");
+    }
+
+    #[test]
+    fn sin_caja_observada_el_origen_no_se_afirma() {
+        let s = sample(meas(90000, Unit::Px), meas(60000, Unit::Px));
+        let r = explain(
+            &request(),
+            &BridgeStatus::Available,
+            Some(&s),
+            Some(meas(90000, Unit::Px)),
+            None,
+            VerdictKind::RecorteExclusivoPng,
+            Some(Stage::Png),
+            &matrix(),
+        );
+        assert_eq!(r.status, OriginStatus::NotAssertable, "{r:?}");
+        assert_eq!(r.origin, None, "{r:?}");
+        assert!(
+            r.not_assertable_reasons
+                .contains(&"missing_observed_box".to_string()),
+            "{r:?}"
+        );
     }
 }

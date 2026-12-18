@@ -228,6 +228,53 @@ fn sin_declaracion_de_disponibilidad_no_resuelve_y_lo_dice() {
     assert!(!stdout.contains("Hola"), "{stdout}");
 }
 
+// ── BEG-091: página con avance y límites válidos ──
+
+const BOX_SIN_VINCULO: &str = r#"{"id":"box-1","kind":"rectangle","label":{"text":null,"source":"none"},"container":null,"bindings":{"boundText":null}}"#;
+const TEXT_EN_PAGINA: &str = r#"{"id":"txt-9","kind":"text","label":{"text":"Texto en página","source":"text"},"container":"box-1","bindings":{"boundText":null}}"#;
+const TEXT_OTRO: &str = r#"{"id":"txt-2","kind":"text","label":{"text":"Otro texto","source":"text"},"container":null,"bindings":{"boundText":null}}"#;
+const STAMP_7: &str = r#"{"instance":"inst-a","document":"doc-a","source":"webmcp-doc-a","revision":"7","view":"100%"}"#;
+
+fn page_line(elements: &[&str], total: usize, offset: usize, next_offset: usize) -> String {
+    format!(
+        r#"{{"op":"queryTextPage","stamp":{STAMP_7},"elements":[{}],"total":{total},"offset":{offset},"nextOffset":{next_offset}}}"#,
+        elements.join(",")
+    )
+}
+
+#[test]
+fn pagina_sin_avance_no_resuelve_por_el_respaldo() {
+    // Primera página vacía sin avance (nextOffset == offset < total)
+    // y segunda página offset 0 con el texto: la primera página ya
+    // invalida el escaneo; el texto no se atribuye.
+    let stdin = with_availability(&[
+        get_line("box-1", STAMP_7, BOX_SIN_VINCULO),
+        page_line(&[], 2, 0, 0),
+        page_line(&[TEXT_EN_PAGINA, TEXT_OTRO], 2, 0, 2),
+    ]);
+    let out = resolve(&stdin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains(r#""outcome":"read_failed""#), "{stdout}");
+    assert!(!stdout.contains("Texto en página"), "{stdout}");
+    assert!(!stdout.contains(r#""resolved":true"#), "{stdout}");
+}
+
+#[test]
+fn pagina_mas_ancha_que_el_total_no_resuelve() {
+    // total=1 pero la ventana trae 2 elementos: la página excede
+    // el total declarado aunque nextOffset quede en el mínimo.
+    let stdin = with_availability(&[
+        get_line("box-1", STAMP_7, BOX_SIN_VINCULO),
+        page_line(&[TEXT_OTRO, TEXT_EN_PAGINA], 1, 0, 1),
+    ]);
+    let out = resolve(&stdin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains(r#""outcome":"read_failed""#), "{stdout}");
+    assert!(!stdout.contains("Texto en página"), "{stdout}");
+}
+
 #[test]
 fn zoom_distinto_entre_contenedor_y_texto_detiene() {
     const STAMP_A_100: &str =

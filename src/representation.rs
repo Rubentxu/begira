@@ -49,6 +49,14 @@
 //! Antes de BEG-063, «solo SVG» y «SVG+PNG» caían en
 //! `desviacion-de-pantalla` y «pantalla+SVG» en
 //! `divergencia-sin-recorte` en PNG: el alcance no se distinguía.
+//!
+//! BEG-091 — la copia de origen se valida por artefacto: una
+//! muestra `authorized-copy` solo vale si la copia declarada es
+//! exactamente el destino exigido (cambiar solo el origen
+//! invalida, aunque el campo destino cuadre). Documento,
+//! revisión, escala y selección (contenedor/texto) ya se exigían
+//! por muestra contra la petición; una mezcla cualquiera de esas
+//! dimensiones invalida en vez de atribuir.
 
 use crate::clipping::{self, Measurement, Unit};
 use crate::nextdraw::{self, Stamp};
@@ -527,6 +535,14 @@ pub fn compare(request: &ComparisonRequest, samples: &[StageSample]) -> Report {
                 if copy_id.is_empty() || !valid_token(copy_id) =>
             {
                 push_reason(&mut reasons, format!("invalid_origin:{name}"));
+            }
+            // BEG-091: la copia de origen declarada debe ser el
+            // destino exigido. Cambiar solo el origen (otra copia,
+            // aunque el campo destino cuadre) mezcla artefactos de
+            // copias distintas y invalida la comparación.
+            SampleOrigin::AuthorizedCopy { copy_id } if *copy_id != request.destination => {
+                push_reason(&mut reasons, format!("copy_origin_mismatch:{name}"));
+                equivalence.destination = false;
             }
             SampleOrigin::LiveDocumentExport => {
                 push_reason(&mut reasons, format!("export_from_live_document:{name}"));

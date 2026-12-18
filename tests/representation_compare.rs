@@ -422,6 +422,92 @@ fn matriz_recorte_ocho_combinaciones_cada_destino_distinguido() {
     }
 }
 
+// ── BEG-091: cada artefacto validado en su copia de origen ──
+// Cambiar solo un campo de control sobre la escena recortada en
+// PNG (que sin el cambio atribuye recorte-exclusivo-png) debe
+// invalidar la comparación en vez de atribuir: origen (copia),
+// documento, revisión (arriba), escala (arriba) y selección.
+
+#[test]
+fn origen_copia_distinta_invalida_aunque_el_destino_cuadre() {
+    let mut s = base();
+    s[2] = sample(
+        "png",
+        r#"{"authorized-copy":"copia-ajena"}"#,
+        "Excalifont",
+        1000,
+        90000,
+        60000,
+        false,
+        STAMP,
+    );
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""verdict":"comparacion-invalida""#), "{text}");
+    assert!(text.contains(r#""causa_acotada":false"#), "{text}");
+    assert!(text.contains(r#""stage":null"#), "{text}");
+    assert!(text.contains("copy_origin_mismatch:png"), "{text}");
+    assert!(text.contains(r#""destination":false"#), "{text}");
+    assert!(text.contains(r#""clipping_scope":"no-afirmable""#), "{text}");
+}
+
+#[test]
+fn copias_de_origen_distintas_entre_artefactos_invalidan() {
+    let mut s = base();
+    s[1] = sample("svg", r#"{"authorized-copy":"copia-a"}"#, "Excalifont", 1000, 90000, 120000, false, STAMP);
+    s[2] = sample("png", r#"{"authorized-copy":"copia-b"}"#, "Excalifont", 1000, 90000, 60000, false, STAMP);
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""verdict":"comparacion-invalida""#), "{text}");
+    assert!(text.contains("copy_origin_mismatch:svg"), "{text}");
+    assert!(text.contains("copy_origin_mismatch:png"), "{text}");
+}
+
+#[test]
+fn documento_distinto_en_un_artefacto_invalida() {
+    const STAMP_DOC_B: &str = r#"{"instance":"inst-a","document":"doc-b","source":"webmcp-doc-a","revision":"7","view":"100%"}"#;
+    let mut s = base();
+    s[2] = sample("png", COPY, "Excalifont", 1000, 90000, 60000, false, STAMP_DOC_B);
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""verdict":"comparacion-invalida""#), "{text}");
+    assert!(text.contains("identity_mismatch:png"), "{text}");
+    assert!(text.contains(r#""identity":false"#), "{text}");
+}
+
+#[test]
+fn seleccion_distinta_en_un_artefacto_invalida() {
+    let mut s = base();
+    s[2] = sample("png", COPY, "Excalifont", 1000, 90000, 60000, false, STAMP)
+        .replacen(r#""text_id":"txt-1""#, r#""text_id":"txt-2""#, 1);
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""verdict":"comparacion-invalida""#), "{text}");
+    assert!(text.contains("link_mismatch:png"), "{text}");
+    assert!(text.contains(r#""link":false"#), "{text}");
+}
+
+#[test]
+fn destino_distinto_en_un_artefacto_invalida() {
+    let mut s = base();
+    s[2] = sample("png", COPY, "Excalifont", 1000, 90000, 60000, false, STAMP)
+        .replacen(
+            r#""destination":"copia-beg-019""#,
+            r#""destination":"copia-ajena""#,
+            1,
+        );
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""verdict":"comparacion-invalida""#), "{text}");
+    assert!(text.contains("destination_mismatch:png"), "{text}");
+    assert!(text.contains(r#""destination":false"#), "{text}");
+}
+
 #[test]
 fn escala_incompatible_declara_recorte_no_afirmable() {
     // Escala 2000 en PNG frente a 1000 en el pedido: sin afirmar
