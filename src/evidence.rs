@@ -36,6 +36,14 @@
 //! con [`ManualClock`]; en producción se usa [`SystemClock`]. La ventana
 //! no es segura por sí misma entre hilos: quien la comparte la protege
 //! con un `Mutex` (como hace `serve` con el resto del estado).
+//!
+//! BEG-081: una marca puede congelar además la frontera de bytes
+//! de terminal ([`crate::pressure::Fence`]) en el mismo instante:
+//! pendientes, en vuelo, aplicados y descartados. Con descarte
+//! en la época vigente —o algo aún sin aplicar— la marca es
+//! parcial (`complete:false`) aunque la cola ya se vacíe; una
+//! resincronización acreditada después abre marcas futuras
+//! plenas sin alterar la ya congelada.
 
 // Parte de la API (fuente `Session`, `record_gap`, `ManualClock`, getters)
 // la consumirá la integración con BEG-002; el binario actual aún no la
@@ -477,17 +485,35 @@ pub struct Mark {
     pub facts: Vec<Fact>,
     pub dropped_facts: u64,
     pub dropped_bytes: u64,
+    /// Frontera de terminal al congelar (BEG-081): bytes aún en
+    /// cola. Ceros en una marca sin frontera asociada.
+    pub terminal_pending_bytes: u64,
+    /// Bytes retirados aún sin aplicar al congelar.
+    pub terminal_in_flight_bytes: u64,
+    /// Bytes ya aplicados (`ack`) al congelar.
+    pub terminal_applied_bytes: u64,
+    /// Bytes de terminal descartados acumulados al congelar.
+    pub terminal_discarded_bytes: u64,
+    /// Descartados desde la resincronización acreditada vigente.
+    pub terminal_discarded_since_resync: u64,
+    /// Época de resincronización acreditada al congelar.
+    pub terminal_resync_epoch: u64,
+    /// `true` si la frontera era parcial (algo sin aplicar o un
+    /// descarte en la época): la marca no es completa aunque la
+    /// evidencia esté íntegra y la cola ya se haya vaciado.
+    pub terminal_partial: bool,
     /// `true` si la rotación expulsó hechos anteriores a lo retenido.
     pub truncated: bool,
     pub gaps: Vec<Gap>,
 }
 
 impl Mark {
-    /// Reconstrucción fiel desde el inicio de la sesión: sin huecos y
-    /// sin truncamiento. Una marca vacía recién creada es completa
+    /// Reconstrucción fiel desde el inicio de la sesión: sin huecos,
+    /// sin truncamiento y con la frontera de terminal plena
+    /// (BEG-081). Una marca vacía recién creada es completa
     /// (no se ha perdido nada), pero no contiene captura alguna.
     pub fn is_complete(&self) -> bool {
-        self.gaps.is_empty() && !self.truncated
+        self.gaps.is_empty() && !self.truncated && !self.terminal_partial
     }
 
     pub fn to_json(&self) -> String {
@@ -515,7 +541,7 @@ impl Mark {
             .collect::<Vec<_>>()
             .join(",");
         let mut out = format!(
-            "{{\"mark_id\":{},\"instance\":{},\"epochs\":[{}],\"frozen_at_ms\":{},\"session_started_at_ms\":{},\"complete\":{},\"truncated\":{},\"dropped_facts\":{},\"dropped_bytes\":{},\"facts\":[{}],\"gaps\":[{}]",
+            "{{\"mark_id\":{},\"instance\":{},\"epochs\":[{}],\"frozen_at_ms\":{},\"session_started_at_ms\":{},\"complete\":{},\"truncated\":{},\"dropped_facts\":{},\"dropped_bytes\":{},\"terminal\":{{\"pending_bytes\":{},\"in_flight_bytes\":{},\"applied_bytes\":{},\"discarded_bytes\":{},\"discarded_since_resync\":{},\"resync_epoch\":{},\"partial\":{}}},\"facts\":[{}],\"gaps\":[{}]",
             self.id,
             json_string(self.instance.as_str()),
             epochs_json,
@@ -525,6 +551,13 @@ impl Mark {
             self.truncated,
             self.dropped_facts,
             self.dropped_bytes,
+            self.terminal_pending_bytes,
+            self.terminal_in_flight_bytes,
+            self.terminal_applied_bytes,
+            self.terminal_discarded_bytes,
+            self.terminal_discarded_since_resync,
+            self.terminal_resync_epoch,
+            self.terminal_partial,
             facts_json,
             gaps_json,
         );
@@ -579,12 +612,14 @@ pub fn render_marks_json(marks: &[&Mark]) -> String {
         .iter()
         .map(|m| {
             format!(
-                "{{\"mark_id\":{},\"frozen_at_ms\":{},\"fact_count\":{},\"dropped_facts\":{},\"complete\":{}}}",
+                "{{\"mark_id\":{},\"frozen_at_ms\":{},\"fact_count\":{},\"dropped_facts\":{},\"complete\":{},\"terminal_partial\":{},\"terminal_discarded_since_resync\":{}}}",
                 m.id,
                 m.frozen_at_ms,
                 m.facts.len(),
                 m.dropped_facts,
                 m.is_complete(),
+                m.terminal_partial,
+                m.terminal_discarded_since_resync,
             )
         })
         .collect::<Vec<_>>()
@@ -739,6 +774,20 @@ impl<C: Clock> EvidenceWindow<C> {
     /// ventana no la alteran. Sobre una ventana sin hechos devuelve
     /// una marca vacía que no reclama captura alguna.
     pub fn mark(&mut self) -> Mark {
+        self.mark_inner(None)
+    }
+
+    /// Como [`EvidenceWindow::mark`], pero congela además la
+    /// frontera de terminal dada (BEG-081): pendientes, en vuelo,
+    /// aplicados y descartados de ese instante. Si la frontera
+    /// era parcial, la marca lo declara para siempre
+    /// (`terminal_partial`, `complete:false`) aunque la cola se
+    /// vacíe o se resincronice después.
+    pub fn mark_with_fence(&mut self, fence: &crate::pressure::Fence) -> Mark {
+        self.mark_inner(Some(fence))
+    }
+
+    fn mark_inner(&mut self, fence: Option<&crate::pressure::Fence>) -> Mark {
         let now = self.clock.now_ms();
         self.evict_expired(now);
         let facts: Vec<Fact> = self.facts.iter().cloned().collect();
@@ -768,6 +817,15 @@ impl<C: Clock> EvidenceWindow<C> {
             facts,
             dropped_facts: self.dropped_facts,
             dropped_bytes: self.dropped_bytes,
+            terminal_pending_bytes: fence.map(|f| f.pending_bytes).unwrap_or(0),
+            terminal_in_flight_bytes: fence.map(|f| f.in_flight_bytes).unwrap_or(0),
+            terminal_applied_bytes: fence.map(|f| f.applied_bytes).unwrap_or(0),
+            terminal_discarded_bytes: fence.map(|f| f.discarded_bytes).unwrap_or(0),
+            terminal_discarded_since_resync: fence
+                .map(|f| f.discarded_since_resync)
+                .unwrap_or(0),
+            terminal_resync_epoch: fence.map(|f| f.resync_epoch).unwrap_or(0),
+            terminal_partial: fence.map(|f| f.is_partial()).unwrap_or(false),
             truncated,
             gaps,
         };
@@ -1281,6 +1339,66 @@ mod tests {
         assert!(list.contains(&format!("\"mark_id\":{}", mark.id)), "{list}");
         assert!(list.contains("\"dropped_facts\":1"), "{list}");
         assert!(list.contains("\"complete\":false"), "{list}");
+    }
+
+    #[test]
+    fn marca_con_frontera_terminal_parcial_y_resync_sin_reescribir() {
+        // BEG-081 AC1+AC2+AC3 en la marca: la frontera congela
+        // pendientes/aplicados/descartados; con descarte la marca
+        // es parcial aunque la cola ya esté vacía; tras acreditar
+        // la resincronización, la marca nueva es plena y la
+        // anterior almacenada sigue parcial. Control sin pérdidas:
+        // frontera plena y marca completa.
+        use crate::pressure::{Coalesce, SourceKind};
+        let clock = ManualClock::new(0);
+        let mut w = EvidenceWindow::new(WindowConfig::default(), instance("inst-a"), clock);
+        rec(&mut w, "a");
+        let q = crate::pressure::PressureQueue::new();
+        let full = q.fence();
+        assert!(full.is_complete());
+        let control = w.mark_with_fence(&full);
+        assert!(control.is_complete(), "control sin pérdidas: {control:?}");
+        assert_eq!(control.terminal_applied_bytes, 0);
+        // Saturación con descarte y drenado completo.
+        for i in 0..crate::pressure::MAX_PENDING {
+            q.offer(SourceKind::Domain, &format!("op-{i}"), b"d".to_vec(), Coalesce::Replace);
+        }
+        assert_eq!(
+            q.offer(SourceKind::Domain, "op-extra", b"xy".to_vec(), Coalesce::Replace),
+            crate::pressure::OfferOutcome::DroppedOverflow
+        );
+        while let Some(d) = q.take_next(Some(std::time::Duration::from_secs(2))) {
+            assert!(q.ack(d.seq));
+        }
+        let drained_partial = q.fence();
+        assert_eq!(drained_partial.pending, 0);
+        assert!(drained_partial.is_partial(), "drenada pero con descarte");
+        let partial = w.mark_with_fence(&drained_partial);
+        assert!(!partial.is_complete(), "la marca no finge integridad: {partial:?}");
+        assert!(partial.terminal_partial);
+        assert_eq!(partial.terminal_discarded_bytes, 2);
+        assert_eq!(partial.terminal_discarded_since_resync, 2);
+        assert_eq!(partial.terminal_applied_bytes, crate::pressure::MAX_PENDING as u64);
+        let json = partial.to_json();
+        assert!(json.contains("\"complete\":false"), "{json}");
+        assert!(json.contains("\"discarded_since_resync\":2"), "{json}");
+        assert!(json.contains("\"partial\":true"), "{json}");
+        // Resincronización acreditada: marca futura plena, la
+        // almacenada no se reescribe.
+        q.offer(SourceKind::Pty, "pty-stream", b"\x1bc".to_vec(), Coalesce::Append);
+        let ris = q.take_next(Some(std::time::Duration::from_secs(2))).unwrap();
+        assert!(q.ack(ris.seq));
+        q.accredit_resync(ris.seq);
+        let recovered = w.mark_with_fence(&q.fence());
+        assert!(recovered.is_complete(), "época íntegra: {recovered:?}");
+        assert_eq!(recovered.terminal_resync_epoch, 1);
+        assert_eq!(recovered.terminal_discarded_bytes, 2, "el acumulado se conserva");
+        let stored = w.get_mark(partial.id).expect("la marca parcial sigue");
+        assert!(!stored.is_complete());
+        assert!(stored.terminal_partial);
+        let list = render_marks_json(&w.marks());
+        assert!(list.contains("\"terminal_partial\":true"), "{list}");
+        assert!(list.contains("\"terminal_partial\":false"), "{list}");
     }
 
     #[test]
