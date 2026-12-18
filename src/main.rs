@@ -4008,10 +4008,14 @@ fn cmd_repetition(args: &[String]) -> i32 {
     }
     let stdin = std::io::stdin();
     let reader = std::io::BufReader::new(stdin.lock());
-    let attempts = match repetition::read_attempts_streaming(reader, |line| {
+    // BEG-089: se conservan las líneas físicas para que un error
+    // semántico (id repetido, campo vacío) cite la línea original
+    // contando también las líneas en blanco, igual que un error
+    // de sintaxis ya citaba la suya.
+    let indexed = match repetition::read_attempts_streaming_with_lines(reader, |line| {
         repetition_attempt_from_line(line).map_err(|reason| reason.to_string())
     }) {
-        Ok(attempts) => attempts,
+        Ok(indexed) => indexed,
         Err(error) => {
             eprintln!(
                 "begira repetition: línea {} inválida ({}); nada evaluado",
@@ -4020,17 +4024,29 @@ fn cmd_repetition(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if attempts.is_empty() {
+    if indexed.is_empty() {
         eprintln!("begira repetition: sin intentos en stdin; nada que evaluar");
         return 1;
     }
-    match repetition::evaluate_attempts_owned(attempts, None) {
+    let (lines, attempts): (Vec<usize>, Vec<repetition::AttemptObservation>) =
+        indexed.into_iter().unzip();
+    match repetition::evaluate_attempts_owned_with_lines(attempts, &lines, None) {
         Ok(report) => {
             println!("{}", report.to_json());
             0
         }
         Err(error) => {
-            eprintln!("begira repetition: {} ({error:?})", error.as_str());
+            match &error {
+                repetition::RepetitionError::InvalidObservation(reason) => {
+                    eprintln!(
+                        "begira repetition: {} ({reason}); nada evaluado",
+                        error.as_str()
+                    );
+                }
+                _ => {
+                    eprintln!("begira repetition: {} ({error:?})", error.as_str());
+                }
+            }
             1
         }
     }

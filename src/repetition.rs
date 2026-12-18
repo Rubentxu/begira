@@ -60,6 +60,13 @@
 //! intentos a sus grupos sin clonarlos. El informe observable no
 //! cambia para datos equivalentes.
 //!
+//! Recuento reconstruible (BEG-089): cada grupo declara sus
+//! intentos confirmados sobre el total («2 de 3») en hechos y en
+//! texto, una espera ausente (`null`/`sin espera medida`) nunca
+//! se lee como cero medido, y los errores semánticos de la vía
+//! indexada citan la línea física original, cuenten o no las
+//! líneas en blanco.
+//!
 //! Límites declarados: este módulo no certifica recorridos
 //! humanos (como BEG-008) ni decide defectos; ordena hechos y
 //! deja la decisión en la comprobación que falta por hipótesis.
@@ -298,8 +305,28 @@ pub struct AttemptReadError {
 /// presenta como evaluación válida.
 pub fn read_attempts_streaming<R, F>(
     reader: R,
-    mut parse_line: F,
+    parse_line: F,
 ) -> Result<Vec<AttemptObservation>, AttemptReadError>
+where
+    R: BufRead,
+    F: FnMut(&str) -> Result<AttemptObservation, String>,
+{
+    Ok(read_attempts_streaming_with_lines(reader, parse_line)?
+        .into_iter()
+        .map(|(_, attempt)| attempt)
+        .collect())
+}
+
+/// Como [`read_attempts_streaming`] pero conservando, junto a
+/// cada intento, su línea física original (1-based, contando
+/// las líneas en blanco) (BEG-089): permite que un error
+/// semántico posterior a la lectura —un id repetido, un campo
+/// vacío— cite la línea del fichero de entrada y no solo la
+/// posición en la lista ya filtrada.
+pub fn read_attempts_streaming_with_lines<R, F>(
+    reader: R,
+    mut parse_line: F,
+) -> Result<Vec<(usize, AttemptObservation)>, AttemptReadError>
 where
     R: BufRead,
     F: FnMut(&str) -> Result<AttemptObservation, String>,
@@ -315,7 +342,7 @@ where
             continue;
         }
         match parse_line(&line) {
-            Ok(attempt) => attempts.push(attempt),
+            Ok(attempt) => attempts.push((line_number, attempt)),
             Err(reason) => {
                 return Err(AttemptReadError {
                     line: line_number,
@@ -328,11 +355,27 @@ where
 }
 
 fn validate(attempts: &[AttemptObservation]) -> Result<(), RepetitionError> {
+    validate_with_lines(attempts, None)
+}
+
+/// Como la validación ordinaria, pero si se conocen las líneas
+/// físicas de cada intento (BEG-089) el motivo cita además la
+/// línea original del intento erróneo —la segunda aparición en
+/// un id repetido—, contando también las líneas en blanco del
+/// origen. Sin líneas conocidas el motivo no cambia.
+fn validate_with_lines(
+    attempts: &[AttemptObservation],
+    lines: Option<&[usize]>,
+) -> Result<(), RepetitionError> {
     if attempts.is_empty() {
         return Err(RepetitionError::Empty);
     }
+    let at_line = |base: String, index: usize| match lines.and_then(|l| l.get(index)) {
+        Some(n) => format!("{base} (línea física {n})"),
+        None => base,
+    };
     let mut seen: HashSet<&str> = HashSet::new();
-    for a in attempts {
+    for (index, a) in attempts.iter().enumerate() {
         for (field, value) in [
             ("id", a.id.as_str()),
             ("intention", a.intention.as_str()),
@@ -341,23 +384,23 @@ fn validate(attempts: &[AttemptObservation]) -> Result<(), RepetitionError> {
             ("reproduction", a.reproduction.as_str()),
         ] {
             if value.trim().is_empty() {
-                return Err(RepetitionError::InvalidObservation(format!(
-                    "campo_{field}_vacio_en_{}",
-                    a.id
+                return Err(RepetitionError::InvalidObservation(at_line(
+                    format!("campo_{field}_vacio_en_{}", a.id),
+                    index,
                 )));
             }
         }
         if !seen.insert(a.id.as_str()) {
-            return Err(RepetitionError::InvalidObservation(format!(
-                "id_duplicado_{}",
-                a.id
+            return Err(RepetitionError::InvalidObservation(at_line(
+                format!("id_duplicado_{}", a.id),
+                index,
             )));
         }
         if let Some(ins) = &a.inspection {
             if ins.rule.trim().is_empty() {
-                return Err(RepetitionError::InvalidObservation(format!(
-                    "regla_vacia_en_{}",
-                    a.id
+                return Err(RepetitionError::InvalidObservation(at_line(
+                    format!("regla_vacia_en_{}", a.id),
+                    index,
                 )));
             }
         }
@@ -450,6 +493,14 @@ impl HypothesisAssessment {
 /// peticiones de ayuda, cada intento conservado por separado.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupFacts {
+    /// Total de intentos del grupo (BEG-089): el denominador del
+    /// recuento «confirmados de total».
+    pub total_attempts: usize,
+    /// Intentos con respuesta `confirmed` (BEG-089): el
+    /// numerador del recuento «confirmados de total». Cuenta
+    /// intentos, no operaciones distintas: dos confirmaciones
+    /// de la misma operación suman dos.
+    pub confirmed_attempts: usize,
     /// Secuencia de esperas observadas por intento, en orden.
     pub waits_ms: Vec<Option<u64>>,
     /// Clase de respuesta por intento (`null` = sin respuesta).
@@ -492,7 +543,9 @@ impl GroupFacts {
             None => "null".to_string(),
         };
         format!(
-            "{{\"esperas_ms\":[{}],\"espera_maxima_ms\":{},\"respuestas\":[{}],\"operaciones_confirmadas_distintas\":{},\"confirmaciones_sin_operacion\":{},\"intentos_sin_respuesta\":{},\"intentos_aceptados_pendientes\":{},\"secuencia_de_ayuda\":[{}]}}",
+            "{{\"intentos_total\":{},\"intentos_confirmados\":{},\"esperas_ms\":[{}],\"espera_maxima_ms\":{},\"respuestas\":[{}],\"operaciones_confirmadas_distintas\":{},\"confirmaciones_sin_operacion\":{},\"intentos_sin_respuesta\":{},\"intentos_aceptados_pendientes\":{},\"secuencia_de_ayuda\":[{}]}}",
+            self.total_attempts,
+            self.confirmed_attempts,
             waits.join(","),
             max_wait,
             responses.join(","),
@@ -705,24 +758,32 @@ fn group_facts(attempts: &[AttemptObservation]) -> GroupFacts {
     let mut confirmed_operations: Vec<String> = Vec::new();
     let mut seen_operations: HashSet<&str> = HashSet::new();
     let mut confirmations_without_operation = 0usize;
+    // BEG-089: el recuento «confirmados de total» cuenta intentos
+    // confirmados (con o sin id), no operaciones distintas.
+    let mut confirmed_attempts = 0usize;
     let mut no_response_attempts = Vec::new();
     let mut accepted_attempts = Vec::new();
     for a in attempts {
         match a.response {
-            Some(DomainKind::Confirmed) => match &a.operation {
-                Some(op) => {
-                    if seen_operations.insert(op.as_str()) {
-                        confirmed_operations.push(op.clone());
+            Some(DomainKind::Confirmed) => {
+                confirmed_attempts += 1;
+                match &a.operation {
+                    Some(op) => {
+                        if seen_operations.insert(op.as_str()) {
+                            confirmed_operations.push(op.clone());
+                        }
                     }
+                    None => confirmations_without_operation += 1,
                 }
-                None => confirmations_without_operation += 1,
-            },
+            }
             Some(DomainKind::Accepted) => accepted_attempts.push(a.id.clone()),
             Some(DomainKind::Rejected) => {}
             None => no_response_attempts.push(a.id.clone()),
         }
     }
     GroupFacts {
+        total_attempts: attempts.len(),
+        confirmed_attempts,
         waits_ms: attempts.iter().map(|a| a.observed_wait_ms).collect(),
         responses: attempts
             .iter()
@@ -858,12 +919,23 @@ fn assess_group(
             Vec::new(),
         )
     } else if !facts.no_response_attempts.is_empty() {
+        // BEG-089: una espera ausente no se presenta como medida
+        // (y menos como cero): el texto distingue «sin espera
+        // medida» de «espera medida de N ms», igual que el JSON
+        // distingue `null` de `0`.
+        let wait_fact = match attempts[0].observed_wait_ms {
+            Some(wait) => format!(
+                "Único intento {} con espera medida de {wait} ms y sin respuesta observada: compatible con un envío pendiente o no llegado; la ausencia de respuesta no se convierte ni en éxito ni en defecto.",
+                facts.no_response_attempts.join(", ")
+            ),
+            None => format!(
+                "Único intento {} sin espera medida y sin respuesta observada: compatible con un envío pendiente o no llegado; la ausencia de respuesta no se convierte ni en éxito ni en defecto.",
+                facts.no_response_attempts.join(", ")
+            ),
+        };
         (
             HypothesisStance::SupportedByFacts,
-            vec![format!(
-                "Único intento {} con espera medida y sin respuesta observada: compatible con un envío pendiente o no llegado; la ausencia de respuesta no se convierte ni en éxito ni en defecto.",
-                facts.no_response_attempts.join(", ")
-            )],
+            vec![wait_fact],
             Vec::new(),
         )
     } else {
@@ -902,12 +974,18 @@ fn assess_group(
     };
 
     // — Confirmaciones de negocio distintas —
+    // BEG-089: toda rama abre con el recuento reconstruible
+    // «confirmados de total» (p. ej. «2 de 3 intentos
+    // confirmados»), para que la conclusión se lea desde el
+    // recuento y no desde el número de operaciones distintas.
+    let confirmed = facts.confirmed_attempts;
+    let total = facts.total_attempts;
     let distinct = facts.confirmed_operations.len();
     let (distinct_stance, mut distinct_support, mut distinct_against) = if distinct >= 2 {
         (
             HypothesisStance::SupportedByFacts,
             vec![format!(
-                "Dos o más operaciones confirmadas distintas en el mismo paso ({}): cada intento quedó confirmado por separado.",
+                "{confirmed} de {total} intentos confirmados: dos o más operaciones confirmadas distintas en el mismo paso ({}): cada intento quedó confirmado por separado.",
                 facts.confirmed_operations.join(", ")
             )],
             Vec::new(),
@@ -917,7 +995,7 @@ fn assess_group(
             HypothesisStance::UndeterminedByFacts,
             Vec::new(),
             vec![format!(
-                "{} confirmación(es) sin identificador de operación: sin ids no se puede distinguir si son trabajos distintos o avisos de la misma operación.",
+                "{confirmed} de {total} intentos confirmados, con {} confirmación(es) sin identificador de operación: sin ids no se puede distinguir si son trabajos distintos o avisos de la misma operación.",
                 facts.confirmations_without_operation
             )],
         )
@@ -926,8 +1004,7 @@ fn assess_group(
             HypothesisStance::ContradictedByFacts,
             Vec::new(),
             vec![format!(
-                "Solo {} operación(es) confirmada(s) distinta(s) en el grupo: no hay dos confirmaciones de negocio diferentes que comparar.",
-                distinct
+                "{confirmed} de {total} intentos confirmados: solo {distinct} operación(es) confirmada(s) distinta(s) en el grupo: no hay dos confirmaciones de negocio diferentes que comparar."
             )],
         )
     };
@@ -947,7 +1024,7 @@ fn assess_group(
             )
         } else {
             format!(
-                "Obtener el identificador de operación de cada confirmación del paso «{step_id}» (hoy: {} intento(s) confirmado(s) sin id) y repetir el cruce en el registro de negocio.",
+                "Obtener el identificador de operación de cada confirmación del paso «{step_id}» (hoy: {confirmed} de {total} intentos confirmados, {} intento(s) confirmado(s) sin id) y repetir el cruce en el registro de negocio.",
                 facts.confirmations_without_operation
             )
         },
@@ -1105,6 +1182,30 @@ pub fn evaluate_attempts_owned(
 ) -> Result<EvaluationReport, RepetitionError> {
     validate(&attempts)?;
     check_criterion(criterion)?;
+    evaluate_owned_validated(attempts, criterion)
+}
+
+/// Como [`evaluate_attempts_owned`] pero con las líneas físicas
+/// de cada intento ([`read_attempts_streaming_with_lines`],
+/// BEG-089): un error semántico cita la línea original del
+/// intento —contando también las líneas en blanco del origen—
+/// en vez de perderse tras el filtrado de líneas vacías. Produce
+/// exactamente el mismo informe que la vía ordinaria cuando los
+/// datos son válidos.
+pub fn evaluate_attempts_owned_with_lines(
+    attempts: Vec<AttemptObservation>,
+    lines: &[usize],
+    criterion: Option<&ExternalCriterion>,
+) -> Result<EvaluationReport, RepetitionError> {
+    validate_with_lines(&attempts, Some(lines))?;
+    check_criterion(criterion)?;
+    evaluate_owned_validated(attempts, criterion)
+}
+
+fn evaluate_owned_validated(
+    attempts: Vec<AttemptObservation>,
+    criterion: Option<&ExternalCriterion>,
+) -> Result<EvaluationReport, RepetitionError> {
     let findings = build_clusters(&attempts);
     // Primera pasada prestada: asigna cada intento a su grupo
     // (índice de grupo) sin mover nada todavía.
@@ -1862,5 +1963,282 @@ mod tests {
         assert_eq!(por_valor.findings[0].screens, ["caja", "resumen"]);
         assert_eq!(por_valor.findings[1].attempt_ids, ["a3"]);
         assert_eq!(por_valor.findings[1].screens, ["caja"]);
+    }
+
+    /// BEG-089 (AC#1): dos confirmados de tres se expresan como
+    /// «2 de 3» en hechos (JSON) y en el texto de la hipótesis,
+    /// contando intentos confirmados —no operaciones distintas—:
+    /// dos confirmaciones de la misma operación también suman dos.
+    #[test]
+    fn dos_confirmados_de_tres_se_expresan_como_dos_de_tres() {
+        let attempts = vec![
+            attempt(
+                "m1",
+                "pagar",
+                "confirmar-pago",
+                "caja",
+                Some(0),
+                Some(DomainKind::Confirmed),
+                Some("pago-1"),
+            ),
+            attempt(
+                "m2",
+                "pagar",
+                "confirmar-pago",
+                "caja",
+                None,
+                Some(DomainKind::Confirmed),
+                Some("pago-2"),
+            ),
+            attempt(
+                "m3",
+                "pagar",
+                "confirmar-pago",
+                "caja",
+                Some(500),
+                Some(DomainKind::Rejected),
+                None,
+            ),
+        ];
+        let report = evaluate_attempts(&attempts, None).unwrap();
+        let group = report.group("pagar", "confirmar-pago").unwrap();
+        assert_eq!(group.facts.total_attempts, 3);
+        assert_eq!(group.facts.confirmed_attempts, 2);
+        let json = report.to_json();
+        assert!(json.contains("\"intentos_total\":3"), "{json}");
+        assert!(json.contains("\"intentos_confirmados\":2"), "{json}");
+        assert!(json.contains("\"esperas_ms\":[0,null,500]"), "{json}");
+        let distinct = group
+            .hypothesis(HypothesisKind::DistinctBusinessConfirmations)
+            .unwrap();
+        assert_eq!(distinct.stance, HypothesisStance::SupportedByFacts);
+        assert!(
+            distinct
+                .supporting_facts
+                .iter()
+                .any(|f| f.contains("2 de 3 intentos confirmados")),
+            "{:?}",
+            distinct.supporting_facts
+        );
+
+        // Misma operación confirmada dos veces: hay 2 intentos
+        // confirmados de 3 aunque solo 1 operación distinta.
+        let same_op = vec![
+            attempt(
+                "s1",
+                "pagar",
+                "confirmar-pago",
+                "caja",
+                Some(100),
+                Some(DomainKind::Confirmed),
+                Some("pago-1"),
+            ),
+            attempt(
+                "s2",
+                "pagar",
+                "confirmar-pago",
+                "caja",
+                Some(100),
+                Some(DomainKind::Confirmed),
+                Some("pago-1"),
+            ),
+            attempt(
+                "s3",
+                "pagar",
+                "confirmar-pago",
+                "caja",
+                Some(100),
+                Some(DomainKind::Rejected),
+                None,
+            ),
+        ];
+        let report = evaluate_attempts(&same_op, None).unwrap();
+        let group = report.group("pagar", "confirmar-pago").unwrap();
+        assert_eq!(group.facts.confirmed_attempts, 2, "cuenta intentos, no ops");
+        assert_eq!(group.facts.confirmed_operations.len(), 1);
+        let distinct = group
+            .hypothesis(HypothesisKind::DistinctBusinessConfirmations)
+            .unwrap();
+        assert!(
+            distinct
+                .contradicting_facts
+                .iter()
+                .any(|f| f.contains("2 de 3 intentos confirmados")),
+            "{:?}",
+            distinct.contradicting_facts
+        );
+        assert!(
+            report.to_json().contains("\"intentos_confirmados\":2"),
+            "{}",
+            report.to_json()
+        );
+    }
+
+    /// BEG-089 (AC#2): una espera ausente se distingue de un cero
+    /// medido en el texto de la hipótesis y en el JSON (null
+    /// frente a 0, nunca «con espera medida» sin medida ni 0
+    /// por defecto). Con criterio externo, la nota citada también
+    /// separa «sin medida que comparar» de «0 ms no supera».
+    #[test]
+    fn espera_ausente_se_distingue_de_cero_medido() {
+        let sin_tiempo = vec![attempt(
+            "s1",
+            "guardar",
+            "confirmar",
+            "editor",
+            None,
+            None,
+            None,
+        )];
+        let con_cero = vec![attempt(
+            "s1",
+            "guardar",
+            "confirmar",
+            "editor",
+            Some(0),
+            None,
+            None,
+        )];
+
+        let sin = evaluate_attempts(&sin_tiempo, None).unwrap();
+        let pending_sin = sin
+            .group("guardar", "confirmar")
+            .unwrap()
+            .hypothesis(HypothesisKind::SingleSubmitPending)
+            .unwrap();
+        assert!(
+            pending_sin
+                .supporting_facts
+                .iter()
+                .any(|f| f.contains("sin espera medida y sin respuesta")),
+            "{:?}",
+            pending_sin.supporting_facts
+        );
+        assert!(
+            !pending_sin
+                .supporting_facts
+                .iter()
+                .any(|f| f.contains("con espera medida")),
+            "ausente jamás se presenta como medida: {:?}",
+            pending_sin.supporting_facts
+        );
+        let json_sin = sin.to_json();
+        assert!(
+            json_sin.contains("\"espera_observada_ms\":null"),
+            "{json_sin}"
+        );
+        assert!(json_sin.contains("\"esperas_ms\":[null]"), "{json_sin}");
+        assert!(json_sin.contains("\"espera_maxima_ms\":null"), "{json_sin}");
+
+        let cero = evaluate_attempts(&con_cero, None).unwrap();
+        let pending_cero = cero
+            .group("guardar", "confirmar")
+            .unwrap()
+            .hypothesis(HypothesisKind::SingleSubmitPending)
+            .unwrap();
+        assert!(
+            pending_cero
+                .supporting_facts
+                .iter()
+                .any(|f| f.contains("espera medida de 0 ms")),
+            "{:?}",
+            pending_cero.supporting_facts
+        );
+        let json_cero = cero.to_json();
+        assert!(
+            json_cero.contains("\"espera_observada_ms\":0"),
+            "{json_cero}"
+        );
+        assert!(json_cero.contains("\"esperas_ms\":[0]"), "{json_cero}");
+        assert!(json_cero.contains("\"espera_maxima_ms\":0"), "{json_cero}");
+
+        let criterion = ExternalCriterion {
+            source: "Guía interna de guardado (2026-11)".to_string(),
+            max_wait_ms: Some(2_000),
+        };
+        let sin_c = evaluate_attempts(&sin_tiempo, Some(&criterion)).unwrap();
+        let gesto_sin = sin_c
+            .group("guardar", "confirmar")
+            .unwrap()
+            .hypothesis(HypothesisKind::IntendedGesture)
+            .unwrap();
+        assert!(
+            gesto_sin
+                .supporting_facts
+                .iter()
+                .any(|f| f.contains("ningún intento trae espera medida que comparar")),
+            "{:?}",
+            gesto_sin.supporting_facts
+        );
+        let cero_c = evaluate_attempts(&con_cero, Some(&criterion)).unwrap();
+        let gesto_cero = cero_c
+            .group("guardar", "confirmar")
+            .unwrap()
+            .hypothesis(HypothesisKind::IntendedGesture)
+            .unwrap();
+        assert!(
+            gesto_cero
+                .supporting_facts
+                .iter()
+                .any(|f| f.contains("espera máxima observada (0 ms) no supera")),
+            "{:?}",
+            gesto_cero.supporting_facts
+        );
+    }
+
+    /// BEG-089 (AC#3): un error semántico cita la línea física
+    /// original contando también las líneas en blanco, tanto en
+    /// la lectura indexada como al evaluar por la vía por valor
+    /// con líneas; la vía sin líneas conserva el motivo anterior.
+    #[test]
+    fn error_semantico_indica_la_linea_fisica_original() {
+        use std::io::Cursor;
+        let parse = |line: &str| {
+            Ok(attempt(
+                line,
+                "pago",
+                "confirmar",
+                "caja",
+                Some(10),
+                Some(DomainKind::Confirmed),
+                Some("op-1"),
+            ))
+        };
+        // Línea 1 en blanco, «uno» en la 2, blanco en la 3 y el
+        // duplicado en la 4: la posición filtrada sería 2.
+        let indexed =
+            read_attempts_streaming_with_lines(Cursor::new("\nuno\n\nuno\n"), parse).unwrap();
+        assert_eq!(
+            indexed.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            [2, 4],
+            "las líneas en blanco cuentan"
+        );
+        let (lines, attempts): (Vec<usize>, Vec<AttemptObservation>) = indexed.into_iter().unzip();
+        let err = evaluate_attempts_owned_with_lines(attempts.clone(), &lines, None).unwrap_err();
+        match &err {
+            RepetitionError::InvalidObservation(reason) => assert!(
+                reason.contains("línea física 4"),
+                "el duplicado es la línea física 4: {reason}"
+            ),
+            other => panic!("motivo inesperado: {other:?}"),
+        }
+        // Sin líneas conocidas el motivo no inventa ninguna.
+        let err = evaluate_attempts_owned(attempts, None).unwrap_err();
+        match &err {
+            RepetitionError::InvalidObservation(reason) => {
+                assert_eq!(reason, "id_duplicado_uno", "{reason}");
+            }
+            other => panic!("motivo inesperado: {other:?}"),
+        }
+        // Un campo vacío también cita su línea física.
+        let vacio = vec![attempt("v1", "pago", "confirmar", "", Some(10), None, None)];
+        let err = evaluate_attempts_owned_with_lines(vacio, &[3], None).unwrap_err();
+        match &err {
+            RepetitionError::InvalidObservation(reason) => assert!(
+                reason.contains("línea física 3"),
+                "el campo vacío es la línea física 3: {reason}"
+            ),
+            other => panic!("motivo inesperado: {other:?}"),
+        }
     }
 }
