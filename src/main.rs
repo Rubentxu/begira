@@ -87,6 +87,7 @@ mod remote;
 mod repetition;
 mod save_watch;
 mod screen;
+mod seam_measure;
 mod serve;
 mod shoulder;
 mod situation;
