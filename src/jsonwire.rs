@@ -32,6 +32,25 @@
 //! es el mismo: la entrada es `&str`, luego todo segmento es
 //! UTF-8 válido, y toda entrada inválida sigue dando `Err(())`.
 
+// BEG-117:DECLARATIONS-BEGIN — Declaraciones explícitas de las
+// cotas del wire (fuente de verdad consumida por el parser y el
+// renderizador de abajo y leída por generar-contratos.mjs). Cambiar
+// un valor aquí cambia el wire y exige regenerar docs/contratos.md;
+// renombrar la función que aplica la cota no cambia el documento
+// (su etiqueta declarada vive en WIRE_BOUNDS).
+pub const MAX_PARSE_DEPTH: usize = 32;
+pub const SURROGATE_MIN: u32 = 0xd800;
+pub const SURROGATE_MAX: u32 = 0xe000;
+pub const MAX_SAFE_INTEGER: f64 = 9.0e15;
+/// Cotas documentadas: constante y etiqueta declarada de la función
+/// que la aplica.
+pub const WIRE_BOUNDS: &[(&str, &str)] = &[
+    ("MAX_PARSE_DEPTH", "parse_value"),
+    ("SURROGATE_RANGE", "parse_string"),
+    ("MAX_SAFE_INTEGER", "render_into"),
+];
+// BEG-117:DECLARATIONS-END
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -145,7 +164,7 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
 }
 
 fn parse_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<Json, ()> {
-    if depth > 32 {
+    if depth > MAX_PARSE_DEPTH {
         return Err(());
     }
     skip_ws(b, pos);
@@ -303,7 +322,7 @@ fn parse_string(b: &[u8], pos: &mut usize) -> Result<String, ()> {
                         }
                         // Los surrogates aislados no se aceptan: el
                         // protocolo solo necesita ASCII y rutas.
-                        if (0xd800..0xe000).contains(&code) {
+                        if (SURROGATE_MIN..SURROGATE_MAX).contains(&code) {
                             return Err(());
                         }
                         out.push(char::from_u32(code).ok_or(())?);
@@ -341,7 +360,7 @@ fn render_into(value: &Json, out: &mut String) {
         Json::Null => out.push_str("null"),
         Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Json::Num(n) => {
-            if n.fract() == 0.0 && *n >= -9.0e15 && *n <= 9.0e15 {
+            if n.fract() == 0.0 && *n >= -MAX_SAFE_INTEGER && *n <= MAX_SAFE_INTEGER {
                 out.push_str(&(*n as i64).to_string());
             } else {
                 out.push_str(&format!("{n}"));
