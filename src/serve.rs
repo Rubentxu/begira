@@ -1797,6 +1797,72 @@ impl Inner {
         (200, "OK", body)
     }
 
+    /// `GET /v1/health` (BEG-122): salud y errores de la
+    /// aplicación activa como proyección explicativa sobre la
+    /// situación (BEG-121), sin colectores nuevos: observación
+    /// del proceso hijo bajo demanda (BEG-028, como `/process`),
+    /// foto del libro de presión de cola (BEG-031), copias
+    /// acotadas de las trazas saneadas (BEG-029) y contexto OBI
+    /// almacenado (BEG-030). La identidad de la sesión en `serve`
+    /// conoce proceso y ejecutable, pero ninguna ventana
+    /// consentida: la situación lo declara
+    /// `identity_unverifiable:window_id` en vez de rellenarlo.
+    /// Sin contenido de red ni secretos: solo sale lo que los
+    /// productores ya saneados exponen.
+    fn health_explain(&self) -> (u16, &'static str, String) {
+        let (identity, observation) = {
+            let guard = self.process.lock().unwrap();
+            match guard.as_ref() {
+                Some(watch) => {
+                    let observed = watch.observe();
+                    let process = watch.identity().clone();
+                    let app_name = process
+                        .exe
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    (
+                        crate::process::ObservedIdentity::new(app_name, None, process),
+                        Some(observed),
+                    )
+                }
+                None => (
+                    crate::process::ObservedIdentity::new(
+                        None,
+                        None,
+                        crate::process::ProcessIdentity {
+                            pid: 0,
+                            start_ticks: None,
+                            scope: None,
+                            uid: None,
+                            cwd: None,
+                            exe: None,
+                        },
+                    ),
+                    None,
+                ),
+            }
+        };
+        let queue = self.pressure.snapshot();
+        let store = self.traces.lock().unwrap();
+        let snapshots: Vec<crate::otlp::TraceSnapshot> = store
+            .trace_ids()
+            .iter()
+            .filter_map(|id| store.snapshot(id))
+            .collect();
+        let counters = store.obi_counters();
+        let explanation = crate::health::HealthExplanation::build(crate::health::HealthInputs {
+            identity: &identity,
+            observation: observation.as_ref(),
+            queue: Some(&queue),
+            traces: Some(&snapshots),
+            obi: Some((store.obi_config(), &counters, crate::obi::monotonic_now_ms())),
+        });
+        drop(store);
+        (200, "OK", explanation.to_json())
+    }
+
     /// `POST /remote/invite?...` (BEG-036, solo socket local):
     /// crea una invitación de solo lectura ligada a (instancia,
     /// destinatario, caducidad). El token se entrega solo aquí.
@@ -3099,6 +3165,7 @@ fn respond(
         Some(Route::Traces) => inner.otlp_list(),
         Some(Route::TraceExplain) => inner.otlp_explain(&req.target),
         Some(Route::ObiStatus) => inner.obi_status(),
+        Some(Route::Health) => inner.health_explain(),
         Some(Route::Screen) => match &inner.screen {
             None => (
                 409,

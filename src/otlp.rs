@@ -855,6 +855,20 @@ impl TraceStore {
         crate::obi::status_json_at(&self.obi_config, &self.obi_counters, self.mono_now_ms())
     }
 
+    /// Configuración OBI declarada al arrancar (BEG-122): la
+    /// lee la proyección de salud para declarar la ausencia
+    /// del productor sin sondear nada.
+    pub fn obi_config(&self) -> &ObiConfig {
+        &self.obi_config
+    }
+
+    /// Contadores OBI almacenados (BEG-122): solo cantidades,
+    /// sin contenido; la disponibilidad la deriva quien lee
+    /// con su reloj monotónico, como `obi_status_json`.
+    pub fn obi_counters(&self) -> ObiCounters {
+        self.obi_counters
+    }
+
     fn obi_summary_json(&self) -> String {
         crate::obi::summary_json_at(&self.obi_config, &self.obi_counters, self.mono_now_ms())
     }

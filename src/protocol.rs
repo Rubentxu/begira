@@ -211,6 +211,13 @@ pub enum Route {
     /// detectado por evidencia, contadores y explicación del
     /// límite. Solo lectura; su ausencia nunca bloquea la sesión.
     ObiStatus,
+    /// BEG-122: salud y errores de la aplicación activa
+    /// (`GET /v1/health`): proyección explicativa sobre la
+    /// situación (BEG-121) que unifica proceso/PSI (BEG-028),
+    /// presión de cola (BEG-031), trazas saneadas (BEG-029) y
+    /// contexto OBI opcional (BEG-030), con ausencia de
+    /// productor explícita y sin contenido de red ni secretos.
+    Health,
     /// BEG-036: invitación remota de solo lectura, solo sobre el
     /// socket local del propietario. `POST /remote/invite?
     /// recipient=ID&ttl_ms=N` la crea (el token se entrega una vez);
@@ -288,6 +295,7 @@ impl Request {
             "/v1/traces" => Some(Route::Traces),
             "/v1/traces/explain" => Some(Route::TraceExplain),
             "/v1/obi/status" => Some(Route::ObiStatus),
+            "/v1/health" => Some(Route::Health),
             "/remote/invite" => Some(Route::RemoteInvite),
             "/remote/invites" => Some(Route::RemoteInvites),
             "/remote/validate" => Some(Route::RemoteValidate),
@@ -320,7 +328,9 @@ impl Request {
             Some(Route::FindingSave) => self.method == "POST",
             Some(Route::RemoteInvite) => self.method == "POST" || self.method == "DELETE",
             Some(Route::RemoteValidate) => self.method == "POST",
-            Some(Route::TraceExplain) | Some(Route::ObiStatus) => self.method == "GET",
+            Some(Route::TraceExplain) | Some(Route::ObiStatus) | Some(Route::Health) => {
+                self.method == "GET"
+            }
             Some(Route::Traces) => self.method == "GET" || self.method == "POST",
             Some(Route::Resize)
             | Some(Route::DomainCapabilities)

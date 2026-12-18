@@ -266,6 +266,13 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     reg(BasisKind::Rule, "situation.monotonic_revision", "regla: revisión monótona por identidad (aplicación/ventana/PID/generación); duplicada, tardía o en conflicto no reemplaza"),
     reg(BasisKind::Rule, "situation.coverage_required", "regla: solo es vigente lo afirmado por una fuente presente; la pérdida de cobertura retira lo afirmado solo por ella"),
     reg(BasisKind::Evidence, "situation.source_present", "evidencia: fuente declarada presente en el momento del evento"),
+    // health: proyección explicativa de salud/errores (BEG-122).
+    reg(BasisKind::Source, "health.process_psi", "fuente: observación del proceso hijo ya tomada (identidad, vivencia y PSI del grupo, process.rs)"),
+    reg(BasisKind::Source, "health.queue_pressure", "fuente: fotografía del libro de presión de cola ya tomada (pressure.rs)"),
+    reg(BasisKind::Source, "health.trace_spans", "fuente: tramos saneados ya almacenados (otlp.rs); solo campos de la lista cerrada, sin contenido de red ni secretos"),
+    reg(BasisKind::Source, "health.obi_counters", "fuente: configuración y contadores OBI almacenados (obi.rs); disponibilidad monotónica, jamás sondeada"),
+    reg(BasisKind::Rule, "health.error_signal", "regla: señal de error deducida del nombre conservado de la operación (segmento «error»); el status OTLP no se conserva (BEG-029) y jamás se presenta como observado"),
+    reg(BasisKind::Rule, "health.attribution", "regla: un error se atribuye a la aplicación solo por enlace de dominio explícito o service.name igual a la app de la identidad BEG-120; sin correspondencia queda no atribuido"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -699,8 +706,9 @@ impl Coverage {
 }
 
 /// Fila del inventario por módulo de `src/` preexistente a
-/// BEG-107 (39 ficheros, mas `situation` en BEG-121 = 40; el
-/// módulo `ontology` es este contrato).
+/// BEG-107 (39 ficheros, mas `situation` en BEG-121 y
+/// `health` en BEG-122 = 41; el módulo `ontology` es este
+/// contrato).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdapterInventory {
     pub adapter: &'static str,
@@ -730,6 +738,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "evidence", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ventana de evidencia en memoria con Source tipado propio; infraestructura de hechos, no exportación clasificada" },
     AdapterInventory { adapter: "findings", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — informe y persistencia de hallazgos desde fragmentos cerrados; no emite observaciones de adaptador" },
     AdapterInventory { adapter: "guide", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — máquina local de pasos de la guía; estado de sesión, no observación de un adaptador externo" },
+    AdapterInventory { adapter: "health", coverage: Coverage::AbsentDeclared, note: "decisión BEG-122: absent_declared — proyección explicativa de salud/errores sobre la situación (BEG-121) y los productores existentes, con sobre begira-health propio y bases registradas health.*; no emite observaciones de adaptador" },
     AdapterInventory { adapter: "internal_measure", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — medida interna de recorte sin capacidad de exportar por construcción (BEG-035); nada que clasificar en la frontera" },
     AdapterInventory { adapter: "jsonwire", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — codificación JSON única de los adaptadores; infraestructura de serialización, no productor" },
     AdapterInventory { adapter: "main", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — binario y subcomandos; composición de módulos, no adaptador de observación" },
@@ -1011,7 +1020,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 40);
+        assert_eq!(ADAPTER_INVENTORY.len(), 41);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1025,7 +1034,9 @@ mod tests {
         // y los ausentes justifican la ausencia declarada.
         for row in ADAPTER_INVENTORY {
             assert!(
-                row.note.contains("decisión BEG-112") || row.note.contains("decisión BEG-121"),
+                row.note.contains("decisión BEG-112")
+                    || row.note.contains("decisión BEG-121")
+                    || row.note.contains("decisión BEG-122"),
                 "{row:?}"
             );
             match row.coverage {

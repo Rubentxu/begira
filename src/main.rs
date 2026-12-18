@@ -58,6 +58,7 @@ mod evidence;
 mod garantias;
 mod findings;
 mod guide;
+mod health;
 mod internal_measure;
 mod jsonwire;
 mod mcp;
@@ -521,6 +522,10 @@ fn print_help() {
          \x20                                 solapamiento, sin señal, parcial)\n\
          \x20                                 en GET /v1/traces/explain?trace_id=ID;\n\
          \x20                                 listado en GET /v1/traces.\n\
+         \x20                                 Salud y errores de la aplicación\n\
+         \x20                                 activa (BEG-122), unificados sobre\n\
+         \x20                                 la situación (BEG-121), en\n\
+         \x20                                 GET /v1/health.\n\
          \n\
          begira obi-status --socket RUTA   Estado del adaptador OBI (BEG-030):\n\
          \x20                                servicio objetivo declarado con\n\
