@@ -427,3 +427,107 @@ fn wrong_server_identity_stays_unassociated() {
 
     cleanup_serve(&socket, &mut serve);
 }
+
+#[test]
+fn provenance_survives_client_exit_with_same_local_id_producers() {
+    // BEG-061 (DoD): dos productores con el MISMO id local (`srv`)
+    // pero emisores completos distintos (svc-a / svc-b) confirman
+    // por MCP la misma operación; al terminar cada cliente, la
+    // consulta de sesión conserva por hecho emisor, recurso y
+    // motivo autorizado, con ambos productores separados. Un caso
+    // sin coincidencia (ámbito distinto) y una respuesta ambigua
+    // (dos contenidos) quedan sin asociar en la sesión, declarados,
+    // sin filtrar sus motivos a la operación.
+    let socket = test_socket("prov");
+    let mut serve = spawn_serve(&socket);
+    wait_socket(&socket);
+    seed_accepted(&socket);
+
+    let cmd_a = stub_cmd(&[
+        "name=svc-a".into(),
+        "version=1.0".into(),
+        "scope=inst-1".into(),
+        "motive=motivo-alpha".into(),
+        "code=E_ALPHA".into(),
+    ]);
+    let cmd_b = stub_cmd(&[
+        "name=svc-b".into(),
+        "version=1.0".into(),
+        "scope=inst-1".into(),
+        "motive=motivo-beta".into(),
+        "code=E_BETA".into(),
+    ]);
+    let refs_a: Vec<&str> = cmd_a.iter().map(|s| s.as_str()).collect();
+    let refs_b: Vec<&str> = cmd_b.iter().map(|s| s.as_str()).collect();
+
+    // Mismo id local `srv` en ambos clientes (procesos que ya
+    // terminaron al volver cada llamada).
+    let out = run_query(&socket, "srv", "svc-a", "1.0", "inst-1", &refs_a);
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 0, "{body}");
+    assert!(body.contains("\"motive\":\"motivo-alpha\""), "{body}");
+    let out = run_query(&socket, "srv", "svc-b", "1.0", "inst-1", &refs_b);
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 0, "{body}");
+    assert!(body.contains("\"motive\":\"motivo-beta\""), "{body}");
+
+    // AC#1+#2: sin cliente vivo, la sesión sabe de qué recurso y
+    // emisor procede cada confirmación, con su motivo autorizado.
+    let op = operation_body(&socket);
+    assert!(op.contains("\"state\":\"conflict\""), "{op}");
+    assert_eq!(op.matches("\"kind\":\"").count(), 3, "{op}");
+    assert!(op.contains("\"server_id\":\"srv\""), "{op}");
+    assert!(op.contains("\"server_name\":\"svc-a\""), "{op}");
+    assert!(op.contains("\"server_name\":\"svc-b\""), "{op}");
+    assert!(op.contains("\"resource_uri\":\"app://rejections/op-9\""), "{op}");
+    assert!(op.contains("\"motive\":\"motivo-alpha\""), "{op}");
+    assert!(op.contains("\"motive\":\"motivo-beta\""), "{op}");
+    assert!(!op.contains("no-debe-salir"), "{op}");
+
+    // AC#3 sin coincidencia: otro ámbito no asocia; queda sin
+    // atribuir en la sesión con su procedencia, sin su motivo.
+    let cmd_c = stub_cmd(&[
+        "name=svc-a".into(),
+        "version=1.0".into(),
+        "scope=inst-2".into(),
+        "motive=motivo-gamma-secreto".into(),
+    ]);
+    let refs_c: Vec<&str> = cmd_c.iter().map(|s| s.as_str()).collect();
+    let out = run_query(&socket, "srv", "svc-a", "1.0", "inst-1", &refs_c);
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 1, "{body}");
+    assert!(body.contains("\"reason\":\"instance_mismatch\""), "{body}");
+    assert!(!body.contains("motivo-gamma-secreto"), "{body}");
+    let (status, snap) = http(&socket, "GET", "/domain/operations");
+    assert_eq!(status, 200, "{snap}");
+    assert!(snap.contains("\"reason\":\"provenance_mismatch\""), "{snap}");
+    assert!(snap.contains("\"server_name\":\"svc-a\""), "{snap}");
+    assert!(!snap.contains("motivo-gamma-secreto"), "{snap}");
+    let op = operation_body(&socket);
+    assert_eq!(op.matches("\"kind\":\"").count(), 3, "{op}");
+
+    // AC#3 ambigua: dos contenidos a la vez no se asocian; la
+    // sesión lo declara sin atribuir y sin ninguno de sus motivos.
+    let cmd_d = stub_cmd(&[
+        "name=svc-a".into(),
+        "version=1.0".into(),
+        "scope=inst-1".into(),
+        "motive=motivo-delta".into(),
+        "malformed=ambiguous".into(),
+    ]);
+    let refs_d: Vec<&str> = cmd_d.iter().map(|s| s.as_str()).collect();
+    let out = run_query(&socket, "srv", "svc-a", "1.0", "inst-1", &refs_d);
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 1, "{body}");
+    assert!(body.contains("\"reason\":\"ambiguous_response\""), "{body}");
+    assert!(!body.contains("motivo-delta"), "{body}");
+    let (status, snap) = http(&socket, "GET", "/domain/operations");
+    assert_eq!(status, 200, "{snap}");
+    assert!(snap.contains("\"reason\":\"ambiguous_emitter\""), "{snap}");
+    assert!(!snap.contains("motivo-delta"), "{snap}");
+    let op = operation_body(&socket);
+    assert_eq!(op.matches("\"kind\":\"").count(), 3, "{op}");
+    session_alive(&socket);
+
+    cleanup_serve(&socket, &mut serve);
+}

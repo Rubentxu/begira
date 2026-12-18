@@ -1090,7 +1090,10 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
 /// servidor externo elegido por la persona y, solo si instancia,
 /// objeto y operación verifican, reenvía el hecho a la sesión
 /// (`POST /domain/facts`, BEG-015) imprimiendo el resultado filtrado
-/// con su procedencia. Salida 0 solo si asoció y reenvió; 1 si el
+/// con su procedencia. El reenvío conserva la procedencia en la
+/// sesión (BEG-061): emisor completo, recurso y motivo autorizado
+/// sobreviven a este proceso, y un resultado sin asociar se declara
+/// allí sin atribuir. Salida 0 solo si asoció y reenvió; 1 si el
 /// resultado quedó sin asociar o el servidor falló (hecho declarado
 /// en stdout, sesión intacta); 2 uso incorrecto.
 fn cmd_mcp_query(args: &[String]) -> i32 {
@@ -1195,19 +1198,11 @@ fn cmd_mcp_query(args: &[String]) -> i32 {
         timeout_ms.unwrap_or(mcpclient::DEFAULT_TIMEOUT_MS),
     );
     let outcome = mcpclient::query_with_timeout(&decls, &selection, timeout);
-    let forwarded = match outcome.kind() {
-        Some(kind) => {
-            let target = format!(
-                "/domain/facts?instance={}&operation={}&kind={}",
-                selection.instance.as_str(),
-                selection.operation.as_str(),
-                kind.as_str()
-            );
-            match client::request(&socket, "POST", &target) {
-                Ok(resp) if resp.status == 200 => Some(true),
-                _ => Some(false),
-            }
-        }
+    let forwarded = match outcome.forward_target(&selection) {
+        Some(target) => Some(matches!(
+            client::request(&socket, "POST", &target),
+            Ok(resp) if resp.status == 200
+        )),
         None => None,
     };
     println!("{}", outcome.to_json(forwarded));

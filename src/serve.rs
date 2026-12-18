@@ -1254,7 +1254,7 @@ impl Inner {
                     "domain_unattributed",
                     &format!(
                         "kind={} reason={} instance={} operation={}",
-                        fact.kind.as_str(),
+                        fact.kind.map(|k| k.as_str()).unwrap_or("unknown"),
                         fact.reason.as_str(),
                         instance,
                         operation

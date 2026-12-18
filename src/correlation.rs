@@ -64,6 +64,17 @@
 //! identificadores viajan en la query sin percent-decoding, como
 //! el resto del protocolo: no deben contener `&` (el productor de
 //! prueba los restringe a `[A-Za-z0-9._-]`).
+//! - **Procedencia MCP (BEG-061)**: un hecho reenviado por el
+//!   cliente de BEG-021 puede declarar su emisor completo
+//!   (`src_server`/`src_name`/`src_version`), el recurso
+//!   (`src_resource`) y el motivo autorizado (`src_motive`/
+//!   `src_code`), percent-encoded y truncados al ingerir
+//!   ([`McpProvenance`]). La procedencia viaja con cada hecho
+//!   retenido, así que la consulta de sesión la conserva tras
+//!   cerrarse el cliente efímero y distingue a dos productores
+//!   con el mismo id local. Sin emisor inequívoco
+//!   (`src_outcome=ambiguous|mismatch`) el hecho queda sin
+//!   atribuir, declarado, y jamás conserva el motivo ajeno.
 
 // La superficie completa (productor y correlador) la ejercitan
 // `serve`, el subcomando `ext-producer` y los tests; parte de ella
@@ -239,6 +250,14 @@ pub enum UnattributedReason {
     InvalidInstance,
     /// `operation` presente pero inválido.
     InvalidOperation,
+    /// Sin emisor/recurso inequívoco (BEG-061): respuesta MCP
+    /// ambigua o procedencia declarada incompleta. El hecho se
+    /// conserva sin asociar a ninguna operación.
+    AmbiguousEmitter,
+    /// La respuesta MCP discrepa de lo seleccionado (BEG-061):
+    /// instancia, objeto, operación o identidad verificada no
+    /// coinciden. Sin asociar, con la procedencia depurada.
+    ProvenanceMismatch,
 }
 
 impl UnattributedReason {
@@ -248,16 +267,57 @@ impl UnattributedReason {
             UnattributedReason::MissingOperation => "missing_operation",
             UnattributedReason::InvalidInstance => "invalid_instance",
             UnattributedReason::InvalidOperation => "invalid_operation",
+            UnattributedReason::AmbiguousEmitter => "ambiguous_emitter",
+            UnattributedReason::ProvenanceMismatch => "provenance_mismatch",
         }
     }
 }
 
+/// Procedencia depurada de un hecho importado por MCP (BEG-061):
+/// referencia al emisor completo (id local + identidad
+/// verificada `serverInfo`), al recurso leído y al motivo
+/// autorizado del payload filtrado. Sin secretos ni cargas
+/// ajenas: cada campo llega truncado (ver cotas en
+/// `parse_fact_query`) y `motive`/`code` solo se conservan en
+/// hechos atribuidos. Dos productores con el mismo id local se
+/// distinguen por el emisor completo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpProvenance {
+    pub server_id: String,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub resource_uri: Option<String>,
+    pub motive: Option<String>,
+    pub code: Option<String>,
+}
+
+impl McpProvenance {
+    pub fn to_json(&self) -> String {
+        fn opt(v: &Option<String>) -> String {
+            v.as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_string())
+        }
+        format!(
+            "{{\"server_id\":{},\"server_name\":{},\"server_version\":{},\"resource_uri\":{},\"motive\":{},\"code\":{}}}",
+            json_string(&self.server_id),
+            opt(&self.server_name),
+            opt(&self.server_version),
+            opt(&self.resource_uri),
+            opt(&self.motive),
+            opt(&self.code),
+        )
+    }
+}
+
 /// Un hecho tal como quedó conservado dentro de una operación:
-/// su clase y su número de llegada al correlador.
+/// su clase, su número de llegada al correlador y, solo si llegó
+/// por MCP con procedencia declarada (BEG-061), su emisor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainFactRecord {
     pub kind: DomainKind,
     pub arrival: u64,
+    pub provenance: Option<McpProvenance>,
 }
 
 /// Vista de una operación con su estado derivado y sus hechos
@@ -300,7 +360,18 @@ impl OperationView {
         let facts = self
             .facts
             .iter()
-            .map(|f| format!("{{\"kind\":{},\"arrival\":{}}}", json_string(f.kind.as_str()), f.arrival))
+            .map(|f| {
+                let mut fact = format!(
+                    "{{\"kind\":{},\"arrival\":{}",
+                    json_string(f.kind.as_str()),
+                    f.arrival
+                );
+                if let Some(p) = &f.provenance {
+                    fact.push_str(&format!(",\"provenance\":{}", p.to_json()));
+                }
+                fact.push('}');
+                fact
+            })
             .collect::<Vec<_>>()
             .join(",");
         format!(
@@ -348,19 +419,27 @@ fn derive_state<'a>(kinds: impl Iterator<Item = &'a DomainKind>) -> (OperationSt
     (state, reasons)
 }
 
-/// Hecho conservado sin atribuir: clase, identificadores crudos tal
-/// como llegaron (`None` = ausente en la petición) y motivo.
+/// Hecho conservado sin atribuir: clase (`None` solo en
+/// declaraciones MCP sin clase legible, BEG-061), identificadores
+/// crudos tal como llegaron (`None` = ausente en la petición),
+/// motivo y, si el emisor era inequívoco, su procedencia
+/// depurada sin motivo ajeno.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnattributedFact {
-    pub kind: DomainKind,
+    pub kind: Option<DomainKind>,
     pub instance_raw: Option<String>,
     pub operation_raw: Option<String>,
     pub reason: UnattributedReason,
     pub arrival: u64,
+    pub provenance: Option<McpProvenance>,
 }
 
 impl UnattributedFact {
     pub fn to_json(&self) -> String {
+        let kind = self
+            .kind
+            .map(|k| json_string(k.as_str()))
+            .unwrap_or_else(|| "null".to_string());
         let instance = self
             .instance_raw
             .as_deref()
@@ -371,14 +450,19 @@ impl UnattributedFact {
             .as_deref()
             .map(json_string)
             .unwrap_or_else(|| "null".to_string());
-        format!(
-            "{{\"kind\":{},\"instance\":{},\"operation\":{},\"reason\":{},\"arrival\":{}}}",
-            json_string(self.kind.as_str()),
+        let mut json = format!(
+            "{{\"kind\":{},\"instance\":{},\"operation\":{},\"reason\":{},\"arrival\":{}",
+            kind,
             instance,
             operation,
             json_string(self.reason.as_str()),
             self.arrival,
-        )
+        );
+        if let Some(p) = &self.provenance {
+            json.push_str(&format!(",\"provenance\":{}", p.to_json()));
+        }
+        json.push('}');
+        json
     }
 }
 
@@ -433,26 +517,172 @@ pub enum FactReception {
         instance: InstanceId,
         operation: OperationId,
         kind: DomainKind,
+        provenance: Option<McpProvenance>,
     },
     Unattributed {
-        kind: DomainKind,
+        kind: Option<DomainKind>,
         instance_raw: Option<String>,
         operation_raw: Option<String>,
         reason: UnattributedReason,
+        provenance: Option<McpProvenance>,
     },
 }
 
-/// Parsea `?instance=...&operation=...&kind=...` de `/domain/facts`.
-/// `Err(())` solo cuando `kind` falta o es desconocido: petición
-/// mal formada (400), que no se registra en parte alguna, como el
-/// resto de parámetros inválidos del protocolo. Identificadores
-/// ausentes o inválidos no son error: el hecho se conserva sin
-/// atribuir con su motivo.
+/// Percent-encode para los valores `src_*` de la procedencia
+/// (BEG-061): solo `[A-Za-z0-9._~-]` viajan en claro; el resto,
+/// como `%XX` mayúsculas sobre los bytes UTF-8. Lo usa el cliente
+/// MCP al reenviar; `parse_fact_query` decodifica con la inversa.
+pub fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+
+/// Cotas depuradas por campo de procedencia (caracteres).
+const MAX_SRC_ID: usize = 64;
+const MAX_SRC_NAME: usize = 64;
+const MAX_SRC_VERSION: usize = 64;
+const MAX_SRC_RESOURCE: usize = 256;
+const MAX_SRC_MOTIVE: usize = 200;
+const MAX_SRC_CODE: usize = 64;
+const SRC_PARAMS: [&str; 6] = [
+    "src_server",
+    "src_name",
+    "src_version",
+    "src_resource",
+    "src_motive",
+    "src_code",
+];
+
+enum SrcProvenance {
+    Absent,
+    Complete(McpProvenance),
+    Incomplete,
+}
+
+fn src_field(target: &str, name: &str, max: usize) -> Option<String> {
+    let decoded = percent_decode(query_value(target, name)?)?;
+    let truncated = truncate_chars(&decoded, max);
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
+    }
+}
+
+fn parse_src_provenance(target: &str) -> SrcProvenance {
+    if !SRC_PARAMS
+        .iter()
+        .any(|p| query_value(target, p).is_some())
+    {
+        return SrcProvenance::Absent;
+    }
+    match src_field(target, "src_server", MAX_SRC_ID) {
+        Some(server_id) => SrcProvenance::Complete(McpProvenance {
+            server_id,
+            server_name: src_field(target, "src_name", MAX_SRC_NAME),
+            server_version: src_field(target, "src_version", MAX_SRC_VERSION),
+            resource_uri: src_field(target, "src_resource", MAX_SRC_RESOURCE),
+            motive: src_field(target, "src_motive", MAX_SRC_MOTIVE),
+            code: src_field(target, "src_code", MAX_SRC_CODE),
+        }),
+        None => SrcProvenance::Incomplete,
+    }
+}
+
+/// Sin motivo ajeno: la procedencia de un hecho sin atribuir
+/// identifica al emisor pero nunca arrastra su motivo.
+fn without_motive(provenance: Option<McpProvenance>) -> Option<McpProvenance> {
+    provenance.map(|mut p| {
+        p.motive = None;
+        p.code = None;
+        p
+    })
+}
+
+/// Parsea `?instance=...&operation=...&kind=...` de `/domain/facts`,
+/// con la procedencia MCP opcional `src_*` (BEG-061).
+/// `Err(())` cuando `kind` falta sin declaración `src_*`, cuando
+/// `kind` es desconocido o cuando `src_outcome` es extraño:
+/// petición mal formada (400), que no se registra en parte alguna,
+/// como el resto de parámetros inválidos del protocolo.
+/// Identificadores ausentes o inválidos no son error: el hecho se
+/// conserva sin atribuir con su motivo. Una declaración
+/// `src_outcome=ambiguous|mismatch` nunca se atribuye: queda sin
+/// asociar con la procedencia depurada disponible.
 pub fn parse_fact_query(target: &str) -> Result<FactReception, ()> {
-    let kind_raw = query_value(target, "kind").ok_or(())?;
-    let kind = DomainKind::parse(kind_raw).ok_or(())?;
+    let kind = match query_value(target, "kind") {
+        Some(raw) => Some(DomainKind::parse(raw).ok_or(())?),
+        None => None,
+    };
+    let declared_reason = match query_value(target, "src_outcome") {
+        None => None,
+        Some("ambiguous") => Some(UnattributedReason::AmbiguousEmitter),
+        Some("mismatch") => Some(UnattributedReason::ProvenanceMismatch),
+        Some(_) => return Err(()),
+    };
     let instance_raw = query_value(target, "instance").map(str::to_string);
     let operation_raw = query_value(target, "operation").map(str::to_string);
+    let provenance = parse_src_provenance(target);
+    if let Some(reason) = declared_reason {
+        let kept = match provenance {
+            SrcProvenance::Complete(p) => without_motive(Some(p)),
+            _ => None,
+        };
+        return Ok(FactReception::Unattributed {
+            kind,
+            instance_raw,
+            operation_raw,
+            reason,
+            provenance: kept,
+        });
+    }
+    let Some(kind) = kind else {
+        return match provenance {
+            SrcProvenance::Absent => Err(()),
+            complete => Ok(FactReception::Unattributed {
+                kind: None,
+                instance_raw,
+                operation_raw,
+                reason: UnattributedReason::AmbiguousEmitter,
+                provenance: match complete {
+                    SrcProvenance::Complete(p) => without_motive(Some(p)),
+                    _ => None,
+                },
+            }),
+        };
+    };
     let instance = instance_raw
         .as_deref()
         .and_then(|s| InstanceId::new(s).ok());
@@ -461,11 +691,27 @@ pub fn parse_fact_query(target: &str) -> Result<FactReception, ()> {
         .and_then(|s| OperationId::new(s).ok());
     let instance_ok = instance.is_some();
     match (instance, operation) {
-        (Some(instance), Some(operation)) => Ok(FactReception::Attributed {
-            instance,
-            operation,
-            kind,
-        }),
+        (Some(instance), Some(operation)) => match provenance {
+            SrcProvenance::Complete(p) => Ok(FactReception::Attributed {
+                instance,
+                operation,
+                kind,
+                provenance: Some(p),
+            }),
+            SrcProvenance::Incomplete => Ok(FactReception::Unattributed {
+                kind: Some(kind),
+                instance_raw,
+                operation_raw,
+                reason: UnattributedReason::AmbiguousEmitter,
+                provenance: None,
+            }),
+            SrcProvenance::Absent => Ok(FactReception::Attributed {
+                instance,
+                operation,
+                kind,
+                provenance: None,
+            }),
+        },
         _ => {
             let reason = if instance_raw.is_none() {
                 UnattributedReason::MissingInstance
@@ -477,10 +723,14 @@ pub fn parse_fact_query(target: &str) -> Result<FactReception, ()> {
                 UnattributedReason::InvalidOperation
             };
             Ok(FactReception::Unattributed {
-                kind,
+                kind: Some(kind),
                 instance_raw,
                 operation_raw,
                 reason,
+                provenance: match provenance {
+                    SrcProvenance::Complete(p) => without_motive(Some(p)),
+                    _ => None,
+                },
             })
         }
     }
@@ -621,6 +871,18 @@ impl Correlator {
         operation: OperationId,
         kind: DomainKind,
     ) -> OperationView {
+        self.ingest_attributed_with_provenance(instance, operation, kind, None)
+    }
+
+    /// Como [`Self::ingest_attributed`] conservando la procedencia
+    /// MCP depurada del hecho (BEG-061) para la consulta de sesión.
+    pub fn ingest_attributed_with_provenance(
+        &mut self,
+        instance: InstanceId,
+        operation: OperationId,
+        kind: DomainKind,
+        provenance: Option<McpProvenance>,
+    ) -> OperationView {
         let arrival = self.take_arrival();
         if let Some(declared) = self.declared.get(&instance) {
             if !declared.capabilities.allows(kind) {
@@ -645,7 +907,11 @@ impl Correlator {
             self.op_order.push(key.clone());
         }
         let facts = self.operations.entry(key).or_default();
-        facts.push(DomainFactRecord { kind, arrival });
+        facts.push(DomainFactRecord {
+            kind,
+            arrival,
+            provenance,
+        });
         // Rotación del detalle sin perder el veredicto (BEG-040):
         // al exceder la cota se expulsa el hecho más antiguo que
         // tenga un duplicado de su clase entre los retenidos, y
@@ -674,12 +940,33 @@ impl Correlator {
         operation_raw: Option<String>,
         reason: UnattributedReason,
     ) -> UnattributedFact {
+        self.ingest_unattributed_with_provenance(
+            Some(kind),
+            instance_raw,
+            operation_raw,
+            reason,
+            None,
+        )
+    }
+
+    /// Como [`Self::ingest_unattributed`] con clase opcional y
+    /// procedencia depurada (BEG-061). El motivo ajeno nunca se
+    /// conserva en un hecho sin atribuir.
+    pub fn ingest_unattributed_with_provenance(
+        &mut self,
+        kind: Option<DomainKind>,
+        instance_raw: Option<String>,
+        operation_raw: Option<String>,
+        reason: UnattributedReason,
+        provenance: Option<McpProvenance>,
+    ) -> UnattributedFact {
         let fact = UnattributedFact {
             kind,
             instance_raw,
             operation_raw,
             reason,
             arrival: self.take_arrival(),
+            provenance: without_motive(provenance),
         };
         if self.unattributed.len() >= MAX_UNATTRIBUTED {
             self.unattributed.remove(0);
@@ -696,19 +983,22 @@ impl Correlator {
                 instance,
                 operation,
                 kind,
+                provenance,
             } => IngestOutcome::Attributed(
-                self.ingest_attributed(instance, operation, kind),
+                self.ingest_attributed_with_provenance(instance, operation, kind, provenance),
             ),
             FactReception::Unattributed {
                 kind,
                 instance_raw,
                 operation_raw,
                 reason,
-            } => IngestOutcome::Unattributed(self.ingest_unattributed(
+                provenance,
+            } => IngestOutcome::Unattributed(self.ingest_unattributed_with_provenance(
                 kind,
                 instance_raw,
                 operation_raw,
                 reason,
+                provenance,
             )),
         }
     }
@@ -1264,7 +1554,22 @@ mod tests {
                 instance: inst("e"),
                 operation: op("o"),
                 kind: DomainKind::Accepted,
+                provenance: None,
             }
+        );
+        // Sin kind y sin declaración de procedencia: sigue siendo
+        // petición mal formada (BEG-061 no relaja el contrato).
+        assert_eq!(
+            parse_fact_query("/domain/facts?instance=e&operation=o"),
+            Err(())
+        );
+        assert_eq!(
+            parse_fact_query("/domain/facts?kind=bogus&src_outcome=ambiguous"),
+            Err(())
+        );
+        assert_eq!(
+            parse_fact_query("/domain/facts?kind=rejected&src_outcome=extraño"),
+            Err(())
         );
         // Sin ningún identificador: sin atribuir, motivo el primero.
         match parse_fact_query("/domain/facts?kind=rejected").unwrap() {
@@ -1611,5 +1916,133 @@ mod tests {
         let json = c.render_snapshot_json();
         assert!(json.contains("\"dropped_facts\":1"), "json={json}");
         assert!(json.contains("\"state\":\"conflict\""), "json={json}");
+    }
+
+    fn mcp_target(server: &str, name: &str, motive: &str) -> String {
+        format!(
+            "/domain/facts?instance=inst-1&operation=op-9&kind=rejected&src_server={}&src_name={}&src_version=1.0&src_resource={}&src_motive={}",
+            percent_encode(server),
+            percent_encode(name),
+            percent_encode("app://rejections/op-9"),
+            percent_encode(motive),
+        )
+    }
+
+    #[test]
+    fn mcp_provenance_kept_per_fact_with_same_local_id() {
+        // AC#1+#3 (BEG-061): dos productores con el mismo id local
+        // y distinto emisor completo quedan separados por hecho,
+        // con recurso y motivo autorizado, en la consulta de
+        // sesión del correlador.
+        let mut c = Correlator::new();
+        c.ingest(parse_fact_query(&mcp_target("srv", "svc-a", "motivo alpha & más")).unwrap());
+        c.ingest(parse_fact_query(&mcp_target("srv", "svc-b", "motivo-beta")).unwrap());
+        c.ingest_attributed(inst("inst-1"), op("op-9"), DomainKind::Accepted);
+        let view = c.operation(&inst("inst-1"), &op("op-9")).unwrap();
+        assert_eq!(view.facts.len(), 3);
+        let first = view.facts[0].provenance.as_ref().unwrap();
+        assert_eq!(first.server_id, "srv");
+        assert_eq!(first.server_name.as_deref(), Some("svc-a"));
+        assert_eq!(first.resource_uri.as_deref(), Some("app://rejections/op-9"));
+        assert_eq!(first.motive.as_deref(), Some("motivo alpha & más"));
+        let second = view.facts[1].provenance.as_ref().unwrap();
+        assert_eq!(second.server_id, "srv");
+        assert_eq!(second.server_name.as_deref(), Some("svc-b"));
+        assert_eq!(second.motive.as_deref(), Some("motivo-beta"));
+        assert_eq!(view.facts[2].provenance, None);
+        let json = view.to_json();
+        assert!(json.contains("\"motive\":\"motivo alpha & más\""), "json={json}");
+        // Sin procedencia el hecho conserva su forma histórica.
+        assert!(json.contains("{\"kind\":\"accepted\",\"arrival\":3}"), "json={json}");
+        let snap = c.render_snapshot_json();
+        assert!(snap.contains("\"server_name\":\"svc-a\""), "snap={snap}");
+        assert!(snap.contains("\"server_name\":\"svc-b\""), "snap={snap}");
+    }
+
+    #[test]
+    fn ambiguous_and_mismatch_declarations_stay_unattributed() {
+        // AC#3 (BEG-061): sin emisor/recurso inequívoco el hecho
+        // queda sin asociar, declarado, y jamás conserva el
+        // motivo ajeno ni toca la operación.
+        let mut c = Correlator::new();
+        let ambiguous = "/domain/facts?instance=inst-1&operation=op-9&src_outcome=ambiguous&src_server=srv&src_name=svc-a&src_resource=app%3A%2F%2Frejections%2Fop-9&src_motive=no-debe-quedar";
+        match parse_fact_query(ambiguous).unwrap() {
+            FactReception::Unattributed {
+                kind,
+                reason,
+                provenance,
+                ..
+            } => {
+                assert_eq!(kind, None);
+                assert_eq!(reason, UnattributedReason::AmbiguousEmitter);
+                let p = provenance.unwrap();
+                assert_eq!(p.server_id, "srv");
+                assert_eq!(p.motive, None);
+            }
+            other => panic!("esperaba sin atribuir ambigua, llegó {other:?}"),
+        }
+        c.ingest(parse_fact_query(ambiguous).unwrap());
+        assert!(c.operations().is_empty());
+        let mismatch = "/domain/facts?instance=inst-1&operation=op-9&kind=rejected&src_outcome=mismatch&src_server=srv&src_name=svc-a&src_motive=tampoco";
+        match parse_fact_query(mismatch).unwrap() {
+            FactReception::Unattributed { kind, reason, .. } => {
+                assert_eq!(kind, Some(DomainKind::Rejected));
+                assert_eq!(reason, UnattributedReason::ProvenanceMismatch);
+            }
+            other => panic!("esperaba sin atribuir por mismatch, llegó {other:?}"),
+        }
+        c.ingest(parse_fact_query(mismatch).unwrap());
+        assert!(c.operations().is_empty());
+        assert_eq!(c.unattributed().len(), 2);
+        let snap = c.render_snapshot_json();
+        assert!(snap.contains("\"reason\":\"ambiguous_emitter\""), "snap={snap}");
+        assert!(snap.contains("\"reason\":\"provenance_mismatch\""), "snap={snap}");
+        assert!(snap.contains("\"kind\":null"), "snap={snap}");
+        assert!(!snap.contains("no-debe-quedar"), "snap={snap}");
+        assert!(!snap.contains("tampoco"), "snap={snap}");
+        // Procedencia incompleta (sin src_server) tampoco asocia.
+        let incomplete =
+            "/domain/facts?instance=inst-1&operation=op-9&kind=rejected&src_resource=app%3A%2F%2Fx";
+        match parse_fact_query(incomplete).unwrap() {
+            FactReception::Unattributed { reason, provenance, .. } => {
+                assert_eq!(reason, UnattributedReason::AmbiguousEmitter);
+                assert_eq!(provenance, None);
+            }
+            other => panic!("esperaba ambigua incompleta, llegó {other:?}"),
+        }
+    }
+
+    #[test]
+    fn src_motive_is_truncated_depurated() {
+        // AC#1 (BEG-061): la referencia al motivo se conserva
+        // acotada, sin cargas completas del servidor remoto.
+        let long = "a".repeat(250);
+        let mut c = Correlator::new();
+        c.ingest(parse_fact_query(&mcp_target("srv", "svc-a", &long)).unwrap());
+        let view = c.operation(&inst("inst-1"), &op("op-9")).unwrap();
+        let motive = view.facts[0].provenance.as_ref().unwrap().motive.clone().unwrap();
+        assert_eq!(motive.chars().count(), MAX_SRC_MOTIVE);
+    }
+
+    #[test]
+    fn provenance_survives_beg040_rotation() {
+        // BEG-061 sobre BEG-040: al rotar el detalle, el último
+        // representante de la clase conserva su procedencia real.
+        let mut c = Correlator::new();
+        for i in 0..70 {
+            let target = mcp_target("srv", "svc-a", &format!("motivo-{i}"));
+            c.ingest(parse_fact_query(&target).unwrap());
+        }
+        let view = c.operation(&inst("inst-1"), &op("op-9")).unwrap();
+        assert_eq!(view.state, OperationState::Rejected);
+        assert_eq!(view.facts.len(), MAX_FACTS_PER_OPERATION);
+        let motive_of = |idx: usize| {
+            view.facts[idx]
+                .provenance
+                .as_ref()
+                .and_then(|p| p.motive.clone())
+        };
+        assert_eq!(motive_of(0).as_deref(), Some("motivo-6"));
+        assert_eq!(motive_of(63).as_deref(), Some("motivo-69"));
     }
 }
