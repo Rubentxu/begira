@@ -47,6 +47,31 @@
 //!   objetivo. La ventana es una cota declarada de recencia de
 //!   entrega, no una prueba de vida: ni siquiera dentro de la
 //!   ventana se afirma que el productor siga vivo «ahora».
+//! - **Antigüedad monotónica, hora civil solo contexto**
+//!   (BEG-100): la caducidad (`last_sample_age_ms`,
+//!   `availability`, `producer_detected`) se mide únicamente
+//!   con el reloj monotónico de recepción (ms desde el origen
+//!   `Instant` del proceso, `last_accepted_monotonic_ms`);
+//!   `last_sample_at_unix_ms` es la hora civil de llegada y se
+//!   muestra solo como contexto (`freshness_clock:"monotonic"`,
+//!   `civil_time_role:"context_only"`). Un salto del reloj
+//!   civil —adelante o atrás— nunca rejuvenece una muestra
+//!   antigua ni caduca una reciente: la muestra antigua no
+//!   parece vigente tras cambiar el reloj civil. Sin sello
+//!   monotónico la edad es indeterminada (fail-closed), jamás
+//!   reciente por defecto.
+//! - **Procedencia del productor en tres bases** (BEG-100):
+//!   `producer_source` distingue `declared` (solo la etiqueta
+//!   del operador, `--obi-producer`, sin evidencia aún),
+//!   `observed` (entrega en ámbito aceptada por el endpoint
+//!   autorizado; la vigencia corriente la da `availability`,
+//!   no esta base) e `indeterminate` (ni etiqueta declarada ni
+//!   observación, incluido sin configurar). La etiqueta
+//!   declarada jamás se presenta como observada:
+//!   `producer_observed`/`origin_verified` solo salen de la
+//!   evidencia, y sin productor autorizado el resumen degrada
+//!   a `declared`/`indeterminate` conservando visible la
+//!   degradación.
 //! - **Procedencia cerrada por tramo**: el atributo
 //!   `begira.source` con valores cerrados `obi`/`sdk` viaja por la
 //!   ingesta de BEG-029 y se conserva solo como enum saneado
@@ -222,14 +247,31 @@ impl ObiConfig {
 /// siga presente.
 pub const PRODUCER_FRESHNESS_WINDOW_MS: u64 = 30_000;
 
-/// Instante actual en milisegundos Unix (fecha de llegada de
-/// las muestras y edad al consultar; nunca el tiempo del
-/// tramo, que es tiempo de la aplicación observada).
+/// Hora civil actual en milisegundos Unix. Solo contexto
+/// mostrado (`last_sample_at_unix_ms`, instante de llegada):
+/// jamás decide caducidad (BEG-100), porque un salto del
+/// reloj civil la falsearía en ambos sentidos. Nunca es el
+/// tiempo del tramo, que es tiempo de la aplicación observada.
 pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Origen monotónico del proceso (BEG-100): los sellos
+/// monotónicos son ms transcurridos desde aquí.
+fn monotonic_origin() -> std::time::Instant {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(std::time::Instant::now)
+}
+
+/// Reloj monotónico actual en milisegundos desde el origen
+/// del proceso (BEG-100): único reloj que decide la edad y la
+/// caducidad de la última muestra. No retrocede ni salta con
+/// el reloj civil; solo es comparable dentro del proceso.
+pub fn monotonic_now_ms() -> u64 {
+    monotonic_origin().elapsed().as_millis() as u64
 }
 
 /// Contadores globales del adaptador (solo cantidades).
@@ -239,10 +281,17 @@ pub struct ObiCounters {
     pub accepted: u64,
     /// Mediciones OBI omitidas por ámbito (antes de almacenar).
     pub out_of_scope: u64,
-    /// Llegada (ms Unix) de la última muestra OBI en ámbito
-    /// efectivamente almacenada (BEG-073). `None` = aún ninguna;
-    /// las entregas de otro servicio, omitidas, no lo mueven.
+    /// Llegada (ms Unix, hora civil) de la última muestra OBI
+    /// en ámbito efectivamente almacenada (BEG-073). Solo
+    /// contexto mostrado (BEG-100): jamás decide caducidad.
+    /// `None` = aún ninguna; las entregas de otro servicio,
+    /// omitidas, no lo mueven.
     pub last_accepted_unix_ms: Option<u64>,
+    /// Sello monotónico (ms del reloj monotónico del proceso,
+    /// BEG-100) de esa misma llegada: único dato del que se
+    /// deriva la edad y la vigencia. `None` = edad
+    /// indeterminada (fail-closed), nunca reciente por defecto.
+    pub last_accepted_monotonic_ms: Option<u64>,
 }
 
 /// Disponibilidad actual del productor según la evidencia de
@@ -273,26 +322,31 @@ impl ObiAvailability {
     }
 }
 
-/// Edad de la última muestra en ámbito al instante `now_ms`
-/// (BEG-073); `None` si aún no llegó ninguna. Un reloj que
-/// retrocede nunca produce edad negativa: satura a 0.
-pub fn last_sample_age_ms(counters: &ObiCounters, now_ms: u64) -> Option<u64> {
+/// Edad monotónica de la última muestra en ámbito al
+/// instante monotónico `now_mono_ms` (BEG-100); `None` si aún
+/// no llegó ninguna o si falta el sello monotónico
+/// (indeterminada, fail-closed). La hora civil jamás entra:
+/// un salto civil no altera esta edad en ningún sentido.
+pub fn last_sample_age_ms(counters: &ObiCounters, now_mono_ms: u64) -> Option<u64> {
     counters
-        .last_accepted_unix_ms
-        .map(|last| now_ms.saturating_sub(last))
+        .last_accepted_monotonic_ms
+        .map(|last| now_mono_ms.saturating_sub(last))
 }
 
 /// Disponibilidad derivada de la configuración y los
-/// contadores en el instante `now_ms` (BEG-073).
+/// contadores al instante monotónico `now_mono_ms`
+/// (BEG-073/BEG-100). Sin sello monotónico no cabe
+/// `recently_observed`: una muestra sin edad medible nunca
+/// parece vigente.
 pub fn availability_of(
     config: &ObiConfig,
     counters: &ObiCounters,
-    now_ms: u64,
+    now_mono_ms: u64,
 ) -> ObiAvailability {
     if !config.is_configured() {
         return ObiAvailability::NotConfigured;
     }
-    match last_sample_age_ms(counters, now_ms) {
+    match last_sample_age_ms(counters, now_mono_ms) {
         None => ObiAvailability::UnknownNoSample,
         Some(age) if age <= PRODUCER_FRESHNESS_WINDOW_MS => ObiAvailability::RecentlyObserved,
         Some(_) => ObiAvailability::UnknownStaleSample,
@@ -301,9 +355,62 @@ pub fn availability_of(
 
 /// ¿Se verificó alguna vez el origen (entrega en ámbito
 /// aceptada por el endpoint autorizado, BEG-073)? Hecho
-/// histórico: no caduca con la ventana de recencia.
+/// histórico: no caduca con la ventana de recencia. Basta
+/// cualquier sello de la entrega (monotónico o civil).
 pub fn origin_verified_of(counters: &ObiCounters) -> bool {
-    counters.accepted > 0 && counters.last_accepted_unix_ms.is_some()
+    counters.accepted > 0
+        && (counters.last_accepted_monotonic_ms.is_some()
+            || counters.last_accepted_unix_ms.is_some())
+}
+
+/// Base de procedencia declarada del productor en el resumen
+/// (BEG-100): de dónde sale su identidad, sin fundirla con
+/// la vigencia (que da `ObiAvailability`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProducerSource {
+    /// Solo la etiqueta del operador (`--obi-producer`):
+    /// identidad declarada, aún sin evidencia de entrega.
+    Declared,
+    /// Entrega en ámbito aceptada por el endpoint
+    /// autorizado: identidad observada. Histórica si la
+    /// última muestra caducó; la vigencia la separa
+    /// `availability`/`producer_detected`.
+    Observed,
+    /// Ni etiqueta declarada ni observación (incluido sin
+    /// configurar): nada sostiene una identidad.
+    Indeterminate,
+}
+
+impl ProducerSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProducerSource::Declared => "declared",
+            ProducerSource::Observed => "observed",
+            ProducerSource::Indeterminate => "indeterminate",
+        }
+    }
+}
+
+/// Base del productor según declaración y evidencia
+/// (BEG-100): la observación manda sobre la declaración; la
+/// etiqueta declarada sin evidencia queda `declared`, jamás
+/// presentada como observada, y sin ambas bases es
+/// `indeterminate` con la degradación visible.
+pub fn producer_source_of(config: &ObiConfig, counters: &ObiCounters) -> ProducerSource {
+    if origin_verified_of(counters) {
+        ProducerSource::Observed
+    } else if config.producer_label().is_some() {
+        ProducerSource::Declared
+    } else {
+        ProducerSource::Indeterminate
+    }
+}
+
+/// ¿Hubo observación en ámbito aceptada alguna vez
+/// (BEG-100)? Es el hecho histórico de `origin_verified_of`;
+/// la etiqueta declarada por sí sola nunca lo es.
+pub fn producer_observed_of(counters: &ObiCounters) -> bool {
+    origin_verified_of(counters)
 }
 
 /// Estado cerrado del adaptador para una sesión.
@@ -337,19 +444,21 @@ impl ObiState {
     }
 }
 
-fn state_of(config: &ObiConfig, counters: &ObiCounters, now_ms: u64) -> ObiState {
+fn state_of(config: &ObiConfig, counters: &ObiCounters, now_mono_ms: u64) -> ObiState {
     if !config.is_configured() {
         ObiState::NotConfigured
     } else if counters.accepted == 0 {
         ObiState::ConfiguredNoProducerDetected
-    } else if availability_of(config, counters, now_ms) == ObiAvailability::RecentlyObserved {
+    } else if availability_of(config, counters, now_mono_ms) == ObiAvailability::RecentlyObserved
+    {
         ObiState::ProducerDetected
     } else {
         // Muestra(s) histórica(s) verificada(s) sin entrega
         // reciente: presencia actual desconocida (BEG-073). El
-        // caso accepted>0 sin fecha (inválido en el almacén)
-        // cae aquí a propósito: sin última muestra fechada no
-        // cabe declarar detección vigente.
+        // caso accepted>0 sin sello monotónico cae aquí a
+        // propósito (BEG-100): sin edad monotónica no cabe
+        // declarar detección vigente, aunque la hora civil
+        // de la llegada parezca reciente.
         ObiState::ProducerHistoricalAvailabilityUnknown
     }
 }
@@ -363,10 +472,10 @@ fn explanation_of(state: ObiState) -> &'static str {
             "Servicio objetivo declarado, pero aún no ha llegado ninguna medición OBI en ámbito por el endpoint autorizado POST /v1/traces: o el productor OBI separado no está desplegado, o no puede escribir en el socket 0600 del propietario (permiso). Begira no instala sondas ni eleva privilegios; despliega el productor fuera de Begira y vuelve a consultar este estado. El resto de la sesión sigue intacto."
         }
         ObiState::ProducerDetected => {
-            "Productor OBI separado con entrega reciente: la última muestra en ámbito llegó dentro de la ventana de recencia por el endpoint autorizado (esto no prueba que siga presente «ahora»: Begira nunca sondea al productor). La procedencia OBI se distingue de la SDK y el solapamiento entre ambas, del mismo servicio, se reconcilia sin duplicar la duración."
+            "Productor OBI separado con entrega reciente: la última muestra en ámbito llegó dentro de la ventana de recencia por el endpoint autorizado (esto no prueba que siga presente «ahora»: Begira nunca sondea al productor). La edad se midió con reloj monotónico; la hora civil de llegada es solo contexto. La procedencia OBI se distingue de la SDK y el solapamiento entre ambas, del mismo servicio, se reconcilia sin duplicar la duración."
         }
         ObiState::ProducerHistoricalAvailabilityUnknown => {
-            "La última muestra OBI en ámbito es histórica: el origen quedó verificado en su día, pero ninguna entrega reciente sostiene la presencia y la disponibilidad actual es desconocida (Begira nunca sondea al productor). Una muestra antigua no acredita que el productor siga presente. Lo ya ingerido sigue siendo consultable en la explicación de la operación, donde la ausencia queda explícita."
+            "La última muestra OBI en ámbito es histórica: el origen quedó verificado en su día, pero ninguna entrega reciente sostiene la presencia y la disponibilidad actual es desconocida (Begira nunca sondea al productor). Una muestra antigua no acredita que el productor siga presente, ni siquiera si un salto atrás del reloj civil la hiciera parecer reciente: la edad es monotónica y la hora civil es solo contexto. Lo ya ingerido sigue siendo consultable en la explicación de la operación, donde la ausencia queda explícita."
         }
     }
 }
@@ -391,15 +500,16 @@ fn opt_u64_json(value: Option<u64>) -> String {
         .unwrap_or_else(|| "null".to_string())
 }
 
-/// Campos BEG-073 comunes al estado y al resumen: la detección
-/// histórica y el origen verificado no caducan; la última
-/// muestra va fechada con su edad al consultar, y la
-/// disponibilidad — jamás sondeada — queda explícita.
+/// Campos BEG-073/BEG-100 comunes al estado y al resumen: la
+/// detección histórica y el origen verificado no caducan; la
+/// última muestra va fechada en hora civil (solo contexto) y
+/// con su sello monotónico y su edad monotónica al consultar,
+/// y la disponibilidad — jamás sondeada — queda explícita.
 fn freshness_fields(
     config: &ObiConfig,
     counters: &ObiCounters,
-    now_ms: u64,
-) -> (bool, bool, String, String, String) {
+    now_mono_ms: u64,
+) -> (bool, bool, String, String, String, String) {
     let verified = origin_verified_of(counters);
     (
         counters.accepted > 0,
@@ -409,27 +519,35 @@ fn freshness_fields(
         } else {
             "null".to_string()
         },
-        json_string(availability_of(config, counters, now_ms).as_str()),
+        json_string(availability_of(config, counters, now_mono_ms).as_str()),
+        json_string(producer_source_of(config, counters).as_str()),
         format!(
-            "\"last_sample_at_unix_ms\":{},\"last_sample_age_ms\":{},\"freshness_window_ms\":{}",
+            "\"last_sample_at_unix_ms\":{},\"last_sample_at_monotonic_ms\":{},\"last_sample_age_ms\":{},\"freshness_window_ms\":{},\"freshness_clock\":\"monotonic\",\"civil_time_role\":\"context_only\"",
             opt_u64_json(counters.last_accepted_unix_ms),
-            opt_u64_json(last_sample_age_ms(counters, now_ms)),
+            opt_u64_json(counters.last_accepted_monotonic_ms),
+            opt_u64_json(last_sample_age_ms(counters, now_mono_ms)),
             PRODUCER_FRESHNESS_WINDOW_MS,
         ),
     )
 }
 
-/// Resumen en el instante `now_ms` (BEG-073): la edad de la
-/// última muestra y la disponibilidad se calculan al consultar.
-pub fn summary_json_at(config: &ObiConfig, counters: &ObiCounters, now_ms: u64) -> String {
-    let state = state_of(config, counters, now_ms);
-    let (ever, verified, verified_service, availability, last) =
-        freshness_fields(config, counters, now_ms);
+/// Resumen al instante monotónico `now_mono_ms`
+/// (BEG-073/BEG-100): la edad de la última muestra y la
+/// disponibilidad se calculan al consultar, solo con el
+/// reloj monotónico; la hora civil almacenada es contexto.
+/// `producer_label` es la identidad declarada y
+/// `producer_source`/`producer_observed` declaran su base.
+pub fn summary_json_at(config: &ObiConfig, counters: &ObiCounters, now_mono_ms: u64) -> String {
+    let state = state_of(config, counters, now_mono_ms);
+    let (ever, verified, verified_service, availability, producer_source, last) =
+        freshness_fields(config, counters, now_mono_ms);
     format!(
-        "{{\"configured\":{},\"target_service\":{},\"producer_label\":{},\"producer_detected\":{},\"producer_ever_detected\":{},\"origin_verified\":{},\"verified_origin_service\":{},\"availability\":{},\"state\":{},\"accepted_obi_spans\":{},\"omitted_out_of_scope_spans\":{},{}}}",
+        "{{\"configured\":{},\"target_service\":{},\"producer_label\":{},\"producer_source\":{},\"producer_observed\":{},\"producer_detected\":{},\"producer_ever_detected\":{},\"origin_verified\":{},\"verified_origin_service\":{},\"availability\":{},\"state\":{},\"accepted_obi_spans\":{},\"omitted_out_of_scope_spans\":{},{}}}",
         config.is_configured(),
         target_json(config),
         label_json(config),
+        producer_source,
+        producer_observed_of(counters),
         state == ObiState::ProducerDetected,
         ever,
         verified,
@@ -446,19 +564,24 @@ pub fn summary_json_at(config: &ObiConfig, counters: &ObiCounters, now_ms: u64) 
 /// Siempre 200: la ausencia de productor o de permiso se explica
 /// aquí sin bloquear ninguna otra ruta de la sesión.
 ///
-/// Estado en el instante `now_ms` (BEG-073): `producer_detected`
-/// solo sostiene la entrega reciente dentro de la ventana;
-/// `producer_ever_detected`/`origin_verified` conservan el
-/// hecho histórico sin confundirlo con presencia actual.
-pub fn status_json_at(config: &ObiConfig, counters: &ObiCounters, now_ms: u64) -> String {
-    let state = state_of(config, counters, now_ms);
-    let (ever, verified, verified_service, availability, last) =
-        freshness_fields(config, counters, now_ms);
+/// Estado al instante monotónico `now_mono_ms`
+/// (BEG-073/BEG-100): `producer_detected` solo sostiene la
+/// entrega reciente dentro de la ventana, medida en
+/// monotónico; `producer_ever_detected`/`origin_verified`
+/// conservan el hecho histórico sin confundirlo con
+/// presencia actual, y `producer_source` declara la base
+/// (declarada/observada/indeterminada) de la identidad.
+pub fn status_json_at(config: &ObiConfig, counters: &ObiCounters, now_mono_ms: u64) -> String {
+    let state = state_of(config, counters, now_mono_ms);
+    let (ever, verified, verified_service, availability, producer_source, last) =
+        freshness_fields(config, counters, now_mono_ms);
     format!(
-        "{{\"task\":\"BEG-030\",\"followup\":\"BEG-073\",\"configured\":{},\"target_service\":{},\"producer_label\":{},\"producer_detected\":{},\"producer_ever_detected\":{},\"origin_verified\":{},\"verified_origin_service\":{},\"availability\":{},\"state\":{},\"accepted_obi_spans\":{},\"omitted_out_of_scope_spans\":{},\"privileges\":\"ordinary\",\"installs_probes\":false,\"endpoint\":\"POST /v1/traces\",{},\"explanation\":{}}}",
+        "{{\"task\":\"BEG-030\",\"followup\":\"BEG-073/BEG-100\",\"configured\":{},\"target_service\":{},\"producer_label\":{},\"producer_source\":{},\"producer_observed\":{},\"producer_detected\":{},\"producer_ever_detected\":{},\"origin_verified\":{},\"verified_origin_service\":{},\"availability\":{},\"state\":{},\"accepted_obi_spans\":{},\"omitted_out_of_scope_spans\":{},\"privileges\":\"ordinary\",\"installs_probes\":false,\"endpoint\":\"POST /v1/traces\",{},\"explanation\":{}}}",
         config.is_configured(),
         target_json(config),
         label_json(config),
+        producer_source,
+        producer_observed_of(counters),
         state == ObiState::ProducerDetected,
         ever,
         verified,
@@ -509,14 +632,15 @@ mod tests {
     #[test]
     fn status_states_follow_evidence() {
         let counters = ObiCounters::default();
-        let json = status_json_at(&ObiConfig::default(), &counters, now_unix_ms());
+        let mono = monotonic_now_ms();
+        let json = status_json_at(&ObiConfig::default(), &counters, mono);
         assert!(json.contains("\"state\":\"not_configured\""), "{json}");
         assert!(json.contains("\"producer_detected\":false"), "{json}");
         assert!(json.contains("\"privileges\":\"ordinary\""), "{json}");
         assert!(json.contains("\"installs_probes\":false"), "{json}");
 
         let cfg = ObiConfig::new(Some("svc-a".to_string()), Some("ext".to_string())).unwrap();
-        let json = status_json_at(&cfg, &counters, now_unix_ms());
+        let json = status_json_at(&cfg, &counters, mono);
         assert!(
             json.contains("\"state\":\"configured_no_producer_detected\""),
             "{json}"
@@ -527,8 +651,9 @@ mod tests {
             accepted: 2,
             out_of_scope: 1,
             last_accepted_unix_ms: Some(now_unix_ms()),
+            last_accepted_monotonic_ms: Some(mono),
         };
-        let json = status_json_at(&cfg, &detected, now_unix_ms());
+        let json = status_json_at(&cfg, &detected, mono);
         assert!(json.contains("\"state\":\"producer_detected\""), "{json}");
         assert!(json.contains("\"accepted_obi_spans\":2"), "{json}");
         assert!(json.contains("\"omitted_out_of_scope_spans\":1"), "{json}");
@@ -544,7 +669,17 @@ mod tests {
         assert!(json.contains("\"producer_ever_detected\":true"), "{json}");
         assert!(json.contains("\"last_sample_at_unix_ms\":"), "{json}");
         assert!(!json.contains("\"last_sample_at_unix_ms\":null"), "{json}");
-        let summary = summary_json_at(&cfg, &detected, now_unix_ms());
+        assert!(
+            json.contains("\"last_sample_at_monotonic_ms\":"),
+            "{json}"
+        );
+        assert!(!json.contains("\"last_sample_at_monotonic_ms\":null"), "{json}");
+        assert!(json.contains("\"freshness_clock\":\"monotonic\""), "{json}");
+        assert!(
+            json.contains("\"civil_time_role\":\"context_only\""),
+            "{json}"
+        );
+        let summary = summary_json_at(&cfg, &detected, mono);
         assert!(
             summary.contains("\"target_service\":\"svc-a\""),
             "{summary}"
@@ -560,7 +695,8 @@ mod tests {
         let counters = ObiCounters {
             accepted: 2,
             out_of_scope: 0,
-            last_accepted_unix_ms: Some(1_000_000),
+            last_accepted_unix_ms: Some(1_700_000_000_000),
+            last_accepted_monotonic_ms: Some(1_000_000),
         };
         // En el borde de la ventana aún es entrega reciente.
         let fresh = status_json_at(&cfg, &counters, 1_000_000 + PRODUCER_FRESHNESS_WINDOW_MS);
@@ -588,7 +724,11 @@ mod tests {
             "{stale}"
         );
         assert!(
-            stale.contains("\"last_sample_at_unix_ms\":1000000"),
+            stale.contains("\"last_sample_at_unix_ms\":1700000000000"),
+            "{stale}"
+        );
+        assert!(
+            stale.contains("\"last_sample_at_monotonic_ms\":1000000"),
             "{stale}"
         );
         assert!(
@@ -633,5 +773,140 @@ mod tests {
         // Sin declarar: disponibilidad no configurada.
         let bare = status_json_at(&ObiConfig::default(), &counters, stale_now);
         assert!(bare.contains("\"availability\":\"not_configured\""), "{bare}");
+    }
+
+    #[test]
+    fn civil_jumps_never_change_freshness_or_age() {
+        // BEG-100 (AC1): el mismo sello monotónico con horas
+        // civiles de llegada desplazadas ±2 h (salto atrás y
+        // adelante del reloj civil) da idéntica vigencia y
+        // edad: la civil es solo el contexto mostrado.
+        let cfg = ObiConfig::new(Some("svc-a".to_string()), Some("ext".to_string())).unwrap();
+        let mono_last = 10_000_000u64;
+        let base_civil = 1_700_000_000_000u64;
+        let stale_mono_now = mono_last + PRODUCER_FRESHNESS_WINDOW_MS + 1;
+        for civil in [
+            base_civil,
+            base_civil - 7_200_000, // salto civil atrás: antes rejuvenecía
+            base_civil + 7_200_000, // salto civil adelante
+        ] {
+            let counters = ObiCounters {
+                accepted: 1,
+                out_of_scope: 0,
+                last_accepted_unix_ms: Some(civil),
+                last_accepted_monotonic_ms: Some(mono_last),
+            };
+            let json = status_json_at(&cfg, &counters, stale_mono_now);
+            assert!(json.contains("\"producer_detected\":false"), "{json}");
+            assert!(
+                json.contains("\"availability\":\"unknown_stale_sample\""),
+                "{json}"
+            );
+            assert!(
+                json.contains(&format!(
+                    "\"last_sample_age_ms\":{}",
+                    PRODUCER_FRESHNESS_WINDOW_MS + 1
+                )),
+                "{json}"
+            );
+            assert!(json.contains(&format!("\"last_sample_at_unix_ms\":{civil}")), "{json}");
+            assert!(json.contains("\"freshness_clock\":\"monotonic\""), "{json}");
+        }
+        // Y al revés: muestra monotónicamente reciente con
+        // hora civil antigua sigue vigente (el salto adelante
+        // no caduca lo reciente).
+        let recent = ObiCounters {
+            accepted: 1,
+            out_of_scope: 0,
+            last_accepted_unix_ms: Some(base_civil - 7_200_000),
+            last_accepted_monotonic_ms: Some(mono_last),
+        };
+        let json = status_json_at(&cfg, &recent, mono_last + 5_000);
+        assert!(json.contains("\"state\":\"producer_detected\""), "{json}");
+        assert!(json.contains("\"last_sample_age_ms\":5000"), "{json}");
+
+        // Sin sello monotónico (solo civil): edad
+        // indeterminada y jamás reciente, aunque la hora
+        // civil parezca de ahora mismo (fail-closed).
+        let civil_only = ObiCounters {
+            accepted: 1,
+            out_of_scope: 0,
+            last_accepted_unix_ms: Some(base_civil),
+            last_accepted_monotonic_ms: None,
+        };
+        assert_eq!(last_sample_age_ms(&civil_only, mono_last), None);
+        let json = status_json_at(&cfg, &civil_only, mono_last);
+        assert!(json.contains("\"producer_detected\":false"), "{json}");
+        assert!(json.contains("\"last_sample_age_ms\":null"), "{json}");
+        assert!(
+            json.contains("\"state\":\"producer_historical_availability_unknown\""),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn producer_source_distinguishes_declared_observed_indeterminate() {
+        // BEG-100 (AC2): la identidad del productor declara
+        // su base; lo declarado nunca se presenta observado.
+        let mono = 5_000_000u64;
+        let with_label = ObiConfig::new(Some("svc-a".to_string()), Some("ext".to_string())).unwrap();
+        let service_only = ObiConfig::new(Some("svc-a".to_string()), None).unwrap();
+        let bare = ObiConfig::default();
+        let none = ObiCounters::default();
+        let observed = ObiCounters {
+            accepted: 1,
+            out_of_scope: 0,
+            last_accepted_unix_ms: Some(1_700_000_000_000),
+            last_accepted_monotonic_ms: Some(mono),
+        };
+
+        // Declarado: etiqueta del operador, cero evidencia.
+        let json = summary_json_at(&with_label, &none, mono);
+        assert!(json.contains("\"producer_source\":\"declared\""), "{json}");
+        assert!(json.contains("\"producer_observed\":false"), "{json}");
+        assert!(json.contains("\"producer_label\":\"ext\""), "{json}");
+        assert!(json.contains("\"origin_verified\":false"), "{json}");
+
+        // Indeterminado: servicio sin etiqueta y sin muestra.
+        let json = summary_json_at(&service_only, &none, mono);
+        assert!(json.contains("\"producer_source\":\"indeterminate\""), "{json}");
+        assert!(json.contains("\"producer_label\":null"), "{json}");
+        assert!(json.contains("\"producer_observed\":false"), "{json}");
+
+        // Indeterminado: sin declarar nada.
+        let json = status_json_at(&bare, &none, mono);
+        assert!(json.contains("\"producer_source\":\"indeterminate\""), "{json}");
+        assert!(json.contains("\"producer_observed\":false"), "{json}");
+
+        // Observado: la evidencia manda, con o sin etiqueta.
+        for cfg in [&with_label, &service_only] {
+            let json = summary_json_at(cfg, &observed, mono);
+            assert!(json.contains("\"producer_source\":\"observed\""), "{json}");
+            assert!(json.contains("\"producer_observed\":true"), "{json}");
+            assert!(json.contains("\"origin_verified\":true"), "{json}");
+        }
+
+        // Observado pero caducado: la base sigue observada y
+        // la vigencia degrada visible (no vigente fingida).
+        let stale_now = mono + PRODUCER_FRESHNESS_WINDOW_MS + 1;
+        let json = summary_json_at(&with_label, &observed, stale_now);
+        assert!(json.contains("\"producer_source\":\"observed\""), "{json}");
+        assert!(json.contains("\"producer_detected\":false"), "{json}");
+        assert!(
+            json.contains("\"availability\":\"unknown_stale_sample\""),
+            "{json}"
+        );
+        assert_eq!(
+            producer_source_of(&with_label, &observed),
+            ProducerSource::Observed
+        );
+        assert_eq!(
+            producer_source_of(&with_label, &none),
+            ProducerSource::Declared
+        );
+        assert_eq!(
+            producer_source_of(&bare, &none),
+            ProducerSource::Indeterminate
+        );
     }
 }
