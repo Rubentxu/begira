@@ -65,6 +65,10 @@
 //! reenvía igualmente como hecho sin atribuir declarado en la
 //! sesión, sin arrastrar jamás el motivo ajeno; un fallo de
 //! transporte no deja rastro en la sesión, como hasta ahora.
+//! Una identidad de emisor/recurso que excede las cotas del
+//! correlador se declara ambigua al reenviar (BEG-083), nunca
+//! abreviada: otro productor con el mismo prefijo no hereda
+//! este hecho ni su motivo.
 //!
 //! Sin dependencias externas: la codificación JSON única de
 //! `jsonwire` (BEG-066) y el vocabulario de correlación de BEG-015
@@ -79,7 +83,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
-use crate::correlation::{percent_encode, DomainKind, OperationId};
+use crate::correlation::{
+    percent_encode, DomainKind, OperationId, MAX_SRC_ID, MAX_SRC_NAME, MAX_SRC_RESOURCE,
+    MAX_SRC_VERSION,
+};
 use crate::evidence::InstanceId;
 use crate::jsonwire::{
     obj_get, obj_get_str, parse_json, render, render_notification, render_request, Json,
@@ -252,30 +259,91 @@ impl QueryOutcome {
 
     /// Destino de reenvío a `POST /domain/facts` (BEG-061): el
     /// hecho asociado viaja con su procedencia depurada (emisor
-    /// completo, recurso y motivo autorizado, percent-encoded;
-    /// el correlador trunca al ingerir) para que la consulta de
-    /// sesión la conserve tras cerrarse este cliente. El resultado
-    /// sin asociar se declara en la sesión como hecho sin
-    /// atribuir (`src_outcome`), sin motivo ajeno jamás. Un fallo
-    /// (`Failed`) no se reenvía: la sesión queda intacta.
+    /// completo, recurso y motivo autorizado, percent-encoded)
+    /// para que la consulta de sesión la conserve tras cerrarse
+    /// este cliente. Los campos de identidad que exceden las
+    /// cotas del correlador nunca viajan abreviados (BEG-083):
+    /// el hecho se declara ambiguo, sin motivo, en vez de
+    /// confundirse con otro productor de igual prefijo. El
+    /// resultado sin asociar se declara en la sesión como hecho
+    /// sin atribuir (`src_outcome`), sin motivo ajeno jamás. Un
+    /// fallo (`Failed`) no se reenvía: la sesión queda intacta.
     pub fn forward_target(&self, selection: &Selection) -> Option<String> {
         fn push_src(target: &mut String, key: &str, value: &str) {
             if !value.is_empty() {
                 target.push_str(&format!("&{key}={}", percent_encode(value)));
             }
         }
+        fn overlong(value: &str, max: usize) -> bool {
+            value.chars().count() > max
+        }
+        fn push_src_identity(target: &mut String, key: &str, value: &str, max: usize) {
+            if !value.is_empty() && !overlong(value, max) {
+                target.push_str(&format!("&{key}={}", percent_encode(value)));
+            }
+        }
         match self {
             QueryOutcome::Associated { fact, provenance } => {
+                let identity_overlong = overlong(&provenance.server_id, MAX_SRC_ID)
+                    || overlong(&provenance.server_name, MAX_SRC_NAME)
+                    || overlong(&provenance.server_version, MAX_SRC_VERSION)
+                    || overlong(&provenance.resource_uri, MAX_SRC_RESOURCE);
+                if identity_overlong {
+                    // BEG-083: sin forma abreviada inequívoca, el
+                    // reenvío declara ambigüedad y no arrastra el
+                    // motivo de un emisor que no puede nombrarse.
+                    let mut target = format!(
+                        "/domain/facts?instance={}&operation={}&kind={}&src_outcome=ambiguous",
+                        provenance.instance.as_str(),
+                        provenance.operation.as_str(),
+                        fact.kind.as_str()
+                    );
+                    push_src_identity(
+                        &mut target,
+                        "src_server",
+                        &provenance.server_id,
+                        MAX_SRC_ID,
+                    );
+                    push_src_identity(
+                        &mut target,
+                        "src_name",
+                        &provenance.server_name,
+                        MAX_SRC_NAME,
+                    );
+                    push_src_identity(
+                        &mut target,
+                        "src_version",
+                        &provenance.server_version,
+                        MAX_SRC_VERSION,
+                    );
+                    push_src_identity(
+                        &mut target,
+                        "src_resource",
+                        &provenance.resource_uri,
+                        MAX_SRC_RESOURCE,
+                    );
+                    return Some(target);
+                }
                 let mut target = format!(
                     "/domain/facts?instance={}&operation={}&kind={}",
                     provenance.instance.as_str(),
                     provenance.operation.as_str(),
                     fact.kind.as_str()
                 );
-                push_src(&mut target, "src_server", &provenance.server_id);
-                push_src(&mut target, "src_name", &provenance.server_name);
-                push_src(&mut target, "src_version", &provenance.server_version);
-                push_src(&mut target, "src_resource", &provenance.resource_uri);
+                push_src_identity(&mut target, "src_server", &provenance.server_id, MAX_SRC_ID);
+                push_src_identity(&mut target, "src_name", &provenance.server_name, MAX_SRC_NAME);
+                push_src_identity(
+                    &mut target,
+                    "src_version",
+                    &provenance.server_version,
+                    MAX_SRC_VERSION,
+                );
+                push_src_identity(
+                    &mut target,
+                    "src_resource",
+                    &provenance.resource_uri,
+                    MAX_SRC_RESOURCE,
+                );
                 if let Some(motive) = &fact.motive {
                     push_src(&mut target, "src_motive", motive);
                 }
@@ -322,10 +390,10 @@ impl QueryOutcome {
                             selection.resource_uri.clone(),
                         ),
                     };
-                push_src(&mut target, "src_server", &server_id);
-                push_src(&mut target, "src_name", &server_name);
-                push_src(&mut target, "src_version", &server_version);
-                push_src(&mut target, "src_resource", &resource_uri);
+                push_src_identity(&mut target, "src_server", &server_id, MAX_SRC_ID);
+                push_src_identity(&mut target, "src_name", &server_name, MAX_SRC_NAME);
+                push_src_identity(&mut target, "src_version", &server_version, MAX_SRC_VERSION);
+                push_src_identity(&mut target, "src_resource", &resource_uri, MAX_SRC_RESOURCE);
                 Some(target)
             }
             QueryOutcome::Failed { .. } => None,
@@ -1171,5 +1239,33 @@ mod tests {
         let out = query(&[decl("srv-a")], &selection());
         assert!(!out.is_associated());
         assert_eq!(out.forward_target(&selection()), None);
+    }
+
+    #[test]
+    fn forward_target_name_64_full_and_65_rejected_explicitly() {
+        // AC1/DoD (BEG-083): el nombre de 64 viaja completo; el de
+        // 65 no viaja abreviado ni con su motivo: se declara
+        // ambiguo en la sesión, sin confundirse con su prefijo.
+        let name64 = "n".repeat(64);
+        let mut p64 = provenance();
+        p64.server_name = name64.clone();
+        let out = evaluate_payload(&good_payload(), &selection(), p64);
+        let target = out.forward_target(&selection()).expect("64 reenvía");
+        assert!(target.contains(&format!("&src_name={name64}")), "{target}");
+        assert!(target.contains("&src_motive="), "{target}");
+        assert!(!target.contains("src_outcome"), "{target}");
+        for suffix in ["b", "c"] {
+            let name65 = format!("{name64}{suffix}");
+            let mut p65 = provenance();
+            p65.server_name = name65.clone();
+            let out = evaluate_payload(&good_payload(), &selection(), p65);
+            assert!(out.is_associated(), "la asociación local es completa");
+            let target = out.forward_target(&selection()).expect("65 se declara");
+            assert!(target.contains("&src_outcome=ambiguous"), "{target}");
+            assert!(target.contains("&kind=rejected"), "{target}");
+            assert!(!target.contains("&src_name="), "{target}");
+            assert!(!target.contains("src_motive"), "{target}");
+            assert!(!target.contains("fuera"), "{target}");
+        }
     }
 }
