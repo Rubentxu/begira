@@ -295,6 +295,11 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     reg(BasisKind::Rule, "perception.ocr_read", "regla de pregunta: leer el texto de una referencia de Canvas o UI sin semantica mediante el adaptador OCR, solo bajo demanda"),
     reg(BasisKind::Rule, "perception.ui_grounding", "regla de pregunta: localizar un elemento sin semantica mediante grounding visual, solo bajo demanda"),
     reg(BasisKind::Rule, "perception.outcome_verify", "regla de pregunta: verificar por senal visual si el resultado esperado es el visible, solo bajo demanda"),
+    // voice: VAD en proceso y dobles etiquetados de voz local (BEG-133); un motor real presente lleva su propia fila por binario y version, y hasta entonces su estado es NOT_RUN declarado.
+    reg(BasisKind::Rule, "voice.vad@v1", "regla DSP determinista: detector de actividad de voz por energia RMS con hangover en proceso, onset de habla incremental; nunca captura por si mismo ni concede permiso de actuacion"),
+    reg(BasisKind::Rule, "voice.asr-double@v1", "doble etiquetado de reconocimiento incremental version 1: parciales crecientes de un guion declarado sobre los frames de habla del VAD, siempre con double:true; nunca hecho verificado ni motor real"),
+    reg(BasisKind::Rule, "voice.tts-double@v1", "doble etiquetado de sintesis opcional version 1: estimacion declarada de duracion sin audio, siempre con real:false; nunca motor real"),
+    reg(BasisKind::Rule, "voice.tts-espeak@v1", "sintesis real transitoria con espeak-ng local ya presente version 1: WAV bajo TMPDIR medido y borrado tras la llamada, retained:false; sin binario la via real falla cerrado declarado"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -774,6 +779,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "obi", coverage: Coverage::Classified, note: "decisión BEG-112: classified — status y resumen con clave ontology (BEG-107) y referencias tipadas registradas; veredictos sin cambio" },
     AdapterInventory { adapter: "otlp", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ingesta OTLP con explicación por operación y vocabulario propio de tramos; adopción diferida" },
     AdapterInventory { adapter: "perception", coverage: Coverage::AbsentDeclared, note: "decisión BEG-132: absent_declared — percepcion especializada bajo demanda tras la via semantica (DOM/AX, AT-SPI, WebMCP primero), con dobles etiquetados OCR/OmniParser/Dexter como DecisionProvider (bases decision.*-double y reglas perception.* registradas), presupuesto GPU/CPU compartido contado y sonda con NOT_RUN declarado sin modelo; no emite observaciones de adaptador, emite candidatos deducidos ya validados contra el registro" },
+    AdapterInventory { adapter: "voice", coverage: Coverage::AbsentDeclared, note: "decisión BEG-133: absent_declared — voz local e interrupcion como otra superficie de la guia (VAD por energia en proceso, reconocimiento incremental y sintesis opcional locales), con dobles etiquetados ASR/TTS (bases voice.* registradas), microfono opt-in revocable con borrado, sin retencion de audio por defecto y sonda con NOT_RUN declarado por componente sin motor presente; no emite observaciones de adaptador, emite parciales etiquetados y la intervencion reutilizada de la guia" },
     AdapterInventory { adapter: "pipelinek", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de lectura cuyo veredicto nace del RunFinished filtrado por runId; adopción diferida, BEG-112 no lo obliga" },
     AdapterInventory { adapter: "pressure", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — gobernanza de presión de cola sobre almacenes ya acotados con contadores propios; no son observaciones de adaptador" },
     AdapterInventory { adapter: "process", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — observación del proceso hijo y su presión PSI con identidad propia (pid, generación, ámbito, uid, cwd, exe: BEG-120); adopción diferida" },
@@ -1048,7 +1054,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 46);
+        assert_eq!(ADAPTER_INVENTORY.len(), 47);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1069,7 +1075,8 @@ mod tests {
                     || row.note.contains("decisión BEG-126")
                     || row.note.contains("decisión BEG-127")
                     || row.note.contains("decisión BEG-129")
-                    || row.note.contains("decisión BEG-132"),
+                    || row.note.contains("decisión BEG-132")
+                    || row.note.contains("decisión BEG-133"),
                 "{row:?}"
             );
             match row.coverage {
