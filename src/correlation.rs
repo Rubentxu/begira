@@ -68,13 +68,31 @@
 //!   cliente de BEG-021 puede declarar su emisor completo
 //!   (`src_server`/`src_name`/`src_version`), el recurso
 //!   (`src_resource`) y el motivo autorizado (`src_motive`/
-//!   `src_code`), percent-encoded y truncados al ingerir
-//!   ([`McpProvenance`]). La procedencia viaja con cada hecho
-//!   retenido, así que la consulta de sesión la conserva tras
-//!   cerrarse el cliente efímero y distingue a dos productores
-//!   con el mismo id local. Sin emisor inequívoco
+//!   `src_code`), percent-encoded ([`McpProvenance`]). La
+//!   procedencia viaja con cada hecho retenido, así que la
+//!   consulta de sesión la conserva tras cerrarse el cliente
+//!   efímero y distingue a dos productores con el mismo id
+//!   local. Sin emisor inequívoco
 //!   (`src_outcome=ambiguous|mismatch`) el hecho queda sin
 //!   atribuir, declarado, y jamás conserva el motivo ajeno.
+//! - **Identidad completa o rechazo explícito (BEG-083)**: los
+//!   campos que identifican al emisor/recurso (`src_server`,
+//!   `src_name`, `src_version`, `src_resource`) nunca se truncan:
+//!   si exceden su cota (`MAX_SRC_*`) el hecho queda sin atribuir
+//!   por emisor ambiguo, sin procedencia abreviada ni motivo. Así
+//!   dos productores que solo difieren tras el prefijo retenido
+//!   no se confunden jamás. Solo `src_motive`/`src_code` se
+//!   truncan al ingerir, porque depuran una referencia y no
+//!   identifican a nadie.
+//! - **Continuidad tras expulsión (BEG-083)**: al expulsar una
+//!   operación por la cota `MAX_OPERATIONS` se conserva una
+//!   huella acotada de su clave (u128, anillo FIFO de
+//!   `MAX_EVICTED_FINGERPRINTS`). Si la clave reaparece, consume
+//!   su huella y su vista nace con `history_incomplete=true`
+//!   (persistente en esa encarnación): faltan hechos anteriores
+//!   y no se finge una historia nueva completa. Las huellas que
+//!   a su vez rotan se cuentan en `dropped_evicted_fingerprints`;
+//!   la ventana de detección es esa cota, sin memoria ilimitada.
 
 // La superficie completa (productor y correlador) la ejercitan
 // `serve`, el subcomando `ext-producer` y los tests; parte de ella
@@ -82,8 +100,9 @@
 // como en `evidence`.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::io::BufRead;
 use std::path::Path;
 
@@ -277,10 +296,11 @@ impl UnattributedReason {
 /// referencia al emisor completo (id local + identidad
 /// verificada `serverInfo`), al recurso leído y al motivo
 /// autorizado del payload filtrado. Sin secretos ni cargas
-/// ajenas: cada campo llega truncado (ver cotas en
-/// `parse_fact_query`) y `motive`/`code` solo se conservan en
-/// hechos atribuidos. Dos productores con el mismo id local se
-/// distinguen por el emisor completo.
+/// ajenas: los campos de identidad llegan completos o no llegan
+/// (BEG-083: exceder `MAX_SRC_*` rechaza la procedencia), los de
+/// referencia (`motive`/`code`) llegan truncados y solo se
+/// conservan en hechos atribuidos. Dos productores con el mismo
+/// id local se distinguen por el emisor completo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpProvenance {
     pub server_id: String,
@@ -334,6 +354,12 @@ pub struct OperationView {
     /// (el 202 visible contradicho por un rechazo). Vacío fuera de
     /// [`OperationState::Conflict`].
     pub conflict_reasons: Vec<&'static str>,
+    /// `true` si esta encarnación reapareció tras ser expulsada
+    /// por la cota de operaciones (BEG-083): los hechos retenidos
+    /// son solo los posteriores a la expulsión y el estado puede
+    /// carecer de clases ya vistas antes. Falso en una clave
+    /// nueva o nunca expulsada dentro de la ventana de huellas.
+    pub history_incomplete: bool,
     pub facts: Vec<DomainFactRecord>,
 }
 
@@ -375,7 +401,7 @@ impl OperationView {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"instance\":{},\"operation\":{},\"state\":{},\"conflict_reasons\":[{}],\"has_acceptance\":{},\"has_confirmation\":{},\"has_rejection\":{},\"facts\":[{}]}}",
+            "{{\"instance\":{},\"operation\":{},\"state\":{},\"conflict_reasons\":[{}],\"has_acceptance\":{},\"has_confirmation\":{},\"has_rejection\":{},\"history_incomplete\":{},\"facts\":[{}]}}",
             json_string(self.instance.as_str()),
             json_string(self.operation.as_str()),
             json_string(self.state.as_str()),
@@ -383,6 +409,7 @@ impl OperationView {
             self.has_acceptance(),
             self.has_confirmation(),
             self.has_rejection(),
+            self.history_incomplete,
             facts,
         )
     }
@@ -569,13 +596,18 @@ fn truncate_chars(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 
-/// Cotas depuradas por campo de procedencia (caracteres).
-const MAX_SRC_ID: usize = 64;
-const MAX_SRC_NAME: usize = 64;
-const MAX_SRC_VERSION: usize = 64;
-const MAX_SRC_RESOURCE: usize = 256;
-const MAX_SRC_MOTIVE: usize = 200;
-const MAX_SRC_CODE: usize = 64;
+/// Cotas por campo de procedencia (caracteres). Las de identidad
+/// (`ID`/`NAME`/`VERSION`/`RESOURCE`, BEG-083) son duras: excederlas
+/// rechaza la procedencia en vez de truncarla. `MOTIVE`/`CODE` se
+/// depuran truncando, porque no identifican al emisor. El cliente
+/// MCP comparte estas cotas para no reenviar un exceso que la
+/// sesión solo podría abreviar.
+pub const MAX_SRC_ID: usize = 64;
+pub const MAX_SRC_NAME: usize = 64;
+pub const MAX_SRC_VERSION: usize = 64;
+pub const MAX_SRC_RESOURCE: usize = 256;
+pub const MAX_SRC_MOTIVE: usize = 200;
+pub const MAX_SRC_CODE: usize = 64;
 const SRC_PARAMS: [&str; 6] = [
     "src_server",
     "src_name",
@@ -589,6 +621,9 @@ enum SrcProvenance {
     Absent,
     Complete(McpProvenance),
     Incomplete,
+    /// Un campo de identidad excede su cota (BEG-083): no hay
+    /// forma abreviada inequívoca, así que no hay procedencia.
+    Overlong,
 }
 
 fn src_field(target: &str, name: &str, max: usize) -> Option<String> {
@@ -601,12 +636,29 @@ fn src_field(target: &str, name: &str, max: usize) -> Option<String> {
     }
 }
 
+/// ¿El campo de identidad decodificado excede su cota dura?
+/// Sin campo o con decodificación imposible no es exceso: manda
+/// la clasificación histórica (ausente/incompleto).
+fn identity_field_overlong(target: &str, name: &str, max: usize) -> bool {
+    query_value(target, name)
+        .and_then(percent_decode)
+        .map(|decoded| decoded.chars().count() > max)
+        .unwrap_or(false)
+}
+
 fn parse_src_provenance(target: &str) -> SrcProvenance {
     if !SRC_PARAMS
         .iter()
         .any(|p| query_value(target, p).is_some())
     {
         return SrcProvenance::Absent;
+    }
+    if identity_field_overlong(target, "src_server", MAX_SRC_ID)
+        || identity_field_overlong(target, "src_name", MAX_SRC_NAME)
+        || identity_field_overlong(target, "src_version", MAX_SRC_VERSION)
+        || identity_field_overlong(target, "src_resource", MAX_SRC_RESOURCE)
+    {
+        return SrcProvenance::Overlong;
     }
     match src_field(target, "src_server", MAX_SRC_ID) {
         Some(server_id) => SrcProvenance::Complete(McpProvenance {
@@ -698,13 +750,17 @@ pub fn parse_fact_query(target: &str) -> Result<FactReception, ()> {
                 kind,
                 provenance: Some(p),
             }),
-            SrcProvenance::Incomplete => Ok(FactReception::Unattributed {
-                kind: Some(kind),
-                instance_raw,
-                operation_raw,
-                reason: UnattributedReason::AmbiguousEmitter,
-                provenance: None,
-            }),
+            // Incompleta o con exceso de identidad (BEG-083):
+            // nunca una forma abreviada del emisor.
+            SrcProvenance::Incomplete | SrcProvenance::Overlong => {
+                Ok(FactReception::Unattributed {
+                    kind: Some(kind),
+                    instance_raw,
+                    operation_raw,
+                    reason: UnattributedReason::AmbiguousEmitter,
+                    provenance: None,
+                })
+            }
             SrcProvenance::Absent => Ok(FactReception::Attributed {
                 instance,
                 operation,
@@ -788,13 +844,57 @@ pub const MAX_FACTS_PER_OPERATION: usize = 64;
 pub const MAX_UNATTRIBUTED: usize = 1024;
 pub const MAX_VIOLATIONS: usize = 256;
 pub const MAX_INSTANCES: usize = 256;
+/// Huellas de claves expulsadas conservadas para señalar una
+/// historia incompleta al reaparecer (BEG-083). Cada huella es un
+/// `u128`: la carga útil retenida nunca supera
+/// `MAX_EVICTED_FINGERPRINTS * 16` bytes (más el coste fijo del
+/// conjunto/cola acotados), sea cual sea la ingesta. Es una
+/// ventana FIFO declarada: una huella rotada ya no puede marcar
+/// su reingreso, y esa rotación se cuenta aparte.
+pub const MAX_EVICTED_FINGERPRINTS: usize = 4096;
+
+/// Entrada retenida por operación: sus hechos acotados y si esta
+/// encarnación reapareció tras una expulsión (BEG-083).
+#[derive(Debug, Default)]
+struct OperationEntry {
+    facts: Vec<DomainFactRecord>,
+    history_incomplete: bool,
+}
+
+/// Huella u128 de `(instancia, operación)`: dos mitades con
+/// sal/orden distintos para que una colisión no declare falsa
+/// una continuidad. Solo vive en memoria del correlador.
+fn evicted_fingerprint(instance: &InstanceId, operation: &OperationId) -> u128 {
+    fn half(salt: &[u8], first: &str, second: &str) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        salt.hash(&mut hasher);
+        first.hash(&mut hasher);
+        second.hash(&mut hasher);
+        hasher.finish()
+    }
+    let high = half(
+        b"begira-evicted-v1/instance-first",
+        instance.as_str(),
+        operation.as_str(),
+    );
+    let low = half(
+        b"begira-evicted-v1/operation-first",
+        operation.as_str(),
+        instance.as_str(),
+    );
+    ((high as u128) << 64) | u128::from(low)
+}
 
 #[derive(Debug, Default)]
 pub struct Correlator {
-    operations: HashMap<(InstanceId, OperationId), Vec<DomainFactRecord>>,
+    operations: HashMap<(InstanceId, OperationId), OperationEntry>,
     /// Claves de `operations` en orden de primera aparición (para
     /// expulsar la más antigua al llenar la cota).
     op_order: Vec<(InstanceId, OperationId)>,
+    /// Huellas de claves expulsadas, en orden FIFO de expulsión,
+    /// y su conjunto para consulta en O(1) (BEG-083).
+    evicted_fingerprints: VecDeque<u128>,
+    evicted_fingerprint_set: HashSet<u128>,
     unattributed: Vec<UnattributedFact>,
     declared: HashMap<InstanceId, DeclaredCapabilities>,
     /// Instancias declaradas en orden de primera declaración.
@@ -806,6 +906,7 @@ pub struct Correlator {
     dropped_unattributed: u64,
     dropped_violations: u64,
     dropped_instances: u64,
+    dropped_evicted_fingerprints: u64,
 }
 
 impl Correlator {
@@ -816,6 +917,49 @@ impl Correlator {
     fn take_arrival(&mut self) -> u64 {
         self.next_arrival += 1;
         self.next_arrival
+    }
+
+    /// Conserva la huella de una clave recién expulsada
+    /// (BEG-083), expulsando a su vez la huella más antigua si el
+    /// anillo está lleno (contada en `dropped_evicted_fingerprints`).
+    fn remember_evicted_fingerprint(&mut self, key: &(InstanceId, OperationId)) {
+        let fingerprint = evicted_fingerprint(&key.0, &key.1);
+        if self.evicted_fingerprint_set.contains(&fingerprint) {
+            // Reexpulsión de la misma huella: refresca su turno.
+            self.evicted_fingerprints.retain(|fp| *fp != fingerprint);
+        } else {
+            if self.evicted_fingerprints.len() >= MAX_EVICTED_FINGERPRINTS {
+                if let Some(oldest) = self.evicted_fingerprints.pop_front() {
+                    self.evicted_fingerprint_set.remove(&oldest);
+                    self.dropped_evicted_fingerprints += 1;
+                }
+            }
+            self.evicted_fingerprint_set.insert(fingerprint);
+        }
+        self.evicted_fingerprints.push_back(fingerprint);
+    }
+
+    /// Consume la huella de `key` si la expulsión la conservó:
+    /// su reaparición nace con historia incompleta (BEG-083).
+    fn take_evicted_fingerprint(&mut self, key: &(InstanceId, OperationId)) -> bool {
+        let fingerprint = evicted_fingerprint(&key.0, &key.1);
+        if self.evicted_fingerprint_set.remove(&fingerprint) {
+            self.evicted_fingerprints.retain(|fp| *fp != fingerprint);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Huellas de claves expulsadas retenidas ahora mismo
+    /// (≤ `MAX_EVICTED_FINGERPRINTS`; BEG-083).
+    pub fn evicted_fingerprint_count(&self) -> usize {
+        self.evicted_fingerprint_set.len()
+    }
+
+    /// Huellas rotadas a su vez fuera de la ventana acotada.
+    pub fn dropped_evicted_fingerprints(&self) -> u64 {
+        self.dropped_evicted_fingerprints
     }
 
     /// Registra (o sustituye) las capacidades declaradas de una
@@ -903,11 +1047,25 @@ impl Correlator {
                 let victim = self.op_order.remove(0);
                 self.operations.remove(&victim);
                 self.dropped_operations += 1;
+                // BEG-083: la clave expulsada deja huella acotada;
+                // si reaparece, su historia ya no se finge completa.
+                self.remember_evicted_fingerprint(&victim);
             }
+            let history_incomplete = self.take_evicted_fingerprint(&key);
             self.op_order.push(key.clone());
+            self.operations.insert(
+                key.clone(),
+                OperationEntry {
+                    facts: Vec::new(),
+                    history_incomplete,
+                },
+            );
         }
-        let facts = self.operations.entry(key).or_default();
-        facts.push(DomainFactRecord {
+        let entry = self
+            .operations
+            .get_mut(&key)
+            .expect("la operación acaba de registrarse");
+        entry.facts.push(DomainFactRecord {
             kind,
             arrival,
             provenance,
@@ -921,10 +1079,17 @@ impl Correlator {
         // no desaparece por acumulación de rechazos ni viceversa.
         // Con tres clases y la cota llena siempre hay duplicado;
         // el `unwrap_or(0)` es solo defensa ante una futura clase.
-        while facts.len() > MAX_FACTS_PER_OPERATION {
-            let count_of = |kind: DomainKind| facts.iter().filter(|f| f.kind == kind).count();
-            let victim = facts.iter().position(|f| count_of(f.kind) > 1).unwrap_or(0);
-            facts.remove(victim);
+        while entry.facts.len() > MAX_FACTS_PER_OPERATION {
+            let victim = {
+                let count_of =
+                    |kind: DomainKind| entry.facts.iter().filter(|f| f.kind == kind).count();
+                entry
+                    .facts
+                    .iter()
+                    .position(|f| count_of(f.kind) > 1)
+                    .unwrap_or(0)
+            };
+            entry.facts.remove(victim);
             self.dropped_facts += 1;
         }
         self.view_of(&instance, &operation)
@@ -1004,14 +1169,15 @@ impl Correlator {
     }
 
     fn view_of(&self, instance: &InstanceId, operation: &OperationId) -> Option<OperationView> {
-        let facts = self.operations.get(&(instance.clone(), operation.clone()))?;
-        let (state, conflict_reasons) = derive_state(facts.iter().map(|f| &f.kind));
+        let entry = self.operations.get(&(instance.clone(), operation.clone()))?;
+        let (state, conflict_reasons) = derive_state(entry.facts.iter().map(|f| &f.kind));
         Some(OperationView {
             instance: instance.clone(),
             operation: operation.clone(),
             state,
             conflict_reasons,
-            facts: facts.clone(),
+            history_incomplete: entry.history_incomplete,
+            facts: entry.facts.clone(),
         })
     }
 
@@ -1071,7 +1237,7 @@ impl Correlator {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"operations\":[{}],\"unattributed\":[{}],\"capabilities\":[{}],\"violations\":[{}],\"operation_count\":{},\"unattributed_count\":{},\"violation_count\":{},\"dropped_operations\":{},\"dropped_facts\":{},\"dropped_unattributed\":{},\"dropped_violations\":{},\"dropped_instances\":{}}}",
+            "{{\"operations\":[{}],\"unattributed\":[{}],\"capabilities\":[{}],\"violations\":[{}],\"operation_count\":{},\"unattributed_count\":{},\"violation_count\":{},\"dropped_operations\":{},\"dropped_facts\":{},\"dropped_unattributed\":{},\"dropped_violations\":{},\"dropped_instances\":{},\"evicted_fingerprints\":{},\"dropped_evicted_fingerprints\":{}}}",
             operations,
             unattributed,
             capabilities,
@@ -1084,6 +1250,8 @@ impl Correlator {
             self.dropped_unattributed,
             self.dropped_violations,
             self.dropped_instances,
+            self.evicted_fingerprint_set.len(),
+            self.dropped_evicted_fingerprints,
         )
     }
 }
@@ -1903,6 +2071,7 @@ mod tests {
         feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
         feed_many(&mut c, "ext-1", "op-1", DomainKind::Rejected, 64);
         let other = feed(&mut c, "ext-2", "op-1", DomainKind::Rejected);
+        assert!(!other.history_incomplete);
         assert_eq!(other.state, OperationState::Rejected);
         assert!(other.conflict_reasons.is_empty());
         assert_eq!(other.facts.len(), 1);
@@ -2044,5 +2213,267 @@ mod tests {
         };
         assert_eq!(motive_of(0).as_deref(), Some("motivo-6"));
         assert_eq!(motive_of(63).as_deref(), Some("motivo-69"));
+    }
+
+    #[test]
+    fn src_identity_64_keeps_full_name_and_65_is_rejected_not_truncated() {
+        // AC1/DoD (BEG-083): 64 caracteres es el nombre completo;
+        // 65 no se trunca en silencio a los mismos 64, se rechaza
+        // de forma explícita como emisor ambiguo.
+        let name64 = "a".repeat(64);
+        match parse_fact_query(&mcp_target("srv", &name64, "motivo")).unwrap() {
+            FactReception::Attributed { provenance, .. } => {
+                let p = provenance.expect("procedencia completa a 64");
+                assert_eq!(p.server_name.as_deref(), Some(name64.as_str()));
+            }
+            other => panic!("64 debe atribuir, llegó {other:?}"),
+        }
+        for suffix in ["b", "c"] {
+            let name65 = format!("{name64}{suffix}");
+            assert_eq!(name65.chars().count(), 65);
+            match parse_fact_query(&mcp_target("srv", &name65, "motivo-ajeno")).unwrap() {
+                FactReception::Unattributed {
+                    reason,
+                    provenance,
+                    ..
+                } => {
+                    assert_eq!(reason, UnattributedReason::AmbiguousEmitter);
+                    assert_eq!(provenance, None, "el exceso no conserva forma abreviada");
+                }
+                other => panic!("65 debe rechazarse explícito, llegó {other:?}"),
+            }
+        }
+        // El exceso en el id local o en la versión también se
+        // rechaza; ninguno se abrevia a un homónimo de 64.
+        let long_id = "s".repeat(65);
+        match parse_fact_query(&mcp_target(&long_id, "svc-a", "m")).unwrap() {
+            FactReception::Unattributed { reason, .. } => {
+                assert_eq!(reason, UnattributedReason::AmbiguousEmitter);
+            }
+            other => panic!("id 65 debe rechazarse, llegó {other:?}"),
+        }
+        let long_version = "v".repeat(65);
+        let target = format!(
+            "/domain/facts?instance=inst-1&operation=op-9&kind=rejected&src_server=srv&src_name=svc-a&src_version={}&src_resource={}",
+            percent_encode(&long_version),
+            percent_encode("app://rejections/op-9"),
+        );
+        match parse_fact_query(&target).unwrap() {
+            FactReception::Unattributed { reason, .. } => {
+                assert_eq!(reason, UnattributedReason::AmbiguousEmitter);
+            }
+            other => panic!("versión 65 debe rechazarse, llegó {other:?}"),
+        }
+        let long_resource = format!("app://{}", "r".repeat(251));
+        assert_eq!(long_resource.chars().count(), 257);
+        let target = format!(
+            "/domain/facts?instance=inst-1&operation=op-9&kind=rejected&src_server=srv&src_name=svc-a&src_version=1.0&src_resource={}",
+            percent_encode(&long_resource),
+        );
+        match parse_fact_query(&target).unwrap() {
+            FactReception::Unattributed { reason, .. } => {
+                assert_eq!(reason, UnattributedReason::AmbiguousEmitter);
+            }
+            other => panic!("recurso 257 debe rechazarse, llegó {other:?}"),
+        }
+    }
+
+    #[test]
+    fn homonym_same_prefix_producers_do_not_mix_facts() {
+        // AC3 (BEG-083): dos productores cuyo nombre completo solo
+        // difiere tras el carácter 64 no comparten operación ni
+        // una procedencia abreviada: ambos quedan sin atribuir.
+        let prefix = "p".repeat(64);
+        let mut c = Correlator::new();
+        for suffix in ["x", "y"] {
+            let name = format!("{prefix}{suffix}");
+            c.ingest(parse_fact_query(&mcp_target("srv", &name, "motivo")).unwrap());
+        }
+        assert!(c.operations().is_empty(), "ops={:?}", c.operations());
+        assert_eq!(c.unattributed().len(), 2);
+        let snap = c.render_snapshot_json();
+        assert!(!snap.contains(&prefix), "snap={snap}");
+    }
+
+    #[test]
+    fn evicted_operation_reentry_after_1025_keys_signals_incomplete_history() {
+        // AC2/DoD (BEG-083): tras expulsar la operación al llenar
+        // las 1024 claves, su reaparición no se trata como nueva:
+        // la vista declara historia incompleta.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-victim", DomainKind::Confirmed);
+        for i in 0..1025 {
+            feed(&mut c, "ext-1", &format!("op-fill-{i}"), DomainKind::Accepted);
+        }
+        assert!(c.operation(&inst("ext-1"), &op("op-victim")).is_none());
+        assert!(c.dropped_counts().0 >= 1);
+        let view = feed(&mut c, "ext-1", "op-victim", DomainKind::Accepted);
+        assert!(view.history_incomplete);
+        assert_eq!(view.facts.len(), 1);
+        let json = view.to_json();
+        assert!(
+            json.contains("\"history_incomplete\":true"),
+            "reingreso debe señalar historia incompleta: {json}"
+        );
+        let snap = c.render_snapshot_json();
+        assert!(snap.contains("\"dropped_evicted_fingerprints\""), "snap={snap}");
+        // Una clave realmente nueva no nace incompleta.
+        let fresh = feed(&mut c, "ext-1", "op-brand-new", DomainKind::Accepted);
+        assert!(!fresh.history_incomplete);
+        assert!(
+            fresh.to_json().contains("\"history_incomplete\":false"),
+            "clave nueva no debe marcarse: {}",
+            fresh.to_json()
+        );
+        // La marca persiste en la encarnación reingresada y la
+        // consulta posterior la sigue declarando.
+        let again = feed(&mut c, "ext-1", "op-victim", DomainKind::Rejected);
+        assert!(again.history_incomplete);
+        assert!(c
+            .operation(&inst("ext-1"), &op("op-victim"))
+            .unwrap()
+            .history_incomplete);
+        // Si vuelve a expulsarse y a reaparecer, se marca otra vez.
+        for i in 0..1025 {
+            feed(&mut c, "ext-1", &format!("op-refill-{i}"), DomainKind::Accepted);
+        }
+        assert!(c.operation(&inst("ext-1"), &op("op-victim")).is_none());
+        let third = feed(&mut c, "ext-1", "op-victim", DomainKind::Confirmed);
+        assert!(third.history_incomplete);
+        assert_eq!(third.facts.len(), 1);
+    }
+
+    #[test]
+    fn evicted_fingerprint_is_per_instance_not_per_operation_only() {
+        // AC2+AC3: la huella es de (instancia, operación); la
+        // misma operación en otra instancia homónima no hereda
+        // la marca ni mezcla hechos con la expulsada.
+        let mut c = Correlator::new();
+        feed(&mut c, "ext-1", "op-1", DomainKind::Confirmed);
+        for i in 0..1025 {
+            feed(&mut c, "ext-1", &format!("op-fill-{i}"), DomainKind::Accepted);
+        }
+        let other = feed(&mut c, "ext-2", "op-1", DomainKind::Rejected);
+        assert!(!other.history_incomplete);
+        assert_eq!(other.state, OperationState::Rejected);
+        assert_eq!(other.facts.len(), 1);
+        assert!(
+            other.to_json().contains("\"history_incomplete\":false"),
+            "otra instancia no hereda la expulsión: {}",
+            other.to_json()
+        );
+        let again = feed(&mut c, "ext-1", "op-1", DomainKind::Accepted);
+        assert!(again.history_incomplete);
+        assert!(
+            again.to_json().contains("\"history_incomplete\":true"),
+            "la expulsada sí la conserva: {}",
+            again.to_json()
+        );
+        // Y la homónima sigue conservando solo lo suyo.
+        let other = c.operation(&inst("ext-2"), &op("op-1")).unwrap();
+        assert_eq!(other.facts.len(), 1);
+        assert_eq!(other.state, OperationState::Rejected);
+    }
+
+    #[test]
+    fn rotation_27_head_permutations_preserve_verdict_at_65() {
+        // DoD (BEG-083): las 27 ternas de clases como hechos
+        // iniciales, completadas con rechazos hasta 65, conservan
+        // el conflicto que el conjunto completo determina. La
+        // rotación intra-operación nunca expulsa el último
+        // representante de una clase (BEG-040).
+        let kinds = [
+            DomainKind::Accepted,
+            DomainKind::Confirmed,
+            DomainKind::Rejected,
+        ];
+        let mut cases = 0;
+        for a in kinds {
+            for b in kinds {
+                for d in kinds {
+                    cases += 1;
+                    let mut c = Correlator::new();
+                    for kind in [a, b, d] {
+                        feed(&mut c, "ext-1", "op-27", kind);
+                    }
+                    feed_many(&mut c, "ext-1", "op-27", DomainKind::Rejected, 62);
+                    let view = c.operation(&inst("ext-1"), &op("op-27")).unwrap();
+                    // Conjunto completo: la terna más el relleno
+                    // de rechazos siempre contiene Rejected.
+                    let (has_acc, has_conf) = (
+                        [a, b, d].contains(&DomainKind::Accepted),
+                        [a, b, d].contains(&DomainKind::Confirmed),
+                    );
+                    let mut expected_reasons: Vec<&'static str> = Vec::new();
+                    if has_conf {
+                        expected_reasons.push("confirmation_and_rejection");
+                    }
+                    if has_acc {
+                        expected_reasons.push("visible_acceptance_and_rejection");
+                    }
+                    let expected_state = if expected_reasons.is_empty() {
+                        OperationState::Rejected
+                    } else {
+                        OperationState::Conflict
+                    };
+                    assert_eq!(view.state, expected_state, "terna={a:?},{b:?},{d:?}");
+                    assert_eq!(view.conflict_reasons, expected_reasons, "terna={a:?},{b:?},{d:?}");
+                    assert!(view.has_rejection());
+                    assert_eq!(view.has_acceptance(), has_acc);
+                    assert_eq!(view.has_confirmation(), has_conf);
+                    assert_eq!(view.facts.len(), MAX_FACTS_PER_OPERATION);
+                    assert_eq!(c.dropped_counts().1, 1);
+                }
+            }
+        }
+        assert_eq!(cases, 27);
+    }
+
+    #[test]
+    fn retained_memory_is_bounded_under_mass_ingest_with_tombstones() {
+        // AC2/DoD: la memoria máxima retenida está acotada por
+        // las cotas constantes, incluidas las huellas de claves
+        // expulsadas; ningún almacén crece con la ingesta.
+        let mut c = Correlator::new();
+        for i in 0..5000 {
+            feed(&mut c, "inst-x", &format!("op-{i}"), DomainKind::Accepted);
+        }
+        for _ in 0..3000 {
+            c.ingest_unattributed(
+                DomainKind::Accepted,
+                None,
+                None,
+                UnattributedReason::MissingOperation,
+            );
+        }
+        assert!(c.operations().len() <= MAX_OPERATIONS);
+        assert!(c.unattributed().len() <= MAX_UNATTRIBUTED);
+        assert!(c.evicted_fingerprint_count() <= MAX_EVICTED_FINGERPRINTS);
+        // Carga útil de huellas: 16 bytes por huella (u128),
+        // nunca más que la cota multiplicada por ese tamaño.
+        let fingerprint_bytes = c.evicted_fingerprint_count() * 16;
+        assert!(fingerprint_bytes <= MAX_EVICTED_FINGERPRINTS * 16);
+        // 5000 claves - 1024 retenidas = 3976 huellas vivas.
+        assert_eq!(fingerprint_bytes, 3976 * 16);
+        assert_eq!(c.dropped_evicted_fingerprints(), 0);
+        for view in c.operations() {
+            assert!(view.facts.len() <= MAX_FACTS_PER_OPERATION);
+        }
+        let snap = c.render_snapshot_json();
+        assert!(snap.contains("\"dropped_evicted_fingerprints\":"), "snap={snap}");
+        // Saturación del anillo: 6000 claves expulsan 4976
+        // operaciones; solo caben 4096 huellas (65536 bytes de
+        // carga útil) y las 880 restantes quedan contadas.
+        let mut saturated = Correlator::new();
+        for i in 0..6000 {
+            feed(&mut saturated, "inst-y", &format!("op-{i}"), DomainKind::Accepted);
+        }
+        assert_eq!(saturated.evicted_fingerprint_count(), MAX_EVICTED_FINGERPRINTS);
+        assert_eq!(
+            saturated.evicted_fingerprint_count() * 16,
+            MAX_EVICTED_FINGERPRINTS * 16
+        );
+        assert_eq!(saturated.dropped_evicted_fingerprints(), 880);
+        assert_eq!(saturated.operations().len(), MAX_OPERATIONS);
     }
 }
