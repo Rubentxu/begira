@@ -1,101 +1,100 @@
-# Contratos de Begira — documento generado (BEG-111)
+# Contratos de Begira — documento generado (BEG-111/BEG-117)
 
 <!-- Generado por lab/042-puertas/generar-contratos.mjs. No editar a mano: regenera con `node lab/042-puertas/generar-contratos.mjs`. La puerta pura (`node lab/042-puertas/run-puertas.mjs --nivel puro`) falla si este fichero difiere de lo regenerado desde las fuentes. -->
 
-Cada fila cita la fuente (fichero y línea) de la que se extrajo; ningún contrato se documenta a mano en este texto.
+Cada fila cita su declaración o fuente. Las secciones 1 y 3 nacen de las declaraciones explícitas BEG-117 que el producto consume (bloques `BEG-117:DECLARATIONS` en `src/tabhost.rs`, `extension/background.js` y `src/jsonwire.rs`): renombrar o reformatear una función fuera de esos bloques no altera este documento. Los `kind` emitidos desde `extension/content.js`, los internos `begira-*`, los sub-objetos `status` y el WIT se siguen extrayendo del texto (extracción acotada declarada en el generador).
 
 ## Recuentos
 
 | Sección | Filas |
 |---|---|
 | Mensajes al anfitrión despachados por `TabHostState::handle_message` | 14 |
-| Respuestas del anfitrión (`"type"` en literales) | 16 |
+| Respuestas del anfitrión declaradas | 16 |
 | Tipos de respuesta observados en `extension/background.js` | 5 |
-| Mensajes extensión→anfitrión enviados desde `extension/background.js` | 4 |
+| Mensajes extensión→anfitrión declarados en `extension/background.js` | 3 |
 | `kind` de evento en `validate_event` (`src/tabhost.rs`) | 4 |
-| Listas `keysSubset` en `validateEvent` (`extension/background.js`) | 5 |
+| Listas de claves `EVENT_KEYS` en `extension/background.js` | 5 |
 | `kind` emitidos desde `extension/content.js` | 4 |
 | Tipos internos `begira-*` de la extensión | 6 |
 | Variantes de `Json` (`src/jsonwire.rs`) | 6 |
 | Funciones públicas del JSON wire | 14 |
-| Cotas literales del JSON wire | 3 |
+| Cotas declaradas del JSON wire | 3 |
 | Declaraciones WIT (`wit/analyzer.wit`) | 19 |
 
 ## 1. Anfitrión↔extensión: mensajes que despacha el anfitrión
 
-Fuente: el `match msg_type.as_str()` de `TabHostState::handle_message` en `src/tabhost.rs`; las claves son el primer `keys_subset` del manejador citado.
+Fuente: la tabla declarada `INCOMING_MESSAGES` en `src/tabhost.rs` (bloque BEG-117), consumida por el despacho de `TabHostState::handle_message`: sin fila no hay mensaje, y las claves son las cerradas de su fila. El manejador es la etiqueta declarada, no el nombre de la función en el texto.
 
-| `type` entrante | Manejador | Claves permitidas (`keys_subset`) | Fuente del `type` | Fuente de las claves |
-|---|---|---|---|---|
-| `grant` | `handle_grant` | `type`, `tabId`, `origin`, `documentId`, `pathname`, `capabilities`, `gesture` | `src/tabhost.rs:135` | `src/tabhost.rs:167` |
-| `change` | `handle_change` | `type`, `tabId`, `origin`, `documentId`, `event` | `src/tabhost.rs:136` | `src/tabhost.rs:230` |
-| `revoke` | `handle_revoke` | `type`, `tabId`, `reason` | `src/tabhost.rs:137` | `src/tabhost.rs:288` |
-| `delegate-silent` | `handle_delegate_silent` | `type`, `silent` | `src/tabhost.rs:138` | `src/tabhost.rs:351` |
-| `delegate-present` | `handle_delegate_present` | `type`, `toolName`, `intention` | `src/tabhost.rs:139` | `src/tabhost.rs:364` |
-| `delegate-grant` | `handle_delegate_grant` | `type`, `toolName`, `identity`, `generation`, `intention`, `confirm`, `ttlMs` | `src/tabhost.rs:140` | `src/tabhost.rs:402` |
-| `delegate-authorize` | `handle_delegate_authorize` | `type`, `token` | `src/tabhost.rs:141` | `src/tabhost.rs:465` |
-| `delegate-complete` | `handle_delegate_complete` | `type`, `token`, `verified` | `src/tabhost.rs:142` | `src/tabhost.rs:499` |
-| `delegate-uncertain` | `handle_delegate_uncertain` | `type`, `token`, `reason` | `src/tabhost.rs:143` | `src/tabhost.rs:520` |
-| `delegate-reconcile` | `handle_delegate_reconcile` | `type`, `token`, `verified` | `src/tabhost.rs:144` | `src/tabhost.rs:538` |
-| `delegate-revoke` | `handle_delegate_revoke` | `type`, `token` | `src/tabhost.rs:145` | `src/tabhost.rs:559` |
-| `delegate-document` | `handle_delegate_document` | `type`, `documentId` | `src/tabhost.rs:146` | `src/tabhost.rs:573` |
-| `delegate-status` | `handle_message (en línea)` | `type` | `src/tabhost.rs:147` | `src/tabhost.rs:148` |
-| `status` | `handle_message (en línea)` | `type` | `src/tabhost.rs:156` | `src/tabhost.rs:157` |
+| `type` entrante | Manejador declarado | Claves permitidas | Fuente de la declaración |
+|---|---|---|---|
+| `grant` | `handle_grant` | `type`, `tabId`, `origin`, `documentId`, `pathname`, `capabilities`, `gesture` | `src/tabhost.rs:107` |
+| `change` | `handle_change` | `type`, `tabId`, `origin`, `documentId`, `event` | `src/tabhost.rs:108` |
+| `revoke` | `handle_revoke` | `type`, `tabId`, `reason` | `src/tabhost.rs:109` |
+| `delegate-silent` | `handle_delegate_silent` | `type`, `silent` | `src/tabhost.rs:110` |
+| `delegate-present` | `handle_delegate_present` | `type`, `toolName`, `intention` | `src/tabhost.rs:111` |
+| `delegate-grant` | `handle_delegate_grant` | `type`, `toolName`, `identity`, `generation`, `intention`, `confirm`, `ttlMs` | `src/tabhost.rs:112` |
+| `delegate-authorize` | `handle_delegate_authorize` | `type`, `token` | `src/tabhost.rs:113` |
+| `delegate-complete` | `handle_delegate_complete` | `type`, `token`, `verified` | `src/tabhost.rs:114` |
+| `delegate-uncertain` | `handle_delegate_uncertain` | `type`, `token`, `reason` | `src/tabhost.rs:115` |
+| `delegate-reconcile` | `handle_delegate_reconcile` | `type`, `token`, `verified` | `src/tabhost.rs:116` |
+| `delegate-revoke` | `handle_delegate_revoke` | `type`, `token` | `src/tabhost.rs:117` |
+| `delegate-document` | `handle_delegate_document` | `type`, `documentId` | `src/tabhost.rs:118` |
+| `delegate-status` | `handle_delegate_status` | `type` | `src/tabhost.rs:119` |
+| `status` | `handle_status` | `type` | `src/tabhost.rs:120` |
 
 ### Respuestas del anfitrión
 
-Fuente: literales `"type":"…"` en las respuestas construidas en `src/tabhost.rs`, con la función envolvente de cada literal.
+Fuente: la tabla declarada `HOST_RESPONSES` con las constantes `RESP_*` en `src/tabhost.rs` (bloque BEG-117); los `format!` que construyen cada respuesta usan esas constantes.
 
-| `type` de respuesta | Función que lo construye | Fuente |
+| `type` de respuesta | Constructor declarado | Fuente de la declaración |
 |---|---|---|
-| `delegate-status` | `handle_message` | `src/tabhost.rs:152` |
-| `granted` | `handle_grant` | `src/tabhost.rs:222` |
-| `accepted` | `handle_change` | `src/tabhost.rs:284` |
-| `revoked` | `handle_revoke` | `src/tabhost.rs:305` |
-| `status` | `status_reply` | `src/tabhost.rs:317` |
-| `delegate-silent-set` | `handle_delegate_silent` | `src/tabhost.rs:357` |
-| `delegate-presented` | `handle_delegate_present` | `src/tabhost.rs:394` |
-| `delegate-granted` | `handle_delegate_grant` | `src/tabhost.rs:447` |
-| `delegate-authorized` | `handle_delegate_authorize` | `src/tabhost.rs:491` |
-| `delegate-completed` | `handle_delegate_complete` | `src/tabhost.rs:512` |
-| `delegate-uncertain` | `handle_delegate_uncertain` | `src/tabhost.rs:530` |
-| `delegate-reconciled` | `handle_delegate_reconcile` | `src/tabhost.rs:551` |
-| `delegate-revoked` | `handle_delegate_revoke` | `src/tabhost.rs:565` |
-| `delegate-document-changed` | `handle_delegate_document` | `src/tabhost.rs:584` |
-| `rejected` | `reject` | `src/tabhost.rs:592` |
-| `rejected` | `run_stdio` | `src/tabhost.rs:737` |
+| `delegate-status` | `handle_delegate_status` | `src/tabhost.rs:125` |
+| `granted` | `handle_grant` | `src/tabhost.rs:126` |
+| `accepted` | `handle_change` | `src/tabhost.rs:127` |
+| `revoked` | `handle_revoke` | `src/tabhost.rs:128` |
+| `status` | `status_reply` | `src/tabhost.rs:129` |
+| `delegate-silent-set` | `handle_delegate_silent` | `src/tabhost.rs:130` |
+| `delegate-presented` | `handle_delegate_present` | `src/tabhost.rs:131` |
+| `delegate-granted` | `handle_delegate_grant` | `src/tabhost.rs:132` |
+| `delegate-authorized` | `handle_delegate_authorize` | `src/tabhost.rs:133` |
+| `delegate-completed` | `handle_delegate_complete` | `src/tabhost.rs:134` |
+| `delegate-uncertain` | `handle_delegate_uncertain` | `src/tabhost.rs:135` |
+| `delegate-reconciled` | `handle_delegate_reconcile` | `src/tabhost.rs:136` |
+| `delegate-revoked` | `handle_delegate_revoke` | `src/tabhost.rs:137` |
+| `delegate-document-changed` | `handle_delegate_document` | `src/tabhost.rs:138` |
+| `rejected` | `reject` | `src/tabhost.rs:139` |
+| `rejected` | `run_stdio` | `src/tabhost.rs:140` |
 
 ### Tipos de respuesta que la extensión observa
 
-Fuente: comparaciones `msg.type === "…"` en el listener del puerto nativo de `extension/background.js`.
+Fuente: la declaración `HOST_RESPONSES_OBSERVED` en `extension/background.js` (bloque BEG-117), consultada por el listener del puerto nativo.
 
-| `type` observado | Fuente |
+| `type` observado | Fuente de la declaración |
 |---|
-| `granted` | `extension/background.js:311` |
-| `accepted` | `extension/background.js:311` |
-| `status` | `extension/background.js:312` |
-| `revoked` | `extension/background.js:312` |
-| `rejected` | `extension/background.js:315` |
+| `granted` | `extension/background.js:40` |
+| `accepted` | `extension/background.js:40` |
+| `status` | `extension/background.js:40` |
+| `revoked` | `extension/background.js:40` |
+| `rejected` | `extension/background.js:40` |
 
 ### Mensajes que la extensión envía al anfitrión
 
-Fuente: objetos pasados a `postToHost({…})` en `extension/background.js`; las claves son las de primer nivel del literal (y las del objeto `event` anidado, si lo hay).
+Fuente: la declaración `HOST_OUTGOING` en `extension/background.js` (bloque BEG-117), hecha cumplir por `postToHost` para todo mensaje saliente.
 
-| `type` enviado | Función emisora | Claves de primer nivel | Claves de `event` | Fuente |
-|---|---|---|---|---|
-| `grant` | `sendGrantToHost` | `type`, `tabId`, `origin`, `documentId`, `pathname`, `capabilities`, `gesture` | — | `extension/background.js:234` |
-| `change` | `sendWebmcpToHost` | `type`, `tabId`, `origin`, `documentId`, `event` | `kind`, `supported`, `surface`, `enumerable`, `tools` | `extension/background.js:250` |
-| `revoke` | `revokeLocal` | `type`, `tabId`, `reason` | — | `extension/background.js:362` |
-| `change` | `handleContentMessage` | `type`, `tabId`, `origin`, `documentId`, `event` | — | `extension/background.js:462` |
+| `type` enviado | Claves de primer nivel | Claves de `event` | Fuente de la declaración |
+|---|---|---|---|
+| `grant` | `type`, `tabId`, `origin`, `documentId`, `pathname`, `capabilities`, `gesture` | — | `extension/background.js:36` |
+| `change` | `type`, `tabId`, `origin`, `documentId`, `event` | `kind`, `supported`, `surface`, `enumerable`, `tools` | `extension/background.js:37` |
+| `revoke` | `type`, `tabId`, `reason` | — | `extension/background.js:38` |
 
 ### Capacidades cerradas
 
-- Rust (`ALLOWED_CAPABILITIES`): `route`, `focus`, `control` — `src/tabhost.rs:71`
-- Extensión (`ALLOWED_CAPABILITIES`): `route`, `focus`, `control` — `extension/background.js:19`
+- Rust (`ALLOWED_CAPABILITIES`): `route`, `focus`, `control` — `src/tabhost.rs:82`
+- Extensión (`ALLOWED_CAPABILITIES`): `route`, `focus`, `control` — `extension/background.js:25`
 
 ### Sub-objetos JSON de la respuesta `status`
 
-Fuente: funciones públicas `*_json`/`to_json` de los módulos que construyen los sub-objetos inyectados en la respuesta `status`/`delegate-status` de `src/tabhost.rs`.
+Fuente: funciones públicas `*_json`/`to_json` de los módulos que construyen los sub-objetos inyectados en la respuesta `status`/`delegate-status` de `src/tabhost.rs` (extracción acotada BEG-117).
 
 | Símbolo | Fuente |
 |---|
@@ -109,15 +108,15 @@ Fuente: funciones públicas `*_json`/`to_json` de los módulos que construyen lo
 
 ### Lista cerrada de eventos (`change.event`)
 
-Fuentes: las ramas `kind` de `validate_event` en `src/tabhost.rs`, el espejo `validateEvent` en `extension/background.js` y los `kind` emitidos en `extension/content.js`.
+Fuentes: las declaraciones `EVENT_KINDS` en `src/tabhost.rs` y `EVENT_KEYS` en `extension/background.js` (bloques BEG-117), consumidas por `validate_event` y `validateEvent`. `webmcp` declara sin claves en el anfitrión porque las suyas las hace cumplir `webmcp::parse_snapshot`. Los `kind` emitidos desde el contenido sí se extraen del texto (extracción acotada BEG-117).
 
 | `kind` (anfitrión) | Claves en `validate_event` | Claves en `validateEvent` (contexto) | Fuente anfitrión | Fuente extensión |
 |---|---|---|---|---|
-| `route` | `kind`, `pathname`, `queryKeys`, `hashRoute` | `kind`, `pathname`, `queryKeys`, `hashRoute` (`extension/background.js:50`) | `src/tabhost.rs:603` (claves `src/tabhost.rs:604`) | `extension/background.js:49` |
-| `focus` | `kind`, `focused`, `visibility` | `kind`, `focused`, `visibility` (`extension/background.js:76`) | `src/tabhost.rs:622` (claves `src/tabhost.rs:623`) | `extension/background.js:75` |
-| `control` | `kind`, `phase`, `tag`, `role` | `kind`, `phase`, `tag`, `role` (`extension/background.js:86`) | `src/tabhost.rs:634` (claves `src/tabhost.rs:635`) | `extension/background.js:85` |
-| `webmcp` | — | `kind`, `supported`, `surface`, `enumerable`, `tools` (`extension/background.js:103`) | `src/tabhost.rs:659` | `extension/background.js:99` |
-| `tool` | — (sin rama en `validate_event`) | `name`, `kind`, `origin`, `frame`, `description`, `params`, `effects`, `effectsStatus`, `formId`, `formName`, `formLinked` | — | `extension/background.js:130` |
+| `route` | `kind`, `pathname`, `queryKeys`, `hashRoute` | `kind`, `pathname`, `queryKeys`, `hashRoute` (`extension/background.js:27`) | `src/tabhost.rs:149` | `extension/background.js:27` |
+| `focus` | `kind`, `focused`, `visibility` | `kind`, `focused`, `visibility` (`extension/background.js:28`) | `src/tabhost.rs:150` | `extension/background.js:28` |
+| `control` | `kind`, `phase`, `tag`, `role` | `kind`, `phase`, `tag`, `role` (`extension/background.js:29`) | `src/tabhost.rs:151` | `extension/background.js:29` |
+| `webmcp` | — | `kind`, `supported`, `surface`, `enumerable`, `tools` (`extension/background.js:30`) | `src/tabhost.rs:152` | `extension/background.js:30` |
+| `tool` | — (sin entrada en `EVENT_KINDS`) | `name`, `kind`, `origin`, `frame`, `description`, `params`, `effects`, `effectsStatus`, `formId`, `formName`, `formLinked` | — | `extension/background.js:31` |
 
 #### `kind` emitidos desde el contenido
 
@@ -130,64 +129,66 @@ Fuentes: las ramas `kind` de `validate_event` en `src/tabhost.rs`, el espejo `va
 
 ## 2. Mensajes internos de la extensión (`begira-*`)
 
-Fuente: literales `type: "begira-…"` y comparaciones `msg.type ===/!== "begira-…"` en `extension/background.js`, `extension/content.js` y `extension/popup.js`.
+Fuente: literales `type: "begira-…"` y comparaciones `msg.type ===/!== "begira-…"` en `extension/background.js`, `extension/content.js` y `extension/popup.js` (extracción acotada BEG-117).
 
 | `type` | Apariciones (fichero:línea) |
 |---|
-| `begira-change` | `extension/background.js:432`, `extension/content.js:353` |
-| `begira-get-state` | `extension/background.js:492`, `extension/background.js:514`, `extension/popup.js:122` |
-| `begira-probe` | `extension/background.js:393`, `extension/content.js:575` |
-| `begira-refresh-webmcp` | `extension/background.js:284`, `extension/content.js:579` |
-| `begira-share` | `extension/background.js:496`, `extension/background.js:513`, `extension/popup.js:129` |
-| `begira-stop` | `extension/background.js:349`, `extension/background.js:502`, `extension/background.js:513`, `extension/content.js:577`, `extension/popup.js:137` |
+| `begira-change` | `extension/background.js:459`, `extension/content.js:353` |
+| `begira-get-state` | `extension/background.js:519`, `extension/background.js:541`, `extension/popup.js:122` |
+| `begira-probe` | `extension/background.js:420`, `extension/content.js:575` |
+| `begira-refresh-webmcp` | `extension/background.js:311`, `extension/content.js:579` |
+| `begira-share` | `extension/background.js:523`, `extension/background.js:540`, `extension/popup.js:129` |
+| `begira-stop` | `extension/background.js:376`, `extension/background.js:529`, `extension/background.js:540`, `extension/content.js:577`, `extension/popup.js:137` |
 
 ## 3. JSON wire (`src/jsonwire.rs`)
 
 ### Variantes de `Json`
 
+Fuente: el bloque `pub enum Json` de `src/jsonwire.rs`, declaración del tipo del wire (espacios normalizados).
+
 | Variante | Fuente |
 |---|
-| `Null,` | `src/jsonwire.rs:37` |
-| `Bool(bool),` | `src/jsonwire.rs:38` |
-| `Num(f64),` | `src/jsonwire.rs:39` |
-| `Str(String),` | `src/jsonwire.rs:40` |
-| `Arr(Vec<Json>),` | `src/jsonwire.rs:41` |
-| `Obj(Vec<(String, Json)>),` | `src/jsonwire.rs:42` |
+| `Null,` | `src/jsonwire.rs:56` |
+| `Bool(bool),` | `src/jsonwire.rs:57` |
+| `Num(f64),` | `src/jsonwire.rs:58` |
+| `Str(String),` | `src/jsonwire.rs:59` |
+| `Arr(Vec<Json>),` | `src/jsonwire.rs:60` |
+| `Obj(Vec<(String, Json)>),` | `src/jsonwire.rs:61` |
 
 ### API pública
 
-Fuente: líneas `pub fn …` de `src/jsonwire.rs` (firma tal cual, sin la llave de apertura).
+Fuente: firmas `pub fn …` de `src/jsonwire.rs` (normalizadas: espacios y saltos de línea no cambian el documento; renombrar una función pública sí, porque es un cambio de API).
 
 | Símbolo | Firma | Fuente |
 |---|---|---|
-| `as_object` | `pub fn as_object(&self) -> Option<&[(String, Json)]>` | `src/jsonwire.rs:46` (impl en `impl Json` `src/jsonwire.rs:45`) |
-| `obj_get` | `pub fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json>` | `src/jsonwire.rs:54` |
-| `obj_get_str` | `pub fn obj_get_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str>` | `src/jsonwire.rs:58` |
-| `obj_get_bool` | `pub fn obj_get_bool(obj: &[(String, Json)], key: &str) -> Option<bool>` | `src/jsonwire.rs:65` |
-| `obj_get_int` | `pub fn obj_get_int(obj: &[(String, Json)], key: &str) -> Option<i64>` | `src/jsonwire.rs:72` |
-| `obj_get_str_array` | `pub fn obj_get_str_array(obj: &[(String, Json)], key: &str) -> Option<Vec<String>>` | `src/jsonwire.rs:83` |
-| `keys_subset` | `pub fn keys_subset(obj: &[(String, Json)], allowed: &[&str]) -> bool` | `src/jsonwire.rs:99` |
-| `json_string` | `pub fn json_string(s: &str) -> String` | `src/jsonwire.rs:103` |
-| `parse_json` | `pub fn parse_json(text: &str) -> Result<Json, ()>` | `src/jsonwire.rs:130` |
-| `render` | `pub fn render(value: &Json) -> String` | `src/jsonwire.rs:333` |
-| `render_result` | `pub fn render_result(id: Json, result: Json) -> String` | `src/jsonwire.rs:379` |
-| `render_error` | `pub fn render_error(id: Json, code: i64, message: &str) -> String` | `src/jsonwire.rs:389` |
-| `render_request` | `pub fn render_request(id: i64, method: &str, params: Json) -> String` | `src/jsonwire.rs:406` |
-| `render_notification` | `pub fn render_notification(method: &str, params: Json) -> String` | `src/jsonwire.rs:418` |
+| `as_object` | `pub fn as_object(&self) -> Option<&[(String, Json)]> ` | `src/jsonwire.rs:65` (impl en `impl Json` `src/jsonwire.rs:64`) |
+| `obj_get` | `pub fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> ` | `src/jsonwire.rs:73` |
+| `obj_get_str` | `pub fn obj_get_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> ` | `src/jsonwire.rs:77` |
+| `obj_get_bool` | `pub fn obj_get_bool(obj: &[(String, Json)], key: &str) -> Option<bool> ` | `src/jsonwire.rs:84` |
+| `obj_get_int` | `pub fn obj_get_int(obj: &[(String, Json)], key: &str) -> Option<i64> ` | `src/jsonwire.rs:91` |
+| `obj_get_str_array` | `pub fn obj_get_str_array(obj: &[(String, Json)], key: &str) -> Option<Vec<String>> ` | `src/jsonwire.rs:102` |
+| `keys_subset` | `pub fn keys_subset(obj: &[(String, Json)], allowed: &[&str]) -> bool ` | `src/jsonwire.rs:118` |
+| `json_string` | `pub fn json_string(s: &str) -> String ` | `src/jsonwire.rs:122` |
+| `parse_json` | `pub fn parse_json(text: &str) -> Result<Json, ()> ` | `src/jsonwire.rs:149` |
+| `render` | `pub fn render(value: &Json) -> String ` | `src/jsonwire.rs:352` |
+| `render_result` | `pub fn render_result(id: Json, result: Json) -> String ` | `src/jsonwire.rs:398` |
+| `render_error` | `pub fn render_error(id: Json, code: i64, message: &str) -> String ` | `src/jsonwire.rs:408` |
+| `render_request` | `pub fn render_request(id: i64, method: &str, params: Json) -> String ` | `src/jsonwire.rs:425` |
+| `render_notification` | `pub fn render_notification(method: &str, params: Json) -> String ` | `src/jsonwire.rs:437` |
 
-### Cotas literales del wire
+### Cotas declaradas del wire
 
-Fuente: líneas de `src/jsonwire.rs` con la cota de profundidad, el rango entero o el rechazo de surrogates escritos en el código.
+Fuente: las constantes de cota del bloque BEG-117 de `src/jsonwire.rs`, aplicadas por el parser y el renderizador; cada fila cita la línea de `WIRE_BOUNDS`.
 
-| Línea literal | Función envolvente | Fuente |
-|---|---|---|
-| `if depth > 32 {` | `parse_value` | `src/jsonwire.rs:148` |
-| `if (0xd800..0xe000).contains(&code) {` | `parse_string` | `src/jsonwire.rs:306` |
-| `if n.fract() == 0.0 && *n >= -9.0e15 && *n <= 9.0e15 {` | `render_into` | `src/jsonwire.rs:344` |
+| Cota | Valor | Función declarada | Fuente de la declaración |
+|---|---|---|---|
+| `MAX_PARSE_DEPTH` | `32` | `parse_value` | `src/jsonwire.rs:48` |
+| `SURROGATE_RANGE` | `0xd800..0xe000` | `parse_string` | `src/jsonwire.rs:49` |
+| `MAX_SAFE_INTEGER` | `9.0e15` | `render_into` | `src/jsonwire.rs:50` |
 
 ## 4. Contrato WIT del analizador (`wit/analyzer.wit`)
 
-Fuente: declaraciones del fichero WIT (paquete, interfaces, records, enums, funciones y mundo), en orden de aparición.
+Fuente: declaraciones del fichero WIT (paquete, interfaces, records, enums, funciones y mundo), en orden de aparición (extracción acotada BEG-117).
 
 | Declaración | Contenedor | Fuente |
 |---|---|---|
