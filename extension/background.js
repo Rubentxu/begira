@@ -16,7 +16,29 @@
   "use strict";
 
   var HOST_NAME = "com.begira.tab";
+  // BEG-117:DECLARATIONS-BEGIN — Declaraciones explícitas de contrato
+  // con el anfitrión (fuente de verdad consumida por validateEvent,
+  // postToHost y el listener del puerto, y leída por
+  // lab/042-puertas/generar-contratos.mjs). Cambiar una lista aquí
+  // cambia el contrato y exige regenerar docs/contratos.md;
+  // renombrar una función emisora no cambia el documento.
   var ALLOWED_CAPABILITIES = ["route", "focus", "control"];
+  var EVENT_KEYS = {
+    route: ["kind", "pathname", "queryKeys", "hashRoute"],
+    focus: ["kind", "focused", "visibility"],
+    control: ["kind", "phase", "tag", "role"],
+    webmcp: ["kind", "supported", "surface", "enumerable", "tools"],
+    tool: ["name", "kind", "origin", "frame", "description",
+           "params", "effects", "effectsStatus",
+           "formId", "formName", "formLinked"],
+  };
+  var HOST_OUTGOING = {
+    grant: { claves: ["type", "tabId", "origin", "documentId", "pathname", "capabilities", "gesture"], event: null },
+    change: { claves: ["type", "tabId", "origin", "documentId", "event"], event: EVENT_KEYS.webmcp },
+    revoke: { claves: ["type", "tabId", "reason"], event: null },
+  };
+  var HOST_RESPONSES_OBSERVED = ["granted", "accepted", "status", "revoked", "rejected"];
+  // BEG-117:DECLARATIONS-END
   var MAX_RECONNECT_ATTEMPTS = 3;
 
   function originOf(url) {
@@ -47,7 +69,7 @@
   function validateEvent(event) {
     if (!isPlainObject(event)) return "event-not-object";
     if (event.kind === "route") {
-      if (!keysSubset(event, ["kind", "pathname", "queryKeys", "hashRoute"])) {
+      if (!keysSubset(event, EVENT_KEYS.route)) {
         return "unexpected-event-keys";
       }
       if (typeof event.pathname !== "string" || !event.pathname.startsWith("/") ||
@@ -73,7 +95,7 @@
       return null;
     }
     if (event.kind === "focus") {
-      if (!keysSubset(event, ["kind", "focused", "visibility"])) {
+      if (!keysSubset(event, EVENT_KEYS.focus)) {
         return "unexpected-event-keys";
       }
       if (typeof event.focused !== "boolean") return "invalid-focused";
@@ -83,7 +105,7 @@
       return null;
     }
     if (event.kind === "control") {
-      if (!keysSubset(event, ["kind", "phase", "tag", "role"])) {
+      if (!keysSubset(event, EVENT_KEYS.control)) {
         return "unexpected-event-keys";
       }
       if (event.phase !== "focus" && event.phase !== "blur") return "invalid-phase";
@@ -100,7 +122,7 @@
       // BEG-010 — espejo de validate_event (tabhost.rs) +
       // parse_snapshot (webmcp.rs). Lista cerrada y consistente:
       // declarado ⇔ efectos no vacíos; declarativo ⇔ formulario.
-      if (!keysSubset(event, ["kind", "supported", "surface", "enumerable", "tools"])) {
+      if (!keysSubset(event, EVENT_KEYS.webmcp)) {
         return "webmcp-unexpected-keys";
       }
       if (typeof event.supported !== "boolean") return "webmcp-invalid-supported";
@@ -127,9 +149,7 @@
       for (var ti = 0; ti < event.tools.length; ti++) {
         var tool = event.tools[ti];
         if (!isPlainObject(tool) ||
-            !keysSubset(tool, ["name", "kind", "origin", "frame", "description",
-                                "params", "effects", "effectsStatus",
-                                "formId", "formName", "formLinked"])) {
+            !keysSubset(tool, EVENT_KEYS.tool)) {
           return "webmcp-invalid-tool";
         }
         if (typeof tool.name !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(tool.name) ||
@@ -220,6 +240,13 @@
 
     function postToHost(message) {
       if (!port || !portConnected) return false;
+      // BEG-117: solo salen los tipos y claves declarados en
+      // HOST_OUTGOING; cualquier otra cosa se rechaza aquí.
+      var declarada = message && HOST_OUTGOING[message.type];
+      if (!declarada || !keysSubset(message, declarada.claves)) {
+        lastError = "host-contract-violation";
+        return false;
+      }
       try {
         port.postMessage(message);
         return true;
@@ -308,8 +335,8 @@
           lastHostReply = msg || null;
           // Solo una respuesta del anfitrión prueba que volvió: ahí
           // se reinicia el contador de reconexiones.
-          if (msg && (msg.type === "granted" || msg.type === "accepted" ||
-                      msg.type === "status" || msg.type === "revoked")) {
+          if (msg && HOST_RESPONSES_OBSERVED.indexOf(msg.type) !== -1 &&
+              msg.type !== "rejected") {
             reconnectAttempts = 0;
           }
           if (msg && msg.type === "rejected") lastError = String(msg.reason || "rejected");

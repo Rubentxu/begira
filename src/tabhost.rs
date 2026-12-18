@@ -68,7 +68,90 @@ use crate::jsonwire::{
 /// límite del protocolo; aquí acotamos mucho antes).
 pub const MAX_MESSAGE_BYTES: u32 = 1_048_576;
 /// Capacidades observables cerradas de esta entrega.
+// BEG-117:DECLARATIONS-BEGIN — Declaraciones explícitas de contrato
+// anfitrión↔extensión (fuente de verdad consumida por este módulo y
+// leída por lab/042-puertas/generar-contratos.mjs para
+// docs/contratos.md). El despacho y las claves cerradas salen de
+// INCOMING_MESSAGES; validate_event sale de EVENT_KINDS; los tipos
+// de respuesta salen de las constantes RESP_* usadas en los
+// format!. Renombrar un manejador exige actualizar solo el puntero
+// `handler` de su fila: la etiqueta declarada no cambia y el
+// documento generado queda invariante. Un mensaje nuevo sin fila
+// aquí no se despacha; una fila nueva sin regenerar el documento
+// hace fallar la puerta pura.
 pub const ALLOWED_CAPABILITIES: [&str; 3] = ["route", "focus", "control"];
+pub const RESP_DELEGATE_STATUS: &str = "delegate-status";
+pub const RESP_GRANTED: &str = "granted";
+pub const RESP_ACCEPTED: &str = "accepted";
+pub const RESP_REVOKED: &str = "revoked";
+pub const RESP_STATUS: &str = "status";
+pub const RESP_DELEGATE_SILENT_SET: &str = "delegate-silent-set";
+pub const RESP_DELEGATE_PRESENTED: &str = "delegate-presented";
+pub const RESP_DELEGATE_GRANTED: &str = "delegate-granted";
+pub const RESP_DELEGATE_AUTHORIZED: &str = "delegate-authorized";
+pub const RESP_DELEGATE_COMPLETED: &str = "delegate-completed";
+pub const RESP_DELEGATE_UNCERTAIN: &str = "delegate-uncertain";
+pub const RESP_DELEGATE_RECONCILED: &str = "delegate-reconciled";
+pub const RESP_DELEGATE_REVOKED: &str = "delegate-revoked";
+pub const RESP_DELEGATE_DOCUMENT_CHANGED: &str = "delegate-document-changed";
+pub const RESP_REJECTED: &str = "rejected";
+/// Mensaje entrante: tipo wire, etiqueta declarada del manejador,
+/// claves cerradas permitidas y manejador que lo consume.
+pub struct IncomingMessage {
+    pub tipo: &'static str,
+    pub manejador: &'static str,
+    pub claves: &'static [&'static str],
+    pub handler: fn(&mut TabHostState, &[(String, Json)]) -> String,
+}
+pub const INCOMING_MESSAGES: &[IncomingMessage] = &[
+    IncomingMessage { tipo: "grant", manejador: "handle_grant", claves: &["type", "tabId", "origin", "documentId", "pathname", "capabilities", "gesture"], handler: TabHostState::handle_grant },
+    IncomingMessage { tipo: "change", manejador: "handle_change", claves: &["type", "tabId", "origin", "documentId", "event"], handler: TabHostState::handle_change },
+    IncomingMessage { tipo: "revoke", manejador: "handle_revoke", claves: &["type", "tabId", "reason"], handler: TabHostState::handle_revoke },
+    IncomingMessage { tipo: "delegate-silent", manejador: "handle_delegate_silent", claves: &["type", "silent"], handler: TabHostState::handle_delegate_silent },
+    IncomingMessage { tipo: "delegate-present", manejador: "handle_delegate_present", claves: &["type", "toolName", "intention"], handler: TabHostState::handle_delegate_present },
+    IncomingMessage { tipo: "delegate-grant", manejador: "handle_delegate_grant", claves: &["type", "toolName", "identity", "generation", "intention", "confirm", "ttlMs"], handler: TabHostState::handle_delegate_grant },
+    IncomingMessage { tipo: "delegate-authorize", manejador: "handle_delegate_authorize", claves: &["type", "token"], handler: TabHostState::handle_delegate_authorize },
+    IncomingMessage { tipo: "delegate-complete", manejador: "handle_delegate_complete", claves: &["type", "token", "verified"], handler: TabHostState::handle_delegate_complete },
+    IncomingMessage { tipo: "delegate-uncertain", manejador: "handle_delegate_uncertain", claves: &["type", "token", "reason"], handler: TabHostState::handle_delegate_uncertain },
+    IncomingMessage { tipo: "delegate-reconcile", manejador: "handle_delegate_reconcile", claves: &["type", "token", "verified"], handler: TabHostState::handle_delegate_reconcile },
+    IncomingMessage { tipo: "delegate-revoke", manejador: "handle_delegate_revoke", claves: &["type", "token"], handler: TabHostState::handle_delegate_revoke },
+    IncomingMessage { tipo: "delegate-document", manejador: "handle_delegate_document", claves: &["type", "documentId"], handler: TabHostState::handle_delegate_document },
+    IncomingMessage { tipo: "delegate-status", manejador: "handle_delegate_status", claves: &["type"], handler: TabHostState::handle_delegate_status },
+    IncomingMessage { tipo: "status", manejador: "handle_status", claves: &["type"], handler: TabHostState::handle_status },
+];
+/// Respuestas del anfitrión: tipo wire y etiqueta declarada de su
+/// constructor. `rejected` tiene dos constructores declarados.
+pub const HOST_RESPONSES: &[(&str, &str)] = &[
+    (RESP_DELEGATE_STATUS, "handle_delegate_status"),
+    (RESP_GRANTED, "handle_grant"),
+    (RESP_ACCEPTED, "handle_change"),
+    (RESP_REVOKED, "handle_revoke"),
+    (RESP_STATUS, "status_reply"),
+    (RESP_DELEGATE_SILENT_SET, "handle_delegate_silent"),
+    (RESP_DELEGATE_PRESENTED, "handle_delegate_present"),
+    (RESP_DELEGATE_GRANTED, "handle_delegate_grant"),
+    (RESP_DELEGATE_AUTHORIZED, "handle_delegate_authorize"),
+    (RESP_DELEGATE_COMPLETED, "handle_delegate_complete"),
+    (RESP_DELEGATE_UNCERTAIN, "handle_delegate_uncertain"),
+    (RESP_DELEGATE_RECONCILED, "handle_delegate_reconcile"),
+    (RESP_DELEGATE_REVOKED, "handle_delegate_revoke"),
+    (RESP_DELEGATE_DOCUMENT_CHANGED, "handle_delegate_document"),
+    (RESP_REJECTED, "reject"),
+    (RESP_REJECTED, "run_stdio"),
+];
+/// Lista cerrada de `kind` de evento y sus claves. `webmcp` declara
+/// sin claves: las suyas las hace cumplir webmcp::parse_snapshot.
+pub struct EventKindKeys {
+    pub kind: &'static str,
+    pub claves: &'static [&'static str],
+}
+pub const EVENT_KINDS: &[EventKindKeys] = &[
+    EventKindKeys { kind: "route", claves: &["kind", "pathname", "queryKeys", "hashRoute"] },
+    EventKindKeys { kind: "focus", claves: &["kind", "focused", "visibility"] },
+    EventKindKeys { kind: "control", claves: &["kind", "phase", "tag", "role"] },
+    EventKindKeys { kind: "webmcp", claves: &[] },
+];
+// BEG-117:DECLARATIONS-END
 const MAX_PATHNAME_LEN: usize = 512;
 const MAX_QUERY_KEYS: usize = 32;
 const MAX_KEY_LEN: usize = 64;
@@ -131,53 +214,20 @@ impl TabHostState {
             Some(t) => t.to_string(),
             None => return self.reject("missing-type"),
         };
-        match msg_type.as_str() {
-            "grant" => self.handle_grant(obj),
-            "change" => self.handle_change(obj),
-            "revoke" => self.handle_revoke(obj),
-            "delegate-silent" => self.handle_delegate_silent(obj),
-            "delegate-present" => self.handle_delegate_present(obj),
-            "delegate-grant" => self.handle_delegate_grant(obj),
-            "delegate-authorize" => self.handle_delegate_authorize(obj),
-            "delegate-complete" => self.handle_delegate_complete(obj),
-            "delegate-uncertain" => self.handle_delegate_uncertain(obj),
-            "delegate-reconcile" => self.handle_delegate_reconcile(obj),
-            "delegate-revoke" => self.handle_delegate_revoke(obj),
-            "delegate-document" => self.handle_delegate_document(obj),
-            "delegate-status" => {
-                if !keys_subset(obj, &["type"]) {
+        // BEG-117: el despacho y las claves cerradas salen de la
+        // tabla declarada INCOMING_MESSAGES (sin fila no hay mensaje).
+        match INCOMING_MESSAGES.iter().find(|e| e.tipo == msg_type.as_str()) {
+            Some(entrada) => {
+                if !keys_subset(obj, entrada.claves) {
                     return self.reject("unexpected-keys");
                 }
-                format!(
-                    "{{\"type\":\"delegate-status\",\"delegate\":{}}}",
-                    self.delegate.status_json(std::time::Instant::now())
-                )
+                (entrada.handler)(self, obj)
             }
-            "status" => {
-                if !keys_subset(obj, &["type"]) {
-                    return self.reject("unexpected-keys");
-                }
-                self.status_reply()
-            }
-            _ => self.reject("unknown-type"),
+            None => self.reject("unknown-type"),
         }
     }
 
     fn handle_grant(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(
-            obj,
-            &[
-                "type",
-                "tabId",
-                "origin",
-                "documentId",
-                "pathname",
-                "capabilities",
-                "gesture",
-            ],
-        ) {
-            return self.reject("unexpected-keys");
-        }
         // Sin gesto explícito no hay concesión: es la raíz del permiso.
         if obj_get_bool(obj, "gesture") != Some(true) {
             return self.reject("gesture-required");
@@ -219,7 +269,8 @@ impl TabHostState {
         self.catalog.clear("documento-nuevo");
         self.delegate.on_document_changed();
         format!(
-            "{{\"type\":\"granted\",\"tabId\":{},\"origin\":{},\"documentId\":{}}}",
+            "{{\"type\":\"{}\",\"tabId\":{},\"origin\":{},\"documentId\":{}}}",
+            RESP_GRANTED,
             tab_id,
             json_string(&origin),
             json_string(&document_id)
@@ -227,10 +278,7 @@ impl TabHostState {
     }
 
     fn handle_change(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "tabId", "origin", "documentId", "event"]) {
-            // p. ej. un `frameId` de un iframe no autorizado: fuera.
-            return self.reject("unexpected-keys");
-        }
+        // Claves cerradas: ya comprobadas en el despacho (BEG-117).
         let grant = match self.grant.as_ref() {
             Some(g) => g.clone(),
             None => return self.reject("no-active-grant"),
@@ -281,13 +329,10 @@ impl TabHostState {
         }
         self.seq += 1;
         self.accepted += 1;
-        format!("{{\"type\":\"accepted\",\"seq\":{}}}", self.seq)
+        format!("{{\"type\":\"{}\",\"seq\":{}}}", RESP_ACCEPTED, self.seq)
     }
 
     fn handle_revoke(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "tabId", "reason"]) {
-            return self.reject("unexpected-keys");
-        }
         let tab_id = match obj_get_int(obj, "tabId") {
             Some(n) if n >= 0 => n,
             _ => return self.reject("invalid-tab-id"),
@@ -302,21 +347,34 @@ impl TabHostState {
                 self.grant = None;
                 self.catalog.clear("revocado");
                 let _ = self.delegate.revoke(None);
-                "{\"type\":\"revoked\"}".to_string()
+                format!("{{\"type\":\"{}\"}}", RESP_REVOKED)
             }
             // Revocar sin concesión (o de otra pestaña) es idempotente
             // y no toca la concesión activa.
-            _ => "{\"type\":\"revoked\"}".to_string(),
+            _ => format!("{{\"type\":\"{}\"}}", RESP_REVOKED),
         }
+    }
+
+    fn handle_delegate_status(&mut self, _obj: &[(String, Json)]) -> String {
+        format!(
+            "{{\"type\":\"{}\",\"delegate\":{}}}",
+            RESP_DELEGATE_STATUS,
+            self.delegate.status_json(std::time::Instant::now())
+        )
+    }
+
+    fn handle_status(&mut self, _obj: &[(String, Json)]) -> String {
+        self.status_reply()
     }
 
     fn status_reply(&mut self) -> String {
         let delegate_json = self.delegate.status_json(std::time::Instant::now());
         match self.grant.as_ref() {
             Some(g) => format!(
-                "{{\"type\":\"status\",\"sharing\":true,\"tabId\":{},\"origin\":{},\
+                "{{\"type\":\"{}\",\"sharing\":true,\"tabId\":{},\"origin\":{},\
                  \"documentId\":{},\"pathname\":{},\"capabilities\":{},\
                  \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{},\"delegate\":{}}}",
+                RESP_STATUS,
                 g.tab_id,
                 json_string(&g.origin),
                 json_string(&g.document_id),
@@ -329,9 +387,10 @@ impl TabHostState {
                 delegate_json
             ),
             None => format!(
-                "{{\"type\":\"status\",\"sharing\":false,\"tabId\":null,\"origin\":null,\
+                "{{\"type\":\"{}\",\"sharing\":false,\"tabId\":null,\"origin\":null,\
                  \"documentId\":null,\"pathname\":null,\"capabilities\":[],\
                  \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{},\"delegate\":{}}}",
+                RESP_STATUS,
                 self.seq,
                 self.accepted,
                 self.rejected,
@@ -348,22 +407,16 @@ impl TabHostState {
     }
 
     fn handle_delegate_silent(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "silent"]) {
-            return self.reject("unexpected-keys");
-        }
         match obj_get_bool(obj, "silent") {
             Some(v) => {
                 self.delegate.set_silent(v);
-                format!("{{\"type\":\"delegate-silent-set\",\"silent\":{v}}}")
+                format!("{{\"type\":\"{}\",\"silent\":{v}}}", RESP_DELEGATE_SILENT_SET)
             }
             None => self.reject("invalid-silent"),
         }
     }
 
     fn handle_delegate_present(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "toolName", "intention"]) {
-            return self.reject("unexpected-keys");
-        }
         let grant = match self.grant.as_ref() {
             Some(g) => g.clone(),
             None => return self.reject("no-active-grant"),
@@ -391,7 +444,8 @@ impl TabHostState {
             .present(&entry, &grant.document_id, &intention)
         {
             Ok(pres) => format!(
-                "{{\"type\":\"delegate-presented\",\"presentation\":{}}}",
+                "{{\"type\":\"{}\",\"presentation\":{}}}",
+                RESP_DELEGATE_PRESENTED,
                 pres.to_json()
             ),
             Err(err) => self.delegate_reject(&err),
@@ -399,20 +453,6 @@ impl TabHostState {
     }
 
     fn handle_delegate_grant(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(
-            obj,
-            &[
-                "type",
-                "toolName",
-                "identity",
-                "generation",
-                "intention",
-                "confirm",
-                "ttlMs",
-            ],
-        ) {
-            return self.reject("unexpected-keys");
-        }
         if self.grant.is_none() {
             return self.reject("no-active-grant");
         }
@@ -444,8 +484,9 @@ impl TabHostState {
             std::time::Instant::now(),
         ) {
             Ok(token) => format!(
-                "{{\"type\":\"delegate-granted\",\"token\":{},\"toolName\":{},\
+                "{{\"type\":\"{}\",\"token\":{},\"toolName\":{},\
                  \"identity\":{},\"generation\":{},\"documentId\":{},\"intention\":{}}}",
+                RESP_DELEGATE_GRANTED,
                 json_string(&token),
                 json_string(&stored.tool_name),
                 json_string(&stored.identity),
@@ -462,9 +503,6 @@ impl TabHostState {
     }
 
     fn handle_delegate_authorize(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "token"]) {
-            return self.reject("unexpected-keys");
-        }
         let grant = match self.grant.as_ref() {
             Some(g) => g.clone(),
             None => return self.reject("no-active-grant"),
@@ -488,7 +526,8 @@ impl TabHostState {
             std::time::Instant::now(),
         ) {
             Ok(auth) => format!(
-                "{{\"type\":\"delegate-authorized\",\"authorization\":{}}}",
+                "{{\"type\":\"{}\",\"authorization\":{}}}",
+                RESP_DELEGATE_AUTHORIZED,
                 auth.to_json()
             ),
             Err(err) => self.delegate_reject(&err),
@@ -496,9 +535,6 @@ impl TabHostState {
     }
 
     fn handle_delegate_complete(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "token", "verified"]) {
-            return self.reject("unexpected-keys");
-        }
         let token = match Self::delegate_token(obj) {
             Some(t) => t.to_string(),
             None => return self.reject("invalid-token"),
@@ -509,7 +545,8 @@ impl TabHostState {
         };
         match self.delegate.complete(&token, verified) {
             Ok(rec) => format!(
-                "{{\"type\":\"delegate-completed\",\"record\":{}}}",
+                "{{\"type\":\"{}\",\"record\":{}}}",
+                RESP_DELEGATE_COMPLETED,
                 rec.to_json()
             ),
             Err(err) => self.delegate_reject(&err),
@@ -517,9 +554,6 @@ impl TabHostState {
     }
 
     fn handle_delegate_uncertain(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "token", "reason"]) {
-            return self.reject("unexpected-keys");
-        }
         let token = match Self::delegate_token(obj) {
             Some(t) => t.to_string(),
             None => return self.reject("invalid-token"),
@@ -527,7 +561,8 @@ impl TabHostState {
         let reason = obj_get_str(obj, "reason").unwrap_or("timeout");
         match self.delegate.mark_uncertain(&token, reason) {
             Ok(()) => format!(
-                "{{\"type\":\"delegate-uncertain\",\"record\":{}}}",
+                "{{\"type\":\"{}\",\"record\":{}}}",
+                RESP_DELEGATE_UNCERTAIN,
                 self.delegate.record_json()
             ),
             Err(err) => self.delegate_reject(&err),
@@ -535,9 +570,6 @@ impl TabHostState {
     }
 
     fn handle_delegate_reconcile(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "token", "verified"]) {
-            return self.reject("unexpected-keys");
-        }
         let token = match Self::delegate_token(obj) {
             Some(t) => t.to_string(),
             None => return self.reject("invalid-token"),
@@ -548,7 +580,8 @@ impl TabHostState {
         };
         match self.delegate.reconcile(&token, verified) {
             Ok(rec) => format!(
-                "{{\"type\":\"delegate-reconciled\",\"record\":{}}}",
+                "{{\"type\":\"{}\",\"record\":{}}}",
+                RESP_DELEGATE_RECONCILED,
                 rec.to_json()
             ),
             Err(err) => self.delegate_reject(&err),
@@ -556,13 +589,11 @@ impl TabHostState {
     }
 
     fn handle_delegate_revoke(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "token"]) {
-            return self.reject("unexpected-keys");
-        }
         let token = obj_get_str(obj, "token").filter(|s| !s.is_empty());
         match self.delegate.revoke(token) {
             Ok(()) => format!(
-                "{{\"type\":\"delegate-revoked\",\"record\":{}}}",
+                "{{\"type\":\"{}\",\"record\":{}}}",
+                RESP_DELEGATE_REVOKED,
                 self.delegate.record_json()
             ),
             Err(err) => self.delegate_reject(&err),
@@ -570,9 +601,6 @@ impl TabHostState {
     }
 
     fn handle_delegate_document(&mut self, obj: &[(String, Json)]) -> String {
-        if !keys_subset(obj, &["type", "documentId"]) {
-            return self.reject("unexpected-keys");
-        }
         let document_id = match obj_get_str(obj, "documentId") {
             Some(s) if valid_token(s, MAX_DOCUMENT_ID_LEN) => s.to_string(),
             _ => return self.reject("invalid-document"),
@@ -581,7 +609,8 @@ impl TabHostState {
         // con el documento anterior; lo ya despachado queda incierto.
         self.delegate.on_document_changed();
         format!(
-            "{{\"type\":\"delegate-document-changed\",\"documentId\":{}}}",
+            "{{\"type\":\"{}\",\"documentId\":{}}}",
+            RESP_DELEGATE_DOCUMENT_CHANGED,
             json_string(&document_id)
         )
     }
@@ -589,7 +618,8 @@ impl TabHostState {
     fn reject(&mut self, reason: &str) -> String {
         self.rejected += 1;
         format!(
-            "{{\"type\":\"rejected\",\"reason\":{}}}",
+            "{{\"type\":\"{}\",\"reason\":{}}}",
+            RESP_REJECTED,
             json_string(reason)
         )
     }
@@ -599,11 +629,18 @@ impl TabHostState {
 fn validate_event(event: &Json) -> Result<(), &'static str> {
     let obj = event.as_object().ok_or("event-not-object")?;
     let kind = obj_get_str(obj, "kind").ok_or("missing-kind")?;
+    // BEG-117: la lista cerrada y las claves salen de EVENT_KINDS;
+    // `webmcp` declara sin claves (las hace cumplir parse_snapshot).
+    let declarada = EVENT_KINDS.iter().find(|e| e.kind == kind);
+    match declarada {
+        None => return Err("unknown-event-kind"),
+        Some(e) if !e.claves.is_empty() && !keys_subset(obj, e.claves) => {
+            return Err("unexpected-event-keys");
+        }
+        Some(_) => {}
+    }
     match kind {
         "route" => {
-            if !keys_subset(obj, &["kind", "pathname", "queryKeys", "hashRoute"]) {
-                return Err("unexpected-event-keys");
-            }
             let pathname = obj_get_str(obj, "pathname").ok_or("invalid-pathname")?;
             if !valid_pathname(pathname) {
                 return Err("invalid-pathname");
@@ -620,9 +657,6 @@ fn validate_event(event: &Json) -> Result<(), &'static str> {
             Ok(())
         }
         "focus" => {
-            if !keys_subset(obj, &["kind", "focused", "visibility"]) {
-                return Err("unexpected-event-keys");
-            }
             if obj_get_bool(obj, "focused").is_none() {
                 return Err("invalid-focused");
             }
@@ -632,9 +666,6 @@ fn validate_event(event: &Json) -> Result<(), &'static str> {
             }
         }
         "control" => {
-            if !keys_subset(obj, &["kind", "phase", "tag", "role"]) {
-                return Err("unexpected-event-keys");
-            }
             match obj_get_str(obj, "phase") {
                 Some("focus") | Some("blur") => {}
                 _ => return Err("invalid-phase"),
@@ -734,7 +765,7 @@ pub fn run_stdio() -> i32 {
         }
         let len = u32::from_le_bytes(header);
         if len == 0 || len > MAX_MESSAGE_BYTES {
-            let reply = "{\"type\":\"rejected\",\"reason\":\"invalid-length\"}";
+            let reply = format!("{{\"type\":\"{}\",\"reason\":\"invalid-length\"}}", RESP_REJECTED);
             if write_frame(&mut output, reply.as_bytes()).is_err() {
                 return 1;
             }

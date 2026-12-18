@@ -1,4 +1,4 @@
-// BEG-111 — Genera la documentación de contratos desde las fuentes.
+// BEG-111/BEG-117 — Genera la documentación de contratos.
 //
 // Uso (desde la raíz del repo):
 //   node lab/042-puertas/generar-contratos.mjs           escribe docs/contratos.md
@@ -7,12 +7,29 @@
 //                                                        sale 1 si difiere
 //   node lab/042-puertas/generar-contratos.mjs --stdout  imprime sin escribir
 //
-// Extrae (sin documentar nada a mano en el texto generado) los
-// mensajes anfitrión↔extensión de src/tabhost.rs y extension/
-// background.js/content.js/popup.js, la API pública del JSON wire
-// de src/jsonwire.rs y las declaraciones de wit/analyzer.wit.
-// Cada fila cita fichero y línea de la fuente. La puerta pura
-// (run-puertas.mjs) ejecuta la misma comparación en --nivel puro.
+// BEG-117: las secciones 1 (anfitrión↔extensión) y 3 (JSON wire) se
+// generan desde declaraciones explícitas que el producto consume,
+// delimitadas con marcadores BEG-117:DECLARATIONS-BEGIN/END en
+// src/tabhost.rs (INCOMING_MESSAGES, HOST_RESPONSES, EVENT_KINDS,
+// ALLOWED_CAPABILITIES), extension/background.js (HOST_OUTGOING,
+// EVENT_KEYS, HOST_RESPONSES_OBSERVED, ALLOWED_CAPABILITIES) y
+// src/jsonwire.rs (constantes de cota, WIRE_BOUNDS y el enum Json).
+// Este lector solo interpreta esos bloques: renombrar o reformatear
+// cualquier función fuera de ellos no altera el documento, y toda
+// fila cita la línea de su declaración.
+//
+// Extracción textual acotada (declarada, no migrada en BEG-117 por
+// criterio de presupuesto): los `kind` emitidos desde
+// extension/content.js, los tipos internos `begira-*`, los
+// sub-objetos JSON de `status` (src/webmcp.rs, src/web_delegate.rs)
+// y las declaraciones de wit/analyzer.wit. Ahí no hay una segunda
+// fuente que haga cumplir el contrato en el producto: el propio
+// texto es la única definición posible. Migrarlos exigiría
+// declaraciones también en content.js/webmcp.rs; queda como paso
+// siguiente si el coste compensa.
+//
+// La puerta pura (run-puertas.mjs) ejecuta la misma comparación
+// en --nivel puro.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,7 +56,31 @@ function lista(claves) {
   return claves.length ? claves.map((c) => `\`${c}\``).join(", ") : "—";
 }
 
+function cadenas(texto) {
+  return [...texto.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+}
+
+// Bloque de declaraciones BEG-117 de un fichero: texto entre los
+// marcadores y número de línea (1-based) de su primera línea.
+function bloqueDeclaraciones(fichero) {
+  const ini = fichero.lineas.findIndex((l) => l.includes("BEG-117:DECLARATIONS-BEGIN"));
+  const fin = fichero.lineas.findIndex((l) => l.includes("BEG-117:DECLARATIONS-END"));
+  if (ini < 0 || fin < 0 || fin <= ini) {
+    throw new Error(`BEG-117: faltan los marcadores de declaración en ${fichero.rel}`);
+  }
+  return {
+    texto: fichero.lineas.slice(ini + 1, fin).join("\n"),
+    primeraLinea: ini + 2,
+  };
+}
+
+// Línea (1-based) de un offset dentro del texto del bloque.
+function lineaEn(bloque, offset) {
+  return bloque.primeraLinea + (bloque.texto.slice(0, offset).match(/\n/g)?.length ?? 0);
+}
+
 // Símbolo `fn NAME` más cercano por encima de la línea dada (1-based).
+// Solo lo usa la extracción acotada restante (content.js).
 function fnEnvolvente(fichero, linea) {
   let nombre = null;
   let lineaFn = null;
@@ -52,217 +93,177 @@ function fnEnvolvente(fichero, linea) {
   return nombre ? { nombre, linea: lineaFn } : null;
 }
 
-// Claves de un array `keys_subset(obj, &[...])` que empieza en la
-// línea dada (1-based); el array puede ocupar varias líneas.
-function clavesDesde(fichero, linea) {
-  let trozo = "";
-  for (let i = linea - 1; i < fichero.lineas.length && i < linea + 12; i++) {
-    trozo += fichero.lineas[i] + "\n";
-    if (trozo.includes("])") || trozo.includes("]") && trozo.indexOf("[") < trozo.indexOf("]")) {
-      if (/\]\s*\)/.test(trozo)) break;
-    }
+// ── Declaraciones del anfitrión (src/tabhost.rs) ──────────────────
+
+function declaracionesTabhost(tabhost) {
+  const b = bloqueDeclaraciones(tabhost);
+  const respConsts = new Map();
+  for (const m of b.texto.matchAll(/const\s+(RESP_\w+)\s*:\s*&str\s*=\s*"([^"]*)"/g)) {
+    respConsts.set(m[1], m[2]);
   }
-  const abre = trozo.indexOf("[");
-  const cierra = trozo.indexOf("]", abre);
-  if (abre < 0 || cierra < 0) return null;
-  return [...trozo.slice(abre, cierra).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-}
-
-// Índice (0-based) de la primera línea `desde` en adelante que casa.
-function buscarDesde(fichero, desde, regex) {
-  for (let i = desde; i < fichero.lineas.length; i++) {
-    if (regex.test(fichero.lineas[i])) return i;
-  }
-  return -1;
-}
-
-// ── Anfitrión: types que despacha handle_message ──────────────────
-
-function mensajesEntrantes(tabhost) {
-  const filas = [];
-  const inicio = buscarDesde(tabhost, 0, /pub fn handle_message/);
-  const finArma = buscarDesde(tabhost, inicio, /^\s*_ =>/);
-  for (let i = inicio; i < finArma; i++) {
-    const m = tabhost.lineas[i].match(/^\s*"([^"]+)"\s*=>/);
-    if (!m) continue;
-    const tipo = m[1];
-    const resto = tabhost.lineas.slice(i, i + 3).join(" ");
-    const handler = resto.match(/self\.(\w+)\(obj\)/)?.[1] ?? null;
-    let claves = null;
-    let lineaClaves = null;
-    if (handler) {
-      const iFn = buscarDesde(tabhost, 0, new RegExp(`fn ${handler}\\b`));
-      const iKs = buscarDesde(tabhost, iFn, /keys_subset\(/);
-      if (iKs >= 0 && iKs < iFn + 20) {
-        claves = clavesDesde(tabhost, iKs + 1);
-        lineaClaves = iKs + 1;
-      }
-    } else {
-      // Rama en línea dentro del propio handle_message (status):
-      // sus claves solo valen si el keys_subset está en su bloque,
-      // antes de la siguiente rama del match.
-      const iSig = buscarDesde(tabhost, i + 1, /^\s*(?:_|"[^"]+")\s*=>/);
-      const iKs = buscarDesde(tabhost, i, /keys_subset\(/);
-      if (iKs >= 0 && iKs < i + 8 && (iSig < 0 || iKs < iSig)) {
-        claves = clavesDesde(tabhost, iKs + 1);
-        lineaClaves = iKs + 1;
-      }
-    }
-    filas.push({
-      tipo,
-      handler: handler ?? `handle_message (en línea)`,
-      lineaTipo: i + 1,
-      claves,
-      lineaClaves,
+  const entrantes = [];
+  for (const m of b.texto.matchAll(/tipo:\s*"([^"]*)"\s*,\s*manejador:\s*"([^"]*)"\s*,\s*claves:\s*&\[([^\]]*)\]/g)) {
+    entrantes.push({
+      tipo: m[1],
+      manejador: m[2],
+      claves: cadenas(m[3]),
+      linea: lineaEn(b, m.index),
     });
   }
-  return filas;
+  const respuestas = [];
+  for (const m of b.texto.matchAll(/\(\s*(RESP_\w+)\s*,\s*"([^"]*)"\s*\)/g)) {
+    respuestas.push({
+      tipo: respConsts.get(m[1]) ?? m[1],
+      constructor: m[2],
+      linea: lineaEn(b, m.index),
+    });
+  }
+  const eventos = [];
+  for (const m of b.texto.matchAll(/kind:\s*"([^"]*)"\s*,\s*claves:\s*&\[([^\]]*)\]/g)) {
+    eventos.push({
+      kind: m[1],
+      claves: cadenas(m[2]),
+      linea: lineaEn(b, m.index),
+    });
+  }
+  const capacidadesRust = [];
+  for (const m of b.texto.matchAll(/ALLOWED_CAPABILITIES[^=]*=\s*\[([^\]]*)\]/g)) {
+    capacidadesRust.push({ valores: cadenas(m[1]), linea: lineaEn(b, m.index) });
+  }
+  if (!entrantes.length || !respuestas.length || !eventos.length) {
+    throw new Error("BEG-117: el bloque de declaraciones de src/tabhost.rs quedó vacío");
+  }
+  return { entrantes, respuestas, eventos, capacidadesRust };
 }
 
-function respuestasAnfitrion(tabhost) {
-  const vistas = new Set();
-  const filas = [];
-  for (let i = 0; i < tabhost.lineas.length; i++) {
-    // Las literales de los tests unitarios no son contrato.
-    if (/^\s*#\[cfg\(test\)\]/.test(tabhost.lineas[i])) break;
-    for (const m of tabhost.lineas[i].matchAll(/\\"type\\":\\"([^"\\]+)\\"/g)) {
-      const env = fnEnvolvente(tabhost, i + 1);
-      const clave = `${m[1]}::${env?.nombre ?? "?"}`;
-      if (vistas.has(clave)) continue;
-      vistas.add(clave);
-      filas.push({ tipo: m[1], simbolo: env, linea: i + 1 });
-    }
-  }
-  return filas;
+// ── Declaraciones de la extensión (extension/background.js) ───────
+
+function segmentoVar(bloque, nombre) {
+  const ini = bloque.texto.indexOf(`var ${nombre}`);
+  if (ini < 0) throw new Error(`BEG-117: falta la declaración ${nombre} en extension/background.js`);
+  const fin = bloque.texto.indexOf("};", ini);
+  const finArr = bloque.texto.indexOf("];", ini);
+  const corte = fin < 0 ? finArr : (finArr < 0 ? fin : Math.min(fin, finArr));
+  return { texto: bloque.texto.slice(ini, corte + 2), offset: ini };
 }
+
+function declaracionesBackground(background) {
+  const b = bloqueDeclaraciones(background);
+  const segEventos = segmentoVar(b, "EVENT_KEYS");
+  const eventosBackground = [];
+  const clavesEvento = new Map();
+  for (const m of segEventos.texto.matchAll(/(\w+):\s*\[([^\]]*)\]/g)) {
+    const claves = cadenas(m[2]);
+    clavesEvento.set(m[1], claves);
+    eventosBackground.push({
+      contexto: m[1],
+      claves,
+      linea: lineaEn(b, segEventos.offset + m.index),
+    });
+  }
+  const segOut = segmentoVar(b, "HOST_OUTGOING");
+  const alAnfitrion = [];
+  for (const m of segOut.texto.matchAll(/(\w+):\s*\{\s*claves:\s*\[([^\]]*)\]\s*,\s*event:\s*(null|EVENT_KEYS\.(\w+))/g)) {
+    alAnfitrion.push({
+      tipo: m[1],
+      claves: cadenas(m[2]),
+      clavesEvento: m[4] ? (clavesEvento.get(m[4]) ?? []) : null,
+      linea: lineaEn(b, segOut.offset + m.index),
+    });
+  }
+  const segObs = segmentoVar(b, "HOST_RESPONSES_OBSERVED");
+  const observadasBackground = [];
+  for (const m of segObs.texto.matchAll(/"([^"]*)"/g)) {
+    observadasBackground.push({
+      tipo: m[1],
+      linea: lineaEn(b, segObs.offset + m.index),
+    });
+  }
+  const capacidadesJs = [];
+  for (const m of b.texto.matchAll(/ALLOWED_CAPABILITIES\s*=\s*\[([^\]]*)\]/g)) {
+    capacidadesJs.push({ valores: cadenas(m[1]), linea: lineaEn(b, m.index) });
+  }
+  if (!alAnfitrion.length || !eventosBackground.length || !observadasBackground.length) {
+    throw new Error("BEG-117: el bloque de declaraciones de extension/background.js quedó vacío");
+  }
+  return { alAnfitrion, eventosBackground, observadasBackground, capacidadesJs };
+}
+
+// ── JSON wire (src/jsonwire.rs): declaración y API ────────────────
+
+function jsonWire(jsonwire) {
+  const b = bloqueDeclaraciones(jsonwire);
+  const constantes = new Map();
+  for (const m of b.texto.matchAll(/pub const\s+(\w+)\s*:\s*[^=;]+=\s*([^;]+);/g)) {
+    constantes.set(m[1], { valor: m[2].trim(), linea: lineaEn(b, m.index) });
+  }
+  const cotas = [];
+  for (const m of b.texto.matchAll(/\(\s*"(\w+)"\s*,\s*"(\w+)"\s*\)/g)) {
+    const nombre = m[1];
+    const valor = nombre === "SURROGATE_RANGE"
+      ? `${constantes.get("SURROGATE_MIN")?.valor}..${constantes.get("SURROGATE_MAX")?.valor}`
+      : (constantes.get(nombre)?.valor ?? "?");
+    cotas.push({
+      constante: nombre,
+      valor,
+      funcion: m[2],
+      linea: lineaEn(b, m.index),
+    });
+  }
+  if (!cotas.length) {
+    throw new Error("BEG-117: el bloque de declaraciones de src/jsonwire.rs quedó vacío");
+  }
+  // El enum Json es la declaración del tipo wire: se lee su bloque
+  // normalizando espacios (un refmt no cambia el documento).
+  const variantes = [];
+  const inicioEnum = jsonwire.lineas.findIndex((l) => /pub enum Json/.test(l));
+  for (let i = inicioEnum + 1; i < jsonwire.lineas.length; i++) {
+    if (/^\}/.test(jsonwire.lineas[i])) break;
+    const texto = jsonwire.lineas[i].trim().replace(/\s+/g, " ");
+    if (texto) variantes.push({ variante: texto, linea: i + 1 });
+  }
+  // API pública: firmas `pub fn` normalizadas (espacios y saltos de
+  // línea no cambian el documento). Renombrar una función pública
+  // sí lo cambia: es un cambio de API.
+  const impls = [];
+  for (let i = 0; i < jsonwire.lineas.length; i++) {
+    const mi = jsonwire.lineas[i].match(/^impl\s+(\w+)\s*\{/);
+    if (!mi) continue;
+    let finImpl = jsonwire.lineas.length - 1;
+    for (let j = i + 1; j < jsonwire.lineas.length; j++) {
+      if (/^}/.test(jsonwire.lineas[j])) { finImpl = j; break; }
+    }
+    impls.push({ tipo: mi[1], desde: i + 1, hasta: finImpl + 1 });
+  }
+  const api = [];
+  for (let i = 0; i < jsonwire.lineas.length; i++) {
+    if (/^\s*#\[cfg\(test\)\]/.test(jsonwire.lineas[i])) break;
+    const m = jsonwire.lineas[i].match(/^\s*pub fn (\w+)/);
+    if (!m) continue;
+    const linea = i + 1;
+    let trozo = jsonwire.lineas[i];
+    while (!trozo.includes("{") && i + 1 < jsonwire.lineas.length) {
+      trozo += " " + jsonwire.lineas[++i];
+    }
+    const firma = trozo.trim().replace(/\{\s*$/, "").replace(/\s+/g, " ");
+    const impl = impls.find((x) => linea > x.desde && linea < x.hasta) ?? null;
+    api.push({
+      simbolo: m[1],
+      firma,
+      linea,
+      dentroDe: impl ? { nombre: `impl ${impl.tipo}`, linea: impl.desde } : null,
+    });
+  }
+  return { variantes, api, cotas };
+}
+
+// ── Extracción acotada restante ───────────────────────────────────
 
 function tiposObservados(fichero, regex) {
   const filas = [];
   for (let i = 0; i < fichero.lineas.length; i++) {
     for (const m of fichero.lineas[i].matchAll(regex)) {
       filas.push({ tipo: m[1], linea: i + 1 });
-    }
-  }
-  return filas;
-}
-
-// ── Extensión: objetos postToHost({ type: …, … }) de background.js ─
-
-// Escanea el literal que empieza en el índice `ini` (0-based) del
-// texto y devuelve sus claves de primer nivel, el valor de `type` y
-// las claves del objeto anidado bajo `event`, si lo hay.
-function escanearObjeto(texto, ini) {
-  let profundidad = 0;
-  let enString = null;
-  let claves = [];
-  let tipo = null;
-  let clavesEvento = null;
-  let i = ini;
-  while (i < texto.length) {
-    const c = texto[i];
-    if (enString) {
-      if (c === "\\") i++;
-      else if (c === enString) enString = null;
-      i++;
-      continue;
-    }
-    if (c === '"' || c === "'" || c === "`") { enString = c; i++; continue; }
-    if (c === "{") { profundidad++; i++; continue; }
-    if (c === "}") {
-      profundidad--;
-      i++;
-      if (profundidad === 0) break;
-      continue;
-    }
-    if (profundidad === 1 && /[A-Za-z_$]/.test(c)) {
-      const id = texto.slice(i).match(/^[A-Za-z_$][\w$]*/)[0];
-      const resto = texto.slice(i + id.length);
-      if (/^\s*:/.test(resto)) {
-        claves.push(id);
-        const valor = resto.match(/^\s*:\s*"([^"]+)"/);
-        if (id === "type" && valor) tipo = valor[1];
-        if (id === "event") {
-          const sub = resto.match(/^\s*:\s*\{/);
-          if (sub) {
-            const esc = escanearObjeto(texto, i + id.length + sub[0].length - 1);
-            clavesEvento = esc.claves;
-          }
-        }
-      }
-      i += id.length;
-      continue;
-    }
-    i++;
-  }
-  return { claves, tipo, clavesEvento };
-}
-
-function mensajesAlAnfitrion(background) {
-  const filas = [];
-  for (let i = 0; i < background.lineas.length; i++) {
-    const m = background.lineas[i].match(/postToHost\(\{/);
-    if (!m) continue;
-    // Offset absoluto de la `{` para el escáner por texto.
-    let ini = 0;
-    for (let j = 0; j < i; j++) ini += background.lineas[j].length + 1;
-    ini += background.lineas[i].indexOf("{", m.index);
-    const esc = escanearObjeto(background.texto, ini);
-    const env = fnEnvolvente(background, i + 1);
-    filas.push({
-      tipo: esc.tipo ?? "(sin type literal)",
-      simbolo: env,
-      linea: i + 1,
-      claves: esc.claves,
-      clavesEvento: esc.clavesEvento,
-    });
-  }
-  return filas;
-}
-
-// ── Lista cerrada de eventos (change.event) ───────────────────────
-
-function eventosTabhost(tabhost) {
-  const filas = [];
-  const inicio = buscarDesde(tabhost, 0, /fn validate_event/);
-  let fin = tabhost.lineas.length;
-  for (let i = inicio + 1; i < tabhost.lineas.length; i++) {
-    if (i > inicio + 3 && /^fn |^pub fn |^impl /.test(tabhost.lineas[i])) { fin = i; break; }
-  }
-  for (let i = inicio; i < fin; i++) {
-    const m = tabhost.lineas[i].match(/^\s*"([^"]+)"\s*=>/);
-    if (!m) continue;
-    let claves = null;
-    let lineaClaves = null;
-    const iKs = buscarDesde(tabhost, i, /keys_subset\(/);
-    if (iKs >= 0 && iKs < i + 4) {
-      claves = clavesDesde(tabhost, iKs + 1);
-      lineaClaves = iKs + 1;
-    }
-    filas.push({ kind: m[1], linea: i + 1, claves, lineaClaves });
-  }
-  return filas;
-}
-
-function eventosBackground(background) {
-  const filas = [];
-  let kindVigente = null;
-  for (let i = 0; i < background.lineas.length; i++) {
-    const mk = background.lineas[i].match(/event\.kind === "([^"]+)"/);
-    if (mk) kindVigente = { kind: mk[1], linea: i + 1 };
-    if (/keysSubset\(/.test(background.lineas[i]) && !/function keysSubset/.test(background.lineas[i])) {
-      const trozo = background.lineas.slice(i, i + 4).join("\n");
-      const arr = trozo.match(/\[([^\]]*)\]/);
-      const contexto = /keysSubset\(tool,/.test(background.lineas[i])
-        ? "tool"
-        : (kindVigente?.kind ?? "—");
-      if (arr) {
-        filas.push({
-          contexto,
-          claves: [...arr[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]),
-          linea: i + 1,
-          lineaKind: kindVigente?.linea ?? null,
-        });
-      }
     }
   }
   return filas;
@@ -278,8 +279,6 @@ function eventosContent(content) {
   }
   return filas;
 }
-
-// ── Mensajes internos de la extensión (begira-*) ──────────────────
 
 function mensajesInternos(ficheros) {
   const porTipo = new Map();
@@ -302,51 +301,7 @@ function mensajesInternos(ficheros) {
     .map(([tipo, apariciones]) => ({ tipo, apariciones }));
 }
 
-// ── JSON wire (src/jsonwire.rs) ───────────────────────────────────
-
-function jsonWire(jsonwire) {
-  const variantes = [];
-  const inicioEnum = buscarDesde(jsonwire, 0, /pub enum Json/);
-  for (let i = inicioEnum + 1; i < jsonwire.lineas.length; i++) {
-    const m = jsonwire.lineas[i].match(/^\s+(\w+)(?:\(.+\))?,?\s*$/);
-    if (m) variantes.push({ variante: jsonwire.lineas[i].trim(), linea: i + 1 });
-    if (/^\}/.test(jsonwire.lineas[i])) break;
-  }
-  // Bloques `impl X { … }`: una `pub fn` dentro de uno no es libre.
-  const impls = [];
-  for (let i = 0; i < jsonwire.lineas.length; i++) {
-    const mi = jsonwire.lineas[i].match(/^impl\s+(\w+)\s*\{/);
-    if (!mi) continue;
-    let finImpl = jsonwire.lineas.length - 1;
-    for (let j = i + 1; j < jsonwire.lineas.length; j++) {
-      if (/^}/.test(jsonwire.lineas[j])) { finImpl = j; break; }
-    }
-    impls.push({ tipo: mi[1], desde: i + 1, hasta: finImpl + 1 });
-  }
-  const api = [];
-  for (let i = 0; i < jsonwire.lineas.length; i++) {
-    const m = jsonwire.lineas[i].match(/^\s*pub fn (\w+)/);
-    if (!m) continue;
-    const impl = impls.find((b) => i + 1 > b.desde && i + 1 < b.hasta) ?? null;
-    api.push({
-      simbolo: m[1],
-      firma: jsonwire.lineas[i].trim().replace(/\s*\{\s*$/, ""),
-      linea: i + 1,
-      dentroDe: impl ? { nombre: `impl ${impl.tipo}`, linea: impl.desde } : null,
-    });
-  }
-  const cotas = [];
-  for (let i = 0; i < jsonwire.lineas.length; i++) {
-    if (/^\s*#\[cfg\(test\)\]/.test(jsonwire.lineas[i])) break;
-    if (/9\.0e15|depth > \d+|0xd800\.\.0xe000/.test(jsonwire.lineas[i])) {
-      const env = fnEnvolvente(jsonwire, i + 1);
-      cotas.push({ texto: jsonwire.lineas[i].trim(), simbolo: env, linea: i + 1 });
-    }
-  }
-  return { variantes, api, cotas };
-}
-
-// ── WIT (wit/analyzer.wit) ────────────────────────────────────────
+// ── WIT (wit/analyzer.wit) — extracción acotada ───────────────────
 
 function declaracionesWit(wit) {
   const filas = [];
@@ -412,34 +367,18 @@ export function extraerContratos(root) {
   const webmcp = leer(root, "src/webmcp.rs");
   const webDelegate = leer(root, "src/web_delegate.rs");
 
-  const capacidadesRust = [];
-  for (let i = 0; i < tabhost.lineas.length; i++) {
-    const m = tabhost.lineas[i].match(/pub const ALLOWED_CAPABILITIES.*=\s*\[([^\]]*)\]/);
-    if (m) capacidadesRust.push({
-      valores: [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]),
-      linea: i + 1,
-    });
-  }
-  const capacidadesJs = [];
-  for (let i = 0; i < background.lineas.length; i++) {
-    const m = background.lineas[i].match(/var ALLOWED_CAPABILITIES\s*=\s*\[([^\]]*)\]/);
-    if (m) capacidadesJs.push({
-      valores: [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]),
-      linea: i + 1,
-    });
-  }
+  const declHost = declaracionesTabhost(tabhost);
+  const declBg = declaracionesBackground(background);
 
   return {
-    entrantes: mensajesEntrantes(tabhost),
-    respuestas: respuestasAnfitrion(tabhost),
-    // Solo respuestas del anfitrión: los `begira-*` son internos (§2).
-    observadasBackground: tiposObservados(background, /msg\.type === "([^"]+)"/g)
-      .filter((t) => !t.tipo.startsWith("begira-")),
-    alAnfitrion: mensajesAlAnfitrion(background),
-    capacidadesRust,
-    capacidadesJs,
-    eventosTabhost: eventosTabhost(tabhost),
-    eventosBackground: eventosBackground(background),
+    entrantes: declHost.entrantes,
+    respuestas: declHost.respuestas,
+    observadasBackground: declBg.observadasBackground,
+    alAnfitrion: declBg.alAnfitrion,
+    capacidadesRust: declHost.capacidadesRust,
+    capacidadesJs: declBg.capacidadesJs,
+    eventosTabhost: declHost.eventos,
+    eventosBackground: declBg.eventosBackground,
     eventosContent: eventosContent(content),
     internos: mensajesInternos([background, content, popup]),
     json: jsonWire(jsonwire),
@@ -457,22 +396,22 @@ export function extraerContratos(root) {
 export function generarContratos(root = ROOT_DEFECTO) {
   const c = extraerContratos(root);
   const L = [];
-  L.push("# Contratos de Begira — documento generado (BEG-111)", "");
+  L.push("# Contratos de Begira — documento generado (BEG-111/BEG-117)", "");
   L.push("<!-- Generado por lab/042-puertas/generar-contratos.mjs. No editar a mano: regenera con `node lab/042-puertas/generar-contratos.mjs`. La puerta pura (`node lab/042-puertas/run-puertas.mjs --nivel puro`) falla si este fichero difiere de lo regenerado desde las fuentes. -->", "");
-  L.push("Cada fila cita la fuente (fichero y línea) de la que se extrajo; ningún contrato se documenta a mano en este texto.", "");
+  L.push("Cada fila cita su declaración o fuente. Las secciones 1 y 3 nacen de las declaraciones explícitas BEG-117 que el producto consume (bloques `BEG-117:DECLARATIONS` en `src/tabhost.rs`, `extension/background.js` y `src/jsonwire.rs`): renombrar o reformatear una función fuera de esos bloques no altera este documento. Los `kind` emitidos desde `extension/content.js`, los internos `begira-*`, los sub-objetos `status` y el WIT se siguen extrayendo del texto (extracción acotada declarada en el generador).", "");
   L.push("## Recuentos", "");
   L.push("| Sección | Filas |", "|---|---|");
   L.push(`| Mensajes al anfitrión despachados por \`TabHostState::handle_message\` | ${c.entrantes.length} |`);
-  L.push(`| Respuestas del anfitrión (\`"type"\` en literales) | ${c.respuestas.length} |`);
+  L.push(`| Respuestas del anfitrión declaradas | ${c.respuestas.length} |`);
   L.push(`| Tipos de respuesta observados en \`extension/background.js\` | ${c.observadasBackground.length} |`);
-  L.push(`| Mensajes extensión→anfitrión enviados desde \`extension/background.js\` | ${c.alAnfitrion.length} |`);
+  L.push(`| Mensajes extensión→anfitrión declarados en \`extension/background.js\` | ${c.alAnfitrion.length} |`);
   L.push(`| \`kind\` de evento en \`validate_event\` (\`src/tabhost.rs\`) | ${c.eventosTabhost.length} |`);
-  L.push(`| Listas \`keysSubset\` en \`validateEvent\` (\`extension/background.js\`) | ${c.eventosBackground.length} |`);
+  L.push(`| Listas de claves \`EVENT_KEYS\` en \`extension/background.js\` | ${c.eventosBackground.length} |`);
   L.push(`| \`kind\` emitidos desde \`extension/content.js\` | ${c.eventosContent.length} |`);
   L.push(`| Tipos internos \`begira-*\` de la extensión | ${c.internos.length} |`);
   L.push(`| Variantes de \`Json\` (\`src/jsonwire.rs\`) | ${c.json.variantes.length} |`);
   L.push(`| Funciones públicas del JSON wire | ${c.json.api.length} |`);
-  L.push(`| Cotas literales del JSON wire | ${c.json.cotas.length} |`);
+  L.push(`| Cotas declaradas del JSON wire | ${c.json.cotas.length} |`);
   L.push(`| Declaraciones WIT (\`wit/analyzer.wit\`) | ${c.wit.length} |`);
   L.push("");
   return { texto: `${L.join("\n")}\n${secciones(c)}`, datos: c };
@@ -481,28 +420,28 @@ export function generarContratos(root = ROOT_DEFECTO) {
 function secciones(c) {
   const L = [];
   L.push("## 1. Anfitrión↔extensión: mensajes que despacha el anfitrión", "");
-  L.push("Fuente: el `match msg_type.as_str()` de `TabHostState::handle_message` en `src/tabhost.rs`; las claves son el primer `keys_subset` del manejador citado.", "");
-  L.push("| `type` entrante | Manejador | Claves permitidas (`keys_subset`) | Fuente del `type` | Fuente de las claves |", "|---|---|---|---|---|");
+  L.push("Fuente: la tabla declarada `INCOMING_MESSAGES` en `src/tabhost.rs` (bloque BEG-117), consumida por el despacho de `TabHostState::handle_message`: sin fila no hay mensaje, y las claves son las cerradas de su fila. El manejador es la etiqueta declarada, no el nombre de la función en el texto.", "");
+  L.push("| `type` entrante | Manejador declarado | Claves permitidas | Fuente de la declaración |", "|---|---|---|---|");
   for (const f of c.entrantes) {
-    L.push(`| \`${celda(f.tipo)}\` | \`${celda(f.handler)}\` | ${lista(f.claves ?? [])} | ${citar("src/tabhost.rs", f.lineaTipo)} | ${f.lineaClaves ? citar("src/tabhost.rs", f.lineaClaves) : "—"} |`);
+    L.push(`| \`${celda(f.tipo)}\` | \`${celda(f.manejador)}\` | ${lista(f.claves)} | ${citar("src/tabhost.rs", f.linea)} |`);
   }
   L.push("", "### Respuestas del anfitrión", "");
-  L.push("Fuente: literales `\"type\":\"…\"` en las respuestas construidas en `src/tabhost.rs`, con la función envolvente de cada literal.", "");
-  L.push("| `type` de respuesta | Función que lo construye | Fuente |", "|---|---|---|");
+  L.push("Fuente: la tabla declarada `HOST_RESPONSES` con las constantes `RESP_*` en `src/tabhost.rs` (bloque BEG-117); los `format!` que construyen cada respuesta usan esas constantes.", "");
+  L.push("| `type` de respuesta | Constructor declarado | Fuente de la declaración |", "|---|---|---|");
   for (const f of c.respuestas) {
-    L.push(`| \`${celda(f.tipo)}\` | \`${celda(f.simbolo?.nombre ?? "?")}\` | ${citar("src/tabhost.rs", f.linea)} |`);
+    L.push(`| \`${celda(f.tipo)}\` | \`${celda(f.constructor)}\` | ${citar("src/tabhost.rs", f.linea)} |`);
   }
   L.push("", "### Tipos de respuesta que la extensión observa", "");
-  L.push("Fuente: comparaciones `msg.type === \"…\"` en el listener del puerto nativo de `extension/background.js`.", "");
-  L.push("| `type` observado | Fuente |", "|---|");
+  L.push("Fuente: la declaración `HOST_RESPONSES_OBSERVED` en `extension/background.js` (bloque BEG-117), consultada por el listener del puerto nativo.", "");
+  L.push("| `type` observado | Fuente de la declaración |", "|---|");
   for (const f of c.observadasBackground) {
     L.push(`| \`${celda(f.tipo)}\` | ${citar("extension/background.js", f.linea)} |`);
   }
   L.push("", "### Mensajes que la extensión envía al anfitrión", "");
-  L.push("Fuente: objetos pasados a `postToHost({…})` en `extension/background.js`; las claves son las de primer nivel del literal (y las del objeto `event` anidado, si lo hay).", "");
-  L.push("| `type` enviado | Función emisora | Claves de primer nivel | Claves de `event` | Fuente |", "|---|---|---|---|---|");
+  L.push("Fuente: la declaración `HOST_OUTGOING` en `extension/background.js` (bloque BEG-117), hecha cumplir por `postToHost` para todo mensaje saliente.", "");
+  L.push("| `type` enviado | Claves de primer nivel | Claves de `event` | Fuente de la declaración |", "|---|---|---|---|");
   for (const f of c.alAnfitrion) {
-    L.push(`| \`${celda(f.tipo)}\` | \`${celda(f.simbolo?.nombre ?? "?")}\` | ${lista(f.claves)} | ${f.clavesEvento ? lista(f.clavesEvento) : "—"} | ${citar("extension/background.js", f.linea)} |`);
+    L.push(`| \`${celda(f.tipo)}\` | ${lista(f.claves)} | ${f.clavesEvento ? lista(f.clavesEvento) : "—"} | ${citar("extension/background.js", f.linea)} |`);
   }
   L.push("", "### Capacidades cerradas", "");
   for (const f of c.capacidadesRust) {
@@ -512,13 +451,13 @@ function secciones(c) {
     L.push(`- Extensión (\`ALLOWED_CAPABILITIES\`): ${lista(f.valores)} — ${citar("extension/background.js", f.linea)}`);
   }
   L.push("", "### Sub-objetos JSON de la respuesta `status`", "");
-  L.push("Fuente: funciones públicas `*_json`/`to_json` de los módulos que construyen los sub-objetos inyectados en la respuesta `status`/`delegate-status` de `src/tabhost.rs`.", "");
+  L.push("Fuente: funciones públicas `*_json`/`to_json` de los módulos que construyen los sub-objetos inyectados en la respuesta `status`/`delegate-status` de `src/tabhost.rs` (extracción acotada BEG-117).", "");
   L.push("| Símbolo | Fuente |", "|---|");
   for (const f of c.subObjetosStatus) {
     L.push(`| \`${celda(f.simbolo)}\` | ${citar(f.fichero, f.linea)} |`);
   }
   L.push("", "### Lista cerrada de eventos (`change.event`)", "");
-  L.push("Fuentes: las ramas `kind` de `validate_event` en `src/tabhost.rs`, el espejo `validateEvent` en `extension/background.js` y los `kind` emitidos en `extension/content.js`.", "");
+  L.push("Fuentes: las declaraciones `EVENT_KINDS` en `src/tabhost.rs` y `EVENT_KEYS` en `extension/background.js` (bloques BEG-117), consumidas por `validate_event` y `validateEvent`. `webmcp` declara sin claves en el anfitrión porque las suyas las hace cumplir `webmcp::parse_snapshot`. Los `kind` emitidos desde el contenido sí se extraen del texto (extracción acotada BEG-117).", "");
   L.push("| `kind` (anfitrión) | Claves en `validate_event` | Claves en `validateEvent` (contexto) | Fuente anfitrión | Fuente extensión |", "|---|---|---|---|---|");
   const porKindBg = new Map();
   for (const f of c.eventosBackground) {
@@ -530,14 +469,14 @@ function secciones(c) {
     const cellEspejo = espejos.length
       ? espejos.map((e) => `${lista(e.claves)} (${citar("extension/background.js", e.linea)})`).join("; ")
       : "—";
-    L.push(`| \`${celda(f.kind)}\` | ${f.claves ? lista(f.claves) : "—"} | ${cellEspejo} | ${citar("src/tabhost.rs", f.linea)}${f.lineaClaves ? ` (claves ${citar("src/tabhost.rs", f.lineaClaves)})` : ""} | ${espejos[0] && espejos[0].lineaKind ? citar("extension/background.js", espejos[0].lineaKind) : "—"} |`);
+    L.push(`| \`${celda(f.kind)}\` | ${f.claves.length ? lista(f.claves) : "—"} | ${cellEspejo} | ${citar("src/tabhost.rs", f.linea)} | ${espejos[0] ? citar("extension/background.js", espejos[0].linea) : "—"} |`);
   }
   const kindsExtra = [...porKindBg.keys()].filter(
     (k) => !c.eventosTabhost.some((e) => e.kind === k),
   );
   for (const k of kindsExtra) {
     for (const e of porKindBg.get(k)) {
-      L.push(`| \`${celda(k)}\` | — (sin rama en \`validate_event\`) | ${lista(e.claves)} | — | ${citar("extension/background.js", e.linea)} |`);
+      L.push(`| \`${celda(k)}\` | — (sin entrada en \`EVENT_KINDS\`) | ${lista(e.claves)} | — | ${citar("extension/background.js", e.linea)} |`);
     }
   }
   L.push("", "#### `kind` emitidos desde el contenido", "");
@@ -551,7 +490,7 @@ function secciones(c) {
 function secciones2(c) {
   const L = [];
   L.push("", "## 2. Mensajes internos de la extensión (`begira-*`)", "");
-  L.push("Fuente: literales `type: \"begira-…\"` y comparaciones `msg.type ===/!== \"begira-…\"` en `extension/background.js`, `extension/content.js` y `extension/popup.js`.", "");
+  L.push("Fuente: literales `type: \"begira-…\"` y comparaciones `msg.type ===/!== \"begira-…\"` en `extension/background.js`, `extension/content.js` y `extension/popup.js` (extracción acotada BEG-117).", "");
   L.push("| `type` | Apariciones (fichero:línea) |", "|---|");
   for (const f of c.internos) {
     const aps = f.apariciones.map((a) => citar(a.fichero, a.linea)).join(", ");
@@ -559,25 +498,26 @@ function secciones2(c) {
   }
   L.push("", "## 3. JSON wire (`src/jsonwire.rs`)", "");
   L.push("### Variantes de `Json`", "");
+  L.push("Fuente: el bloque `pub enum Json` de `src/jsonwire.rs`, declaración del tipo del wire (espacios normalizados).", "");
   L.push("| Variante | Fuente |", "|---|");
   for (const f of c.json.variantes) {
     L.push(`| \`${celda(f.variante)}\` | ${citar("src/jsonwire.rs", f.linea)} |`);
   }
   L.push("", "### API pública", "");
-  L.push("Fuente: líneas `pub fn …` de `src/jsonwire.rs` (firma tal cual, sin la llave de apertura).", "");
+  L.push("Fuente: firmas `pub fn …` de `src/jsonwire.rs` (normalizadas: espacios y saltos de línea no cambian el documento; renombrar una función pública sí, porque es un cambio de API).", "");
   L.push("| Símbolo | Firma | Fuente |", "|---|---|---|");
   for (const f of c.json.api) {
     const donde = f.dentroDe ? ` (impl en \`${celda(f.dentroDe.nombre)}\` ${citar("src/jsonwire.rs", f.dentroDe.linea)})` : "";
     L.push(`| \`${celda(f.simbolo)}\` | \`${celda(f.firma)}\` | ${citar("src/jsonwire.rs", f.linea)}${donde} |`);
   }
-  L.push("", "### Cotas literales del wire", "");
-  L.push("Fuente: líneas de `src/jsonwire.rs` con la cota de profundidad, el rango entero o el rechazo de surrogates escritos en el código.", "");
-  L.push("| Línea literal | Función envolvente | Fuente |", "|---|---|---|");
+  L.push("", "### Cotas declaradas del wire", "");
+  L.push("Fuente: las constantes de cota del bloque BEG-117 de `src/jsonwire.rs`, aplicadas por el parser y el renderizador; cada fila cita la línea de `WIRE_BOUNDS`.", "");
+  L.push("| Cota | Valor | Función declarada | Fuente de la declaración |", "|---|---|---|---|");
   for (const f of c.json.cotas) {
-    L.push(`| \`${celda(f.texto)}\` | \`${celda(f.simbolo?.nombre ?? "?")}\` | ${citar("src/jsonwire.rs", f.linea)} |`);
+    L.push(`| \`${celda(f.constante)}\` | \`${celda(f.valor)}\` | \`${celda(f.funcion)}\` | ${citar("src/jsonwire.rs", f.linea)} |`);
   }
   L.push("", "## 4. Contrato WIT del analizador (`wit/analyzer.wit`)", "");
-  L.push("Fuente: declaraciones del fichero WIT (paquete, interfaces, records, enums, funciones y mundo), en orden de aparición.", "");
+  L.push("Fuente: declaraciones del fichero WIT (paquete, interfaces, records, enums, funciones y mundo), en orden de aparición (extracción acotada BEG-117).", "");
   L.push("| Declaración | Contenedor | Fuente |", "|---|---|---|");
   for (const f of c.wit) {
     L.push(`| \`${celda(f.declaracion)}\` | \`${celda(f.simbolo)}\` | ${citar("wit/analyzer.wit", f.linea)} |`);
@@ -613,30 +553,27 @@ function main() {
   }
   if (args.includes("--check")) {
     if (!existsSync(destino)) {
-      console.error(`BEG-111: falta el documento commiteado ${DOC_REL}; regenera con «node lab/042-puertas/generar-contratos.mjs».`);
+      console.error(`BEG-117: falta el documento commiteado ${DOC_REL}; regenera con «node lab/042-puertas/generar-contratos.mjs».`);
       process.exit(1);
     }
     const commiteado = readFileSync(destino, "utf8");
     if (commiteado !== texto) {
-      console.error(`BEG-111: ${DOC_REL} difiere de lo regenerado desde las fuentes (deriva de contratos).`);
+      console.error(`BEG-117: ${DOC_REL} difiere de lo regenerado desde las fuentes (deriva de contratos).`);
       for (const l of diferencias(texto, commiteado)) console.error(l);
       console.error("Regenera con «node lab/042-puertas/generar-contratos.mjs» y commitea el resultado si el cambio de contrato es intencionado.");
       process.exit(1);
     }
     console.log(
-      `BEG-111: ${DOC_REL} al día (${datos.entrantes.length} mensajes entrantes, `
+      `BEG-117: ${DOC_REL} al día (${datos.entrantes.length} mensajes entrantes, `
       + `${datos.respuestas.length} respuestas, ${datos.json.api.length} funciones del JSON wire, `
       + `${datos.wit.length} declaraciones WIT).`,
     );
     return;
   }
   writeFileSync(destino, texto);
-  console.log(`BEG-111: escrito ${DOC_REL} (${texto.length} bytes).`);
+  console.log(`BEG-117: escrito ${DOC_REL} (${texto.length} bytes).`);
 }
 
 const esPrincipal = process.argv[1]
   && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (esPrincipal) main();
-
-
-
