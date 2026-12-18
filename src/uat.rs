@@ -18,8 +18,16 @@
 //! - `delegated`: ejecuta el agente **con recibo**: solo se
 //!   acredita si hay un efecto de turno reconciliado aplicado
 //!   (BEG-022, notificado con [`UatRun::note_turn_effect_applied`])
-//!   pendiente de consumir al acreditar el paso; el registro
-//!   enlaza entonces paso, generación y secuencia del turno.
+//!   ligado al paso; el registro enlaza entonces paso, generación
+//!   y secuencia del turno. El enlace se fija al **despachar** el
+//!   efecto ([`UatRun::note_turn_effect_dispatched`], BEG-075):
+//!   sesión de recorrido, paso vigente, turno y frontera de
+//!   evidencia (cursor de avisos) quedan registrados antes de que
+//!   el efecto produzca pantalla, y la atribución se lee de ese
+//!   registro al acreditar — consultar la guía antes o después
+//!   del acuse ya no mueve el recibo de paso. Un acuse tardío
+//!   eleva su propio paso si quedó `uncertain` aguardando actor
+//!   y se procesa una sola vez; nunca acredita el paso siguiente.
 //!   Pedir la delegación no acredita nada por sí solo: sin
 //!   ejecución no suma acciones (`actions_emitted` a cero) ni
 //!   atribuye el paso al agente, y el efecto observado sin actor
@@ -67,7 +75,7 @@ use std::collections::BTreeMap;
 
 use crate::evidence::json_string;
 use crate::guide::{Guide, GuideStartError, GuideView};
-use crate::notice::NoticeEvent;
+use crate::notice::{EventKind, NoticeEvent};
 use crate::screen::quoted;
 
 /// Canal de ejecución de un paso: quién ejecuta materialmente.
@@ -605,6 +613,22 @@ struct Observation {
     reason: String,
 }
 
+/// Efecto de turno registrado al despacharlo (BEG-075): queda
+/// ligado al paso vigente de esta sesión de recorrido, con la
+/// frontera de evidencia del momento del despacho (cursor de
+/// avisos ya consumido). El acuse (`applied`) lo confirma una
+/// sola vez; solo entonces puede acreditar su paso como
+/// `delegated`, y solo con evidencia posterior a la frontera.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TurnReceipt {
+    generation: u64,
+    seq: u64,
+    step_id: &'static str,
+    frontier: u64,
+    confirmed: bool,
+    consumed: bool,
+}
+
 /// El recorrido: una guía de BEG-004 más el registro de atribución.
 /// Vive en el supervisor (`serve`), como la guía; ningún campo
 /// depende de un cliente o agente conectado.
@@ -630,9 +654,9 @@ pub struct UatRun {
     /// observe sin recibo conserva origen incierto.
     delegated_pending: bool,
     delegated_requests: u64,
-    /// Recibos de turno aplicados aún no consumidos, en orden:
-    /// `(generación, secuencia)` de `note_turn_effect_applied`.
-    turn_receipts: Vec<(u64, u64)>,
+    /// Efectos de turno despachados en esta sesión (BEG-075), en
+    /// orden: el despacho fija paso y frontera; el acuse confirma.
+    receipts: Vec<TurnReceipt>,
 }
 
 impl UatRun {
@@ -681,7 +705,7 @@ impl UatRun {
             seen_notice: false,
             delegated_pending: false,
             delegated_requests: 0,
-            turn_receipts: Vec::new(),
+            receipts: Vec::new(),
         })
     }
 
@@ -720,17 +744,49 @@ impl UatRun {
             .all(|req| present.contains(req))
     }
 
+    /// Paso vigente de la guía (sin evaluar): el paso al que se
+    /// ligaría un efecto despachado ahora mismo.
+    fn current_step_id(&self) -> Option<&'static str> {
+        self.guide.view_now("pending", "pending").step_id
+    }
+
+    /// Recibo confirmado y no consumido ligado a un paso (BEG-075):
+    /// el único que puede acreditar ese paso como `delegated`.
+    fn bound_receipt(&self, step_id: &str) -> Option<usize> {
+        self.receipts
+            .iter()
+            .position(|r| r.confirmed && !r.consumed && r.step_id == step_id)
+    }
+
+    /// Eleva un registro `uncertain` a `delegated` con el enlace
+    /// del recibo que lo aguardaba (acuse tardío, BEG-075): suma
+    /// la acción acreditada y alinea la observación del paso.
+    fn apply_receipt_to_record(&mut self, record_pos: usize, generation: u64, seq: u64) {
+        let record = &mut self.records[record_pos];
+        record.attribution = Attribution::Delegated;
+        record.channel = Channel::Agent;
+        record.turn_generation = Some(generation);
+        record.turn_seq = Some(seq);
+        self.actions_emitted += 1;
+        let step_id = record.step_id;
+        if let Some(obs) = self.observations.get_mut(step_id) {
+            obs.channel = Channel::Agent;
+        }
+    }
+
     /// Atribución que recibiría un paso acreditado ahora mismo:
-    /// `delegated` solo con un recibo de turno en cola; con
-    /// delegación pedida y sin recibo, `uncertain`; en otro caso,
-    /// el modo base. En silencio manda el modo base (la ayuda
-    /// está bloqueada y ningún recibo se anota).
+    /// `delegated` solo con un recibo confirmado ligado al paso
+    /// vigente (BEG-075); con delegación pedida y sin recibo,
+    /// `uncertain`; en otro caso, el modo base. En silencio manda
+    /// el modo base (la ayuda está bloqueada y ningún recibo se anota).
     fn effective_attribution(&self) -> Attribution {
         if self.case.silent {
             return self.mode;
         }
-        if !self.turn_receipts.is_empty() {
-            return Attribution::Delegated;
+        if let Some(step_id) = self.current_step_id() {
+            if self.bound_receipt(step_id).is_some() {
+                return Attribution::Delegated;
+            }
         }
         if self.delegated_pending {
             return Attribution::Uncertain;
@@ -759,9 +815,13 @@ impl UatRun {
         }
     }
 
-    /// Evalúa el paso actual contra pantalla y avisos nuevos (como
-    /// la guía: avanza como máximo un paso por evaluación) y
-    /// registra la acreditación con la atribución vigente. Sin
+    /// Evalúa el paso actual contra pantalla y avisos nuevos y
+    /// registra cada acreditación con la atribución ligada a su
+    /// paso (BEG-075). Los avisos se juzgan por segmentos que
+    /// terminan en cada `CommandFinished`: un aviso del paso
+    /// anterior jamás confirma el nuevo, aunque ambos lleguen en
+    /// la misma consulta, y la evidencia `notice` de un paso solo
+    /// cuenta avisos recibidos desde que el paso es vigente. Sin
     /// eventos ni líneas que acrediten, el paso queda observado
     /// como falta de evidencia: jamás como éxito.
     pub fn evaluate(
@@ -770,59 +830,93 @@ impl UatRun {
         events: &[NoticeEvent],
         next_cursor: u64,
     ) -> UatView {
-        let had_events = !events.is_empty();
-        if had_events {
-            self.seen_notice = true;
+        let mut segments: Vec<&[NoticeEvent]> = Vec::new();
+        let mut start = 0;
+        for (index, event) in events.iter().enumerate() {
+            if event.kind == EventKind::CommandFinished {
+                segments.push(&events[start..=index]);
+                start = index + 1;
+            }
         }
-        let view = self.guide.evaluate(lines, events, next_cursor);
-        if let Some(done) = view.advanced_from {
-            let present = self.evidence_present(lines, had_events);
-            let satisfied = self.evidence_satisfied(&present);
-            let outcome = if satisfied {
-                OutcomeKind::Success
+        if start < events.len() || segments.is_empty() {
+            segments.push(&events[start..]);
+        }
+        let mut view = self.guide.view_now("pending", "pending");
+        for (index, segment) in segments.iter().enumerate() {
+            let had_events = !segment.is_empty();
+            if had_events {
+                self.seen_notice = true;
+            }
+            let segment_cursor = if index + 1 == segments.len() {
+                next_cursor
             } else {
-                OutcomeKind::NoEvidence
+                segment.last().map(|event| event.seq).unwrap_or(next_cursor)
             };
-            // BEG-041: `delegated` solo con recibo de turno en
-            // cola, que se consume con este paso y suma una acción
-            // acreditada. Con delegación pedida y sin recibo, el
-            // efecto conserva origen incierto. En silencio no hay
-            // recibos ni delegación: manda el modo base.
-            let (attribution, turn_generation, turn_seq) = if self.case.silent {
-                (self.mode, None, None)
-            } else if let Some((generation, seq)) = self.turn_receipts.first().copied() {
-                self.turn_receipts.remove(0);
-                self.actions_emitted += 1;
-                (Attribution::Delegated, Some(generation), Some(seq))
-            } else if self.delegated_pending {
-                (Attribution::Uncertain, None, None)
-            } else {
-                (self.mode, None, None)
-            };
-            let channel = attribution.channel();
-            self.records.push(UatRecord {
-                step_id: done,
-                channel,
-                attribution,
-                outcome,
-                evidence_present: present,
-                evidence_satisfied: satisfied,
-                hints_emitted_before: self.hints_emitted,
-                turn_generation,
-                turn_seq,
-            });
-            self.observations.insert(
-                done,
-                Observation {
-                    outcome,
-                    channel,
-                    reason: if satisfied {
-                        "condition_met".to_string()
+            view = self.guide.evaluate(lines, segment, segment_cursor);
+            if let Some(done) = view.advanced_from {
+                let present = self.evidence_present(lines, had_events);
+                let satisfied = self.evidence_satisfied(&present);
+                let outcome = if satisfied {
+                    OutcomeKind::Success
+                } else {
+                    OutcomeKind::NoEvidence
+                };
+                // BEG-041/BEG-075: `delegated` solo con el recibo
+                // confirmado ligado a este paso en el despacho y
+                // evidencia posterior a su frontera, que se consume
+                // con este paso y suma una acción acreditada. Con
+                // delegación pedida y sin ese recibo, el efecto
+                // conserva origen incierto. En silencio no hay
+                // recibos ni delegación: manda el modo base.
+                let (attribution, turn_generation, turn_seq) = if self.case.silent {
+                    (self.mode, None, None)
+                } else if let Some(pos) = self.bound_receipt(done) {
+                    let receipt = &self.receipts[pos];
+                    let posterior = segment.is_empty()
+                        || segment_cursor > receipt.frontier
+                        || segment.iter().any(|event| event.seq > receipt.frontier);
+                    let (generation, seq) = (receipt.generation, receipt.seq);
+                    self.receipts[pos].consumed = true;
+                    if posterior {
+                        self.actions_emitted += 1;
+                        (Attribution::Delegated, Some(generation), Some(seq))
+                    } else if self.delegated_pending {
+                        (Attribution::Uncertain, None, None)
                     } else {
-                        "missing_min_evidence".to_string()
+                        (self.mode, None, None)
+                    }
+                } else if self.delegated_pending {
+                    (Attribution::Uncertain, None, None)
+                } else {
+                    (self.mode, None, None)
+                };
+                let channel = attribution.channel();
+                self.records.push(UatRecord {
+                    step_id: done,
+                    channel,
+                    attribution,
+                    outcome,
+                    evidence_present: present,
+                    evidence_satisfied: satisfied,
+                    hints_emitted_before: self.hints_emitted,
+                    turn_generation,
+                    turn_seq,
+                });
+                self.observations.insert(
+                    done,
+                    Observation {
+                        outcome,
+                        channel,
+                        reason: if satisfied {
+                            "condition_met".to_string()
+                        } else {
+                            "missing_min_evidence".to_string()
+                        },
                     },
-                },
-            );
+                );
+                // El aviso del paso que termina no cae en el nuevo.
+                self.seen_notice = false;
+            }
         }
         if !self.guide.is_terminal() {
             if let Some(current) = view.step_id {
@@ -848,16 +942,110 @@ impl UatRun {
         self.build_view(&view, None)
     }
 
-    /// Anota el recibo de un efecto de turno reconciliado como
-    /// aplicado (BEG-041): es la única prueba que puede acreditar
-    /// un paso como `delegated`, y se consume al acreditar el
-    /// siguiente paso. En silencio se ignora (cero emisiones) y
-    /// en estado terminal no acredita nada.
-    pub fn note_turn_effect_applied(&mut self, generation: u64, seq: u64) {
+    /// Registra el despacho de un efecto de turno (BEG-075): lo
+    /// liga a la sesión de este recorrido, al paso vigente y a
+    /// la frontera de evidencia del instante, antes de que el
+    /// efecto produzca pantalla. Quien despacha debe incorporar
+    /// antes la evidencia pendiente (en `serve`, la evaluación
+    /// completa previa a este registro) para que el paso ligado
+    /// sea el que el efecto viene a ejecutar. Repetir el mismo
+    /// `(generación, secuencia)` no registra nada nuevo. En
+    /// silencio o en estado terminal se ignora.
+    pub fn note_turn_effect_dispatched(&mut self, generation: u64, seq: u64) {
         if self.case.silent || self.guide.is_terminal() {
             return;
         }
-        self.turn_receipts.push((generation, seq));
+        if self
+            .receipts
+            .iter()
+            .any(|receipt| receipt.generation == generation && receipt.seq == seq)
+        {
+            return;
+        }
+        let Some(step_id) = self.current_step_id() else {
+            return;
+        };
+        self.receipts.push(TurnReceipt {
+            generation,
+            seq,
+            step_id,
+            frontier: self.cursor(),
+            confirmed: false,
+            consumed: false,
+        });
+    }
+
+    /// Anota el acuse de un efecto de turno reconciliado como
+    /// aplicado (BEG-041/BEG-075): es la única prueba que puede
+    /// acreditar su paso como `delegated`. Confirma el despacho
+    /// registrado y permanece en SU paso: si el paso ya se
+    /// acreditó `uncertain` aguardando actor, el acuse tardío lo
+    /// eleva una sola vez; si aún no se acredita, el recibo
+    /// queda ligado a la espera de su evidencia posterior a la
+    /// frontera. Un acuse repetido no se procesa de nuevo. Sin
+    /// despacho registrado (llamada directa sin paso de despacho),
+    /// el acuse se liga al primer paso `uncertain` aún sin actor
+    /// o, si no hay ninguno, al paso vigente. En silencio se
+    /// ignora (cero emisiones); en estado terminal solo puede
+    /// elevar el paso que aguardaba.
+    pub fn note_turn_effect_applied(&mut self, generation: u64, seq: u64) {
+        if self.case.silent {
+            return;
+        }
+        if self
+            .receipts
+            .iter()
+            .any(|receipt| receipt.generation == generation && receipt.seq == seq && receipt.confirmed)
+        {
+            return;
+        }
+        if let Some(pos) = self
+            .receipts
+            .iter()
+            .position(|receipt| receipt.generation == generation && receipt.seq == seq)
+        {
+            self.receipts[pos].confirmed = true;
+            let step_id = self.receipts[pos].step_id;
+            let Some(record_pos) = self.records.iter().position(|record| record.step_id == step_id)
+            else {
+                return;
+            };
+            self.receipts[pos].consumed = true;
+            if self.records[record_pos].attribution == Attribution::Uncertain
+                && self.records[record_pos].turn_seq.is_none()
+            {
+                self.apply_receipt_to_record(record_pos, generation, seq);
+            }
+            return;
+        }
+        if let Some(record_pos) = self.records.iter().position(|record| {
+            record.attribution == Attribution::Uncertain && record.turn_seq.is_none()
+        }) {
+            let step_id = self.records[record_pos].step_id;
+            self.receipts.push(TurnReceipt {
+                generation,
+                seq,
+                step_id,
+                frontier: self.cursor(),
+                confirmed: true,
+                consumed: true,
+            });
+            self.apply_receipt_to_record(record_pos, generation, seq);
+            return;
+        }
+        if self.guide.is_terminal() {
+            return;
+        }
+        if let Some(step_id) = self.current_step_id() {
+            self.receipts.push(TurnReceipt {
+                generation,
+                seq,
+                step_id,
+                frontier: self.cursor(),
+                confirmed: true,
+                consumed: false,
+            });
+        }
     }
 
     /// Pide ayuda del tipo indicado. La primera petición no
@@ -1281,6 +1469,133 @@ mod tests {
     }
 
     #[test]
+    fn historial_identico_consulte_antes_o_despues_del_acuse() {
+        // BEG-075: el mismo recorrido consultado antes o después del
+        // acuse produce el mismo historial completo. El acuse del
+        // paso del manifiesto no puede pasar al paso siguiente por
+        // haber consultado en otro momento.
+        let mut historiales = Vec::new();
+        for consulta_antes in [false, true] {
+            let mut r = run(CaseOptions {
+                min_evidence: vec![EvidenceKind::Screen, EvidenceKind::Notice],
+                ..Default::default()
+            });
+            complete_step1(&mut r);
+            r.request_help(HelpKind::Delegated).expect("recorrido activo");
+            if consulta_antes {
+                complete_step2(&mut r);
+            }
+            r.note_turn_effect_applied(7, 1);
+            if !consulta_antes {
+                complete_step2(&mut r);
+            }
+            complete_step3(&mut r);
+            let report = r.report();
+            assert_eq!(report.records[1].attribution, Attribution::Delegated, "{consulta_antes}: {:?}", report.records);
+            assert_eq!(report.records[1].turn_generation, Some(7));
+            assert_eq!(report.records[1].turn_seq, Some(1));
+            assert_eq!(report.records[2].attribution, Attribution::Uncertain, "{consulta_antes}: {:?}", report.records);
+            assert_eq!(report.actions_emitted, 1);
+            assert_eq!(report.autonomous_prefix, vec!["confirm-folder"]);
+            historiales.push(report.to_json());
+        }
+        assert_eq!(historiales[0], historiales[1], "historial completo idéntico en ambas permutaciones");
+    }
+
+    #[test]
+    fn acuse_tardio_del_despacho_queda_en_su_paso() {
+        // BEG-075: el efecto se despacha durante el manifiesto; el
+        // paso se acredita incierto antes del acuse y el acuse
+        // tardío eleva ese paso —no el siguiente— una sola vez.
+        let mut r = run(CaseOptions::default());
+        complete_step1(&mut r);
+        r.request_help(HelpKind::Delegated).expect("recorrido activo");
+        r.note_turn_effect_dispatched(7, 1);
+        complete_step2(&mut r);
+        let antes = r.report();
+        assert_eq!(antes.records[1].attribution, Attribution::Uncertain);
+        assert_eq!(antes.actions_emitted, 0);
+        r.note_turn_effect_applied(7, 1);
+        r.note_turn_effect_applied(7, 1);
+        complete_step3(&mut r);
+        let report = r.report();
+        assert_eq!(report.records[1].attribution, Attribution::Delegated, "{:?}", report.records);
+        assert_eq!(report.records[1].channel, Channel::Agent);
+        assert_eq!(report.records[1].turn_generation, Some(7));
+        assert_eq!(report.records[1].turn_seq, Some(1));
+        assert_eq!(report.records[2].attribution, Attribution::Uncertain, "{:?}", report.records);
+        assert_eq!(report.actions_emitted, 1);
+        let step = report.step_outcome("confirm-manifest").unwrap();
+        assert_eq!(step.channel, Channel::Agent);
+        assert_eq!(step.attribution, Some(Attribution::Delegated));
+    }
+
+    #[test]
+    fn recibo_repetido_solo_se_procesa_una_vez() {
+        // BEG-075: un acuse repetido (reconsulta) no acredita el paso
+        // siguiente: cada efecto procesado acredita como máximo su paso.
+        let mut r = run(CaseOptions::default());
+        r.request_help(HelpKind::Delegated).expect("recorrido activo");
+        r.note_turn_effect_applied(7, 1);
+        r.note_turn_effect_applied(7, 1);
+        complete_step1(&mut r);
+        complete_step2(&mut r);
+        complete_step3(&mut r);
+        let report = r.report();
+        assert_eq!(report.records[0].attribution, Attribution::Delegated);
+        assert_eq!(report.records[1].attribution, Attribution::Uncertain, "{:?}", report.records);
+        assert_eq!(report.records[2].attribution, Attribution::Uncertain, "{:?}", report.records);
+        assert_eq!(report.actions_emitted, 1, "un efecto, una acción acreditada");
+        let _ = r.evaluate(&lines(&[]), &[], 6);
+        let again = r.report();
+        assert_eq!(again.records, report.records, "reconsultar no reatribuye");
+        assert_eq!(again.actions_emitted, 1);
+    }
+
+    #[test]
+    fn aviso_del_paso_anterior_no_confirma_notice_del_nuevo() {
+        // BEG-075/BEG-048: el aviso que acreditó el paso anterior no
+        // cuenta como evidencia notice del paso nuevo; sin avisos
+        // propios en este paso falta la evidencia mínima declarada.
+        let mut r = run(CaseOptions {
+            min_evidence: vec![EvidenceKind::Screen, EvidenceKind::Notice],
+            ..Default::default()
+        });
+        complete_step1(&mut r);
+        let v = r.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[], 2);
+        assert_eq!(v.records.len(), 2, "la guía acredita por pantalla: {v:?}");
+        assert_eq!(v.records[1].evidence_present, vec![EvidenceKind::Screen]);
+        assert_eq!(v.records[1].outcome, OutcomeKind::NoEvidence);
+        assert!(!v.records[1].evidence_satisfied);
+    }
+
+    #[test]
+    fn mismo_prefijo_autonomo_sin_consulta_intermedia() {
+        // BEG-075 (AC#2): dos acciones acreditadas en pantalla y
+        // avisos conservan el mismo prefijo autónomo se consulte
+        // entre ellas o solo al final, antes de pedir ayuda.
+        let mut resultados = Vec::new();
+        for intermedia in [true, false] {
+            let mut r = run(CaseOptions::default());
+            let _ = r.evaluate(&lines(&[]), &[], 0);
+            if intermedia {
+                complete_step1(&mut r);
+                complete_step2(&mut r);
+            } else {
+                let mut events = cycle(1, 1);
+                events.extend(cycle(3, 2));
+                let _ = r.evaluate(&lines(&[PROJ, "Cargo.toml"]), &events, 4);
+                let _ = r.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[], 4);
+            }
+            r.request_help(HelpKind::Delegated).expect("recorrido activo");
+            let report = r.report();
+            resultados.push((report.records.clone(), report.autonomous_prefix.clone(), report.preserved_through));
+        }
+        assert_eq!(resultados[0], resultados[1], "mismo historial y mismo prefijo sin consulta intermedia");
+        assert_eq!(resultados[1].1, vec!["confirm-folder", "confirm-manifest"]);
+    }
+
+    #[test]
     fn petition_without_execution_credits_no_agent() {
         // BEG-041: pedir delegación sin ejecución no suma
         // acciones ni acredita al agente; el efecto observado
@@ -1337,7 +1652,10 @@ mod tests {
         assert_eq!(attributed, attributed2);
         assert_eq!(again.actions_emitted, 0);
         // Con recibo real, el tercer paso sí es delegado y el
-        // enlace turno-paso-efecto queda en su registro.
+        // enlace turno-paso-efecto queda en su registro. El
+        // despacho (BEG-075) se registra en el tercer paso, que
+        // es el vigente al despachar, antes del acuse.
+        r.note_turn_effect_dispatched(9, 1);
         r.note_turn_effect_applied(9, 1);
         complete_step3(&mut r);
         let report = r.report();

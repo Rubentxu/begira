@@ -698,6 +698,19 @@ impl Inner {
                 let written = handle.write_input(&payload).is_ok();
                 events.extend(turn.complete_write(seq, written));
                 drop(turn);
+                // BEG-075: al despachar el efecto se incorpora la
+                // evidencia pendiente y el efecto queda ligado en
+                // el recorrido UAT al paso vigente, con su turno y
+                // la frontera de evidencia del instante; el acuse
+                // posterior confirmará ese paso, no el que sea
+                // vigente cuando alguien consulte la guía.
+                {
+                    let mut slot = self.uat.lock().unwrap();
+                    if let Some(run) = slot.as_mut() {
+                        self.uat_evaluate_all(run);
+                        run.note_turn_effect_dispatched(generation, seq);
+                    }
+                }
                 self.record_turn_events(events);
                 if written {
                     (
