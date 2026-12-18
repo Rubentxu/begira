@@ -26,8 +26,15 @@
 //! (`cgroup_v2:<ámbito>`, campo `attribution` explícito), jamás
 //! atribuida automáticamente a la orden observada: que el grupo
 //! tenga presión no dice qué proceso la causa. Junto a cada
-//! recurso viaja el incremento de `total` desde la primera
-//! observación de la sesión, para leer los cambios.
+//! recurso viaja el incremento de `total` desde la línea base
+//! del segmento vigente (grupo e instancia observados), para
+//! leer los cambios. Al cambiar de grupo —la instancia viva se
+//! traslada— o al reutilizarse el PID, la primera observación
+//! del segmento nuevo fija la base con incremento cero: jamás
+//! se restan contadores de dos grupos o de dos procesos
+//! distintos, que se leería como un pico falso de la operación
+//! (BEG-052). Si un mismo grupo se recrea y sus contadores
+//! retroceden, la base también se reinicia.
 //!
 //! Degradación (AC#3): sin permisos para leer `/proc` o sin PSI
 //! legible se conserva el estado básico de la sesión
@@ -129,8 +136,9 @@ pub enum PressureOutcome {
     },
 }
 
-/// Incrementos de `total` por línea PSI desde la primera
-/// observación de la sesión (la línea base); ceros en la primera.
+/// Incrementos de `total` por línea PSI desde la línea base
+/// del segmento vigente (grupo e instancia); ceros en la
+/// primera observación de cada segmento.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PressureDeltas {
     pub cpu_some_us: u64,
@@ -157,16 +165,25 @@ pub struct Observation {
     pub deltas: Option<PressureDeltas>,
 }
 
+/// Línea base de presión de un segmento continuo: el grupo
+/// leído y si la instancia ya fue sustituida. Cambiar de grupo
+/// o entrar en `replaced` abre un segmento nuevo (BEG-052).
+struct PressureBaseline {
+    scope: String,
+    replaced: bool,
+    totals: [u64; 6],
+}
+
 /// Vigía de la instancia de un hijo de esta sesión: conserva la
-/// identidad capturada al lanzar y la línea base de presión de
-/// la primera observación para expresar los cambios. Las raíces
+/// identidad capturada al lanzar y la línea base de presión del
+/// segmento vigente para expresar los cambios. Las raíces
 /// `/proc` y cgroup son inyectables para pruebas deterministas
 /// con árboles falsos; en producción son las del sistema.
 pub struct ProcessWatch {
     proc_root: PathBuf,
     cgroup_root: PathBuf,
     identity: ProcessIdentity,
-    baseline: Mutex<Option<[u64; 6]>>,
+    baseline: Mutex<Option<PressureBaseline>>,
 }
 
 impl ProcessWatch {
@@ -244,7 +261,8 @@ impl ProcessWatch {
             ),
             Some(scope) => match read_pressure(&self.cgroup_root, &scope) {
                 Ok(snapshot) => {
-                    let deltas = self.update_deltas(&snapshot);
+                    let deltas =
+                        self.update_deltas(&snapshot, liveness == InstanceLiveness::Replaced);
                     (PressureOutcome::Available(snapshot), Some(deltas))
                 }
                 Err(reason) => (
@@ -268,7 +286,7 @@ impl ProcessWatch {
         }
     }
 
-    fn update_deltas(&self, snapshot: &PressureSnapshot) -> PressureDeltas {
+    fn update_deltas(&self, snapshot: &PressureSnapshot, replaced: bool) -> PressureDeltas {
         let totals = [
             snapshot.cpu.some.total_us,
             snapshot.cpu.full.total_us,
@@ -278,21 +296,32 @@ impl ProcessWatch {
             snapshot.io.full.total_us,
         ];
         let mut baseline = self.baseline.lock().unwrap();
-        let base = match *baseline {
-            None => {
-                *baseline = Some(totals);
-                totals
-            }
+        // Segmento nuevo si no hay base, si cambia el grupo leído
+        // (traslado A→B o B→A), si la instancia fue sustituida
+        // respecto a la base, o si un mismo grupo se recreó y sus
+        // contadores retroceden. En todos los casos esta muestra
+        // fija la base y el incremento es cero: nunca se resta
+        // entre grupos ni entre procesos distintos (BEG-052).
+        let restart = match baseline.as_ref() {
+            None => true,
             Some(b) => {
-                if totals.iter().zip(b.iter()).any(|(c, b)| c < b) {
-                    // El grupo se recreó y sus contadores volvieron
-                    // a cero: la línea base anterior ya no sirve.
-                    *baseline = Some(totals);
-                    totals
-                } else {
-                    b
-                }
+                b.scope != snapshot.scope
+                    || b.replaced != replaced
+                    || totals.iter().zip(b.totals.iter()).any(|(c, b)| c < b)
             }
+        };
+        let base = if restart {
+            *baseline = Some(PressureBaseline {
+                scope: snapshot.scope.clone(),
+                replaced,
+                totals,
+            });
+            totals
+        } else {
+            baseline
+                .as_ref()
+                .expect("base vigente tras no reiniciar")
+                .totals
         };
         let sub = |i: usize| totals[i].saturating_sub(base[i]);
         PressureDeltas {
@@ -837,6 +866,117 @@ mod tests {
         }
         let json = obs.to_json(SessionState::Running);
         assert!(json.contains("\"scope_changed\":true"), "{json}");
+    }
+
+    #[test]
+    fn migration_to_higher_counters_is_not_a_peak_and_return_resets_too() {
+        // BEG-052: A→B con contadores acumulados mayores en B no
+        // debe restar A de B (pico falso); la primera observación
+        // en B fija la base (delta cero) y las siguientes solo
+        // suman muestras de B. El regreso B→A reinicia igual.
+        let (proc_root, cg_root) = fake_roots("migra-ab");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        write_pressure(&cg_root, SCOPE_B, (7_000_000, 8_000_000, 9_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let obs = watch.observe();
+        assert_eq!(obs.deltas, Some(PressureDeltas::default()));
+        write_pressure(&cg_root, SCOPE_A, (1_005_000, 2_000_000, 3_000_000));
+        let obs = watch.observe();
+        assert_eq!(obs.deltas.expect("delta en A").cpu_some_us, 5_000);
+        // La misma instancia se traslada de A a B.
+        write_scope(&proc_root, 4242, SCOPE_B);
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        assert!(obs.scope_changed);
+        match &obs.pressure {
+            PressureOutcome::Available(s) => assert_eq!(s.scope, SCOPE_B),
+            other => panic!("presión de B esperada: {other:?}"),
+        }
+        assert_eq!(
+            obs.deltas,
+            Some(PressureDeltas::default()),
+            "la transición A→B no resta contadores de A"
+        );
+        // Incrementos posteriores: solo muestras de B.
+        write_pressure(&cg_root, SCOPE_B, (7_005_000, 8_000_000, 9_500_000));
+        let obs = watch.observe();
+        let d = obs.deltas.expect("delta en B");
+        assert_eq!(d.cpu_some_us, 5_000);
+        assert_eq!(d.memory_some_us, 0);
+        assert_eq!(d.io_some_us, 500_000);
+        // Regreso B→A: también base nueva, sin restar B ni la A antigua.
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (2_000_000, 2_000_000, 3_000_000));
+        let obs = watch.observe();
+        match &obs.pressure {
+            PressureOutcome::Available(s) => assert_eq!(s.scope, SCOPE_A),
+            other => panic!("presión de A esperada: {other:?}"),
+        }
+        assert_eq!(
+            obs.deltas,
+            Some(PressureDeltas::default()),
+            "la transición B→A tampoco resta entre grupos"
+        );
+    }
+
+    #[test]
+    fn migration_to_lower_counters_establishes_new_baseline() {
+        // BEG-052 (AC#1 literal): contadores menores en B tampoco
+        // se restan de A; B fija su propia base.
+        let (proc_root, cg_root) = fake_roots("migra-menor");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (10_000_000, 10_000_000, 10_000_000));
+        write_pressure(&cg_root, SCOPE_B, (500_000, 600_000, 700_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let _ = watch.observe();
+        write_scope(&proc_root, 4242, SCOPE_B);
+        let obs = watch.observe();
+        assert_eq!(obs.deltas, Some(PressureDeltas::default()));
+        write_pressure(&cg_root, SCOPE_B, (505_000, 600_000, 700_000));
+        let obs = watch.observe();
+        assert_eq!(obs.deltas.expect("delta en B").cpu_some_us, 5_000);
+    }
+
+    #[test]
+    fn pid_reuse_breaks_pressure_continuity() {
+        // BEG-052 (AC#2): si el PID se reutiliza, la primera
+        // observación tras el reemplazo fija base nueva (delta
+        // cero) en vez de restar entre procesos distintos; las
+        // siguientes solo suman muestras posteriores al corte.
+        let (proc_root, cg_root) = fake_roots("reuso-roto");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        write_pressure(&cg_root, SCOPE_B, (9_000_000, 9_000_000, 9_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let _ = watch.observe();
+        write_pressure(&cg_root, SCOPE_A, (1_005_000, 2_000_000, 3_000_000));
+        let obs = watch.observe();
+        assert_eq!(obs.deltas.expect("delta viva").cpu_some_us, 5_000);
+        // La instancia muere y el pid pasa a otro proceso en B;
+        // el grupo capturado A siguió acumulando presión ajena.
+        write_stat(&proc_root, 4242, 888);
+        write_scope(&proc_root, 4242, SCOPE_B);
+        write_pressure(&cg_root, SCOPE_A, (5_000_000, 6_000_000, 7_000_000));
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Replaced);
+        assert!(obs.pid_reused);
+        match &obs.pressure {
+            PressureOutcome::Available(s) => assert_eq!(s.scope, SCOPE_A),
+            other => panic!("presión del grupo capturado: {other:?}"),
+        }
+        assert_eq!(
+            obs.deltas,
+            Some(PressureDeltas::default()),
+            "el reemplazo rompe la continuidad: sin delta entre procesos"
+        );
+        write_pressure(&cg_root, SCOPE_A, (5_002_500, 6_000_000, 7_000_000));
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Replaced);
+        assert_eq!(obs.deltas.expect("delta tras el corte").cpu_some_us, 2_500);
     }
 
     #[test]
