@@ -28,7 +28,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::jsonwire::{json_string, Json};
-use crate::ontology::{export_json, Classified, ClassifiedEntry};
+use crate::ontology::{export_json, BasisRef, Classified, ClassifiedEntry};
 
 pub const MAX_TOOLS: usize = 64;
 pub const MAX_PARAMS: usize = 32;
@@ -234,42 +234,45 @@ impl WebMcpCatalog {
     /// son deducidas por sus reglas; los efectos constan tal
     /// como la página los declara en la instantánea observada
     /// (declarados, no verificados por el anfitrión); y que la
-    /// herramienta funcione queda ausente declarado.
+    /// herramienta funcione queda ausente declarado. Desde
+    /// BEG-112 cada base clasificada es una referencia tipada
+    /// registrada en `BASIS_REGISTRY`; los niveles y valores
+    /// exportados no cambian respecto a BEG-107.
     pub fn ontology_entries(&self) -> Vec<ClassifiedEntry> {
         vec![
             Classified::observed(
                 self.snapshot_meta.supported,
-                "fuente: instantánea de descubrimiento validada y almacenada (sin instantánea: false)",
+                BasisRef::source("webmcp.snapshot_supported"),
             )
             .to_entry("snapshot_supported"),
             Classified::observed(
                 self.snapshot_meta.surface.clone(),
-                "fuente: superficie de la instantánea validada almacenada (sin instantánea: none)",
+                BasisRef::source("webmcp.snapshot_surface"),
             )
             .to_entry("snapshot_surface"),
             Classified::observed(
                 self.active.len(),
-                "fuente: conteo almacenado del catálogo activo",
+                BasisRef::source("webmcp.active_count"),
             )
             .to_entry("active_count"),
             Classified::observed(
                 self.invalidated.len(),
-                "fuente: conteo almacenado de entradas invalidadas",
+                BasisRef::source("webmcp.invalidated_count"),
             )
             .to_entry("invalidated_count"),
             Classified::observed(
                 "declared_in_snapshot",
-                "fuente: efectos y metadatos tal como la página los declara en la instantánea observada vía la extensión; declarados, no verificados por el anfitrión",
+                BasisRef::source("webmcp.declared_in_snapshot"),
             )
             .to_entry("declared_as_in_snapshot"),
             Classified::deduced(
                 "fnv1a-64",
-                "regla tool_identity: huella FNV-1a de 64 bits sobre la definición declarada",
+                BasisRef::rule("webmcp.tool_identity"),
             )
             .to_entry("tool_identity_rule"),
             Classified::deduced(
                 "diff_by_name_and_identity",
-                "regla de generación: diff por nombre e identidad contra lo activo previo; sustitución o reaparición abren generación nueva",
+                BasisRef::rule("webmcp.tool_generation"),
             )
             .to_entry("tool_generation"),
             Classified::absent(

@@ -41,6 +41,19 @@
 //! exportación genérica ([`export_adapter`]) no cambian. Lo
 //! demuestra el adaptador de ensayo de las pruebas de este
 //! módulo.
+//!
+//! BEG-112 — la base deja de ser texto libre: `observed` exige
+//! una [`BasisRef::source`], `deduced` una [`BasisRef::rule`] y
+//! `verified` una [`BasisRef::evidence`], y cada identificador
+//! debe resolver en [`BASIS_REGISTRY`] (la descripción visible
+//! sale del registro, no del llamante). La validación vive en
+//! la frontera de exportación ([`export_json`] /
+//! [`export_adapter`]): una entrada cuya referencia no resuelve
+//! —o cuyo tipo no casa con su nivel— se exporta degradada a
+//! `absent` con el motivo (`invalidado en la frontera…`),
+//! jamás con el nivel declarado, sin que nadie tenga que
+//! acordarse de llamar a `validate()`. La ausencia declarada
+//! conserva un motivo en texto libre: no afirma nivel alguno.
 
 #![allow(dead_code)]
 
@@ -75,6 +88,196 @@ impl ObservationLevel {
             _ => None,
         }
     }
+}
+
+/// Tipo de base de una observación clasificada (BEG-112):
+/// fuente para `observed`, regla para `deduced`, evidencia
+/// para `verified`; `absent` solo lleva el motivo libre de la
+/// ausencia declarada.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BasisKind {
+    Source,
+    Rule,
+    Evidence,
+    Absent,
+}
+
+impl BasisKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BasisKind::Source => "source",
+            BasisKind::Rule => "rule",
+            BasisKind::Evidence => "evidence",
+            BasisKind::Absent => "absent",
+        }
+    }
+}
+
+/// Referencia tipada a la base de una observación (BEG-112).
+/// Para los tres niveles clasificados transporta solo el
+/// identificador registrado; la descripción visible se lee de
+/// [`BASIS_REGISTRY`] al renderizar, nunca de texto libre del
+/// llamante. `Absent` conserva el motivo como texto porque no
+/// afirma nivel alguno.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BasisRef {
+    Source(String),
+    Rule(String),
+    Evidence(String),
+    Absent(String),
+}
+
+impl BasisRef {
+    pub fn source(id: impl Into<String>) -> Self {
+        BasisRef::Source(id.into())
+    }
+
+    pub fn rule(id: impl Into<String>) -> Self {
+        BasisRef::Rule(id.into())
+    }
+
+    pub fn evidence(id: impl Into<String>) -> Self {
+        BasisRef::Evidence(id.into())
+    }
+
+    pub fn absent(motive: impl Into<String>) -> Self {
+        BasisRef::Absent(motive.into())
+    }
+
+    pub fn kind(&self) -> BasisKind {
+        match self {
+            BasisRef::Source(_) => BasisKind::Source,
+            BasisRef::Rule(_) => BasisKind::Rule,
+            BasisRef::Evidence(_) => BasisKind::Evidence,
+            BasisRef::Absent(_) => BasisKind::Absent,
+        }
+    }
+
+    /// Identificador registrado, o el motivo en el caso ausente.
+    pub fn id(&self) -> &str {
+        match self {
+            BasisRef::Source(id)
+            | BasisRef::Rule(id)
+            | BasisRef::Evidence(id)
+            | BasisRef::Absent(id) => id,
+        }
+    }
+
+    /// Entrada del registro que resuelve esta referencia;
+    /// `None` para la ausencia declarada y para todo
+    /// identificador no registrado (BEG-112, AC1).
+    pub fn registration(&self) -> Option<&'static BasisRegistration> {
+        basis_registration(self.kind(), self.id())
+    }
+
+    /// ¿Resuelve a algo registrado (o, ausente, lleva motivo)?
+    pub fn resolves(&self) -> bool {
+        match self {
+            BasisRef::Absent(motive) => !motive.trim().is_empty(),
+            _ => self.registration().is_some(),
+        }
+    }
+
+    /// Descripción visible: la del registro si resuelve, el
+    /// motivo si es ausente, y una marca explícita de
+    /// referencia no registrada en otro caso.
+    pub fn render(&self) -> String {
+        match self {
+            BasisRef::Absent(motive) => motive.clone(),
+            _ => match self.registration() {
+                Some(reg) => reg.description.to_string(),
+                None => format!(
+                    "referencia no registrada ({}:{})",
+                    self.kind().as_str(),
+                    self.id()
+                ),
+            },
+        }
+    }
+}
+
+/// Fila del registro de bases (BEG-112): tipo, identificador
+/// estable del productor y descripción visible. Las
+/// descripciones de `obi` y `webmcp` son verbatim las bases
+/// que BEG-107 renderizaba como texto libre, para no cambiar
+/// ningún veredicto ya clasificado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BasisRegistration {
+    pub kind: BasisKind,
+    pub id: &'static str,
+    pub description: &'static str,
+}
+
+const fn reg(kind: BasisKind, id: &'static str, description: &'static str) -> BasisRegistration {
+    BasisRegistration { kind, id, description }
+}
+
+/// Registro de bases existentes (BEG-112): una referencia de
+/// `observed`/`deduced`/`verified` solo exporta con su nivel
+/// declarado si su identificador aparece aquí con el tipo que
+/// exige el nivel. Agrupado por productor; el adaptador de
+/// ensayo de las pruebas registra las suyas para ejercitar el
+/// contrato sin tocar a ningún productor real.
+pub const BASIS_REGISTRY: &[BasisRegistration] = &[
+    // obi: fuentes (contadores y sellos almacenados).
+    reg(BasisKind::Source, "obi.accepted_obi_spans", "fuente: contador almacenado de entregas OBI en ámbito aceptadas"),
+    reg(BasisKind::Source, "obi.omitted_out_of_scope_spans", "fuente: contador almacenado de entregas OBI omitidas por ámbito"),
+    reg(BasisKind::Source, "obi.last_sample_unix_ms", "fuente: sello civil de llegada almacenado (solo contexto, BEG-100)"),
+    reg(BasisKind::Source, "obi.last_sample_monotonic_ms", "fuente: sello monotónico de llegada almacenado"),
+    // obi: reglas declaradas.
+    reg(BasisKind::Rule, "obi.producer_source_of", "regla producer_source_of sobre declaración y evidencia; lo declarado no se presenta observado"),
+    reg(BasisKind::Rule, "obi.last_sample_age", "regla: now_mono_ms - último sello monotónico; sin sello, indeterminada (fail-closed)"),
+    reg(BasisKind::Rule, "obi.availability_window", "regla: ventana de recencia declarada sobre la edad monotónica; Begira nunca sondea al productor"),
+    reg(BasisKind::Rule, "obi.state_of", "regla state_of(configuración, contadores, reloj monotónico)"),
+    reg(BasisKind::Rule, "obi.producer_detected", "regla: estado producer_detected = entrega reciente dentro de la ventana, no prueba de vida actual"),
+    // obi: evidencia de ingesta en ámbito.
+    reg(BasisKind::Evidence, "obi.in_scope_delivery", "evidencia: entrega en ámbito aceptada por el endpoint autorizado"),
+    reg(BasisKind::Evidence, "obi.ingest_verification", "verificación en la ingesta: accepted>0 con sello de llegada por el endpoint autorizado"),
+    reg(BasisKind::Evidence, "obi.verified_origin_service", "mismo servicio cuya entrega en ámbito verificó el origen"),
+    // webmcp: fuentes (instantánea validada y conteos almacenados).
+    reg(BasisKind::Source, "webmcp.snapshot_supported", "fuente: instantánea de descubrimiento validada y almacenada (sin instantánea: false)"),
+    reg(BasisKind::Source, "webmcp.snapshot_surface", "fuente: superficie de la instantánea validada almacenada (sin instantánea: none)"),
+    reg(BasisKind::Source, "webmcp.active_count", "fuente: conteo almacenado del catálogo activo"),
+    reg(BasisKind::Source, "webmcp.invalidated_count", "fuente: conteo almacenado de entradas invalidadas"),
+    reg(BasisKind::Source, "webmcp.declared_in_snapshot", "fuente: efectos y metadatos tal como la página los declara en la instantánea observada vía la extensión; declarados, no verificados por el anfitrión"),
+    // webmcp: reglas declaradas.
+    reg(BasisKind::Rule, "webmcp.tool_identity", "regla tool_identity: huella FNV-1a de 64 bits sobre la definición declarada"),
+    reg(BasisKind::Rule, "webmcp.tool_generation", "regla de generación: diff por nombre e identidad contra lo activo previo; sustitución o reaparición abren generación nueva"),
+    // ensayo (solo pruebas de este módulo).
+    reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
+    reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
+    reg(BasisKind::Evidence, "ensayo.verificacion_lecturas", "evidencia: conteo almacenado del ensayo contrastado con el total declarado"),
+];
+
+/// Resolución de una referencia en [`BASIS_REGISTRY`]: mismo
+/// tipo e identificador; un acierto con otro tipo no resuelve.
+pub fn basis_registration(kind: BasisKind, id: &str) -> Option<&'static BasisRegistration> {
+    BASIS_REGISTRY
+        .iter()
+        .find(|row| row.kind == kind && row.id == id)
+}
+
+/// Validación estructural común de `Classified` y
+/// `ClassifiedEntry` (BEG-112): base no vacía, tipo acorde al
+/// nivel y referencia registrada. La ausencia declarada solo
+/// exige un motivo no vacío.
+fn validate_basis(level: Option<ObservationLevel>, basis: &BasisRef) -> Result<(), &'static str> {
+    if basis.id().trim().is_empty() {
+        return Err("basis_vacia");
+    }
+    let expected = match level {
+        Some(ObservationLevel::Observed) => BasisKind::Source,
+        Some(ObservationLevel::Deduced) => BasisKind::Rule,
+        Some(ObservationLevel::Verified) => BasisKind::Evidence,
+        None => BasisKind::Absent,
+    };
+    if basis.kind() != expected {
+        return Err("tipo_basis_incorrecto");
+    }
+    if expected != BasisKind::Absent && basis.registration().is_none() {
+        return Err("referencia_no_registrada");
+    }
+    Ok(())
 }
 
 /// Valor tipado renderizable como fragmento JSON para una entrada
@@ -132,54 +335,58 @@ impl<T: JsonValue> JsonValue for Option<T> {
 
 /// Un valor tipado con su nivel de observación y su base.
 /// `level: None` es la ausencia declarada (BEG-107): nunca debe
-/// presentarse como observado. La base es obligatoria en los tres
-/// niveles (fuente, regla o evidencia, según el nivel) y la
-/// contrasta [`Classified::validate`].
+/// presentarse como observado. La base es una [`BasisRef`]
+/// tipada (BEG-112): fuente, regla o evidencia registradas
+/// según el nivel —o el motivo libre de la ausencia— y la
+/// contrasta [`Classified::validate`] y, sobre todo, la
+/// frontera de exportación.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Classified<T> {
     level: Option<ObservationLevel>,
     value: T,
-    basis: String,
+    basis: BasisRef,
 }
 
 impl<T> Classified<T> {
-    /// Dato de fuente autorizada, sin inferencia. `basis`
-    /// nombra la fuente.
-    pub fn observed(value: T, basis: impl Into<String>) -> Self {
+    /// Dato de fuente autorizada, sin inferencia. `basis` es la
+    /// referencia tipada a la fuente registrada.
+    pub fn observed(value: T, basis: BasisRef) -> Self {
         Self {
             level: Some(ObservationLevel::Observed),
             value,
-            basis: basis.into(),
+            basis,
         }
     }
 
-    /// Dato inferido por una regla declarada. `basis` nombra la
-    /// regla; jamás se renderiza como observado.
-    pub fn deduced(value: T, basis: impl Into<String>) -> Self {
+    /// Dato inferido por una regla declarada. `basis` es la
+    /// referencia tipada a la regla registrada; jamás se
+    /// renderiza como observado.
+    pub fn deduced(value: T, basis: BasisRef) -> Self {
         Self {
             level: Some(ObservationLevel::Deduced),
             value,
-            basis: basis.into(),
+            basis,
         }
     }
 
-    /// Resultado de una verificación con evidencia. `basis`
-    /// nombra la evidencia; el valor puede ser `false`.
-    pub fn verified(value: T, basis: impl Into<String>) -> Self {
+    /// Resultado de una verificación con evidencia. `basis` es
+    /// la referencia tipada a la evidencia registrada; el
+    /// valor puede ser `false`.
+    pub fn verified(value: T, basis: BasisRef) -> Self {
         Self {
             level: Some(ObservationLevel::Verified),
             value,
-            basis: basis.into(),
+            basis,
         }
     }
 
     /// Nivel ausente declarado: el adaptador no clasifica esta
-    /// salida (aún). `basis` explica por qué no hay nivel.
-    pub fn absent(value: T, basis: impl Into<String>) -> Self {
+    /// salida (aún). `motive` explica por qué no hay nivel.
+    pub fn absent(value: T, motive: impl Into<String>) -> Self {
         Self {
             level: None,
             value,
-            basis: basis.into(),
+            basis: BasisRef::absent(motive),
         }
     }
 
@@ -191,7 +398,7 @@ impl<T> Classified<T> {
         &self.value
     }
 
-    pub fn basis(&self) -> &str {
+    pub fn basis(&self) -> &BasisRef {
         &self.basis
     }
 
@@ -208,14 +415,12 @@ impl<T> Classified<T> {
         }
     }
 
-    /// Una base vacía no sostiene ningún nivel (ni siquiera la
-    /// ausencia declarada, que debe explicar su motivo).
+    /// Contraste estructural (BEG-112): base no vacía, de tipo
+    /// acorde al nivel y registrada. Es ayuda para el
+    /// productor: la frontera de exportación valida igual sin
+    /// que nadie la llame.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.basis.trim().is_empty() {
-            Err("basis_vacia")
-        } else {
-            Ok(())
-        }
+        validate_basis(self.level, &self.basis)
     }
 }
 
@@ -233,12 +438,13 @@ impl<T: JsonValue> Classified<T> {
 }
 
 /// Entrada ya renderizada de la exportación común (BEG-107):
-/// nombre, nivel (`None` = ausente declarado), base y valor JSON.
+/// nombre, nivel (`None` = ausente declarado), base tipada
+/// (BEG-112) y valor JSON.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClassifiedEntry {
     pub name: String,
     pub level: Option<ObservationLevel>,
-    pub basis: String,
+    pub basis: BasisRef,
     pub value_json: String,
 }
 
@@ -253,33 +459,66 @@ impl ClassifiedEntry {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.name.trim().is_empty() {
             Err("nombre_vacio")
-        } else if self.basis.trim().is_empty() {
-            Err("basis_vacia")
         } else {
-            Ok(())
+            validate_basis(self.level, &self.basis)
         }
     }
 
+    /// Renderiza la entrada tal cual. La frontera de
+    /// exportación es [`export_json`]/[`export_adapter`]
+    /// (vía [`entries_json`]), que degrada lo inválido antes
+    /// de renderizar; este método no valida por sí solo.
     pub fn to_json(&self) -> String {
         format!(
             "{{\"name\":{},\"level\":{},\"basis\":{},\"value\":{}}}",
             json_string(&self.name),
             json_string(self.classification_str()),
-            json_string(&self.basis),
+            json_string(&self.basis.render()),
             self.value_json,
         )
     }
 }
 
-/// Lista `[entrada,…]` de la exportación común.
+/// Frontera BEG-112: una entrada válida pasa intacta; una
+/// inválida (nombre o base vacíos, tipo de base incorrecto o
+/// referencia no registrada) se degrada a ausencia declarada
+/// con el motivo y la base declarada, conservando nombre y
+/// valor para que el rechazo sea visible y localizable.
+/// Jamás sale con el nivel declarado si este no se sostiene.
+fn frontier_entry(entry: &ClassifiedEntry) -> ClassifiedEntry {
+    match entry.validate() {
+        Ok(()) => entry.clone(),
+        Err(code) => ClassifiedEntry {
+            name: entry.name.clone(),
+            level: None,
+            basis: BasisRef::absent(format!(
+                "invalidado en la frontera de exportación (BEG-112): {code}; \
+                 el nivel declarado \"{}\" no se exporta como tal; \
+                 base declarada: {}",
+                entry.classification_str(),
+                entry.basis.render()
+            )),
+            value_json: entry.value_json.clone(),
+        },
+    }
+}
+
+/// Lista `[entrada,…]` de la exportación común. Es la
+/// frontera (BEG-112): valida cada entrada y degrada la
+/// inválida a ausente con motivo, así que ningún llamante
+/// necesita acordarse de `validate()`.
 pub fn entries_json(entries: &[ClassifiedEntry]) -> String {
-    let parts: Vec<String> = entries.iter().map(ClassifiedEntry::to_json).collect();
+    let parts: Vec<String> = entries
+        .iter()
+        .map(|entry| frontier_entry(entry).to_json())
+        .collect();
     format!("[{}]", parts.join(","))
 }
 
 /// Exportación común de un adaptador: nombre del adaptador y sus
-/// entradas clasificadas. Es el único formato que un adaptador
-/// nuevo necesita producir (BEG-107, AC3).
+/// entradas clasificadas, ya pasadas por la frontera BEG-112.
+/// Es el único formato que un adaptador nuevo necesita
+/// producir (BEG-107, AC3).
 pub fn export_json(adapter: &str, entries: &[ClassifiedEntry]) -> String {
     format!(
         "{{\"adapter\":{},\"task\":\"BEG-107\",\"entries\":{}}}",
@@ -297,7 +536,10 @@ pub trait ObservationAdapter {
     fn observations(&self) -> Vec<ClassifiedEntry>;
 }
 
-/// Exporta cualquier adaptador por el contrato común.
+/// Exporta cualquier adaptador por el contrato común,
+/// pasándolo por la frontera BEG-112 (vía [`export_json`]):
+/// lo inválido sale ausente con motivo, nunca con el nivel
+/// declarado.
 pub fn export_adapter(adapter: &dyn ObservationAdapter) -> String {
     export_json(adapter.adapter_name(), &adapter.observations())
 }
@@ -329,52 +571,56 @@ pub struct AdapterInventory {
     pub note: &'static str,
 }
 
-const ABSENT: &str =
-    "nivel ausente declarado en BEG-107; ningun nivel observado se afirma para su salida";
-
-/// Inventario BEG-107: dos adaptadores reales clasificados
-/// (`obi`, `webmcp` vía el estado de `tabhost`) y ausencia
-/// declarada en el resto.
+/// Inventario BEG-107 actualizado en BEG-112 (AC4): dos
+/// productores clasificados con referencias tipadas
+/// registradas (`obi`, `webmcp`) y ausencia declarada
+/// justificada, con decisión explícita por productor, en el
+/// resto. Ningún módulo se clasifica solo para cumplir el
+/// inventario: `AbsentDeclared` significa que su salida no
+/// se presenta como observación clasificada (transporte,
+/// infraestructura, vocabulario propio ya tipado, o adopción
+/// diferida hasta que una superficie la necesite), nunca que
+/// afirme un nivel observado.
 pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
-    AdapterInventory { adapter: "acp", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "atspi", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "ax", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "channel_compare", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "client", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "clipping_engine_check", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "clipping", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "correlation", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "evidence", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "findings", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "guide", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "internal_measure", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "jsonwire", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "main", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "mcp", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "mcpclient", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "nextdraw", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "notice", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "obi", coverage: Coverage::Classified, note: "status y resumen con clave ontology (BEG-107)" },
-    AdapterInventory { adapter: "otlp", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "pipelinek", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "pressure", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "process", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "proposal", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "protocol", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "pty", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "remote", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "repetition", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "representation", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "save_watch", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "screen", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "serve", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "shoulder", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "tabhost", coverage: Coverage::AbsentDeclared, note: "campos propios sin nivel en BEG-107; el catalogo webmcp embebido si clasifica" },
-    AdapterInventory { adapter: "turn", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "uat", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "wasmrules", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "web_delegate", coverage: Coverage::AbsentDeclared, note: ABSENT },
-    AdapterInventory { adapter: "webmcp", coverage: Coverage::Classified, note: "catalogo con clave ontology en el status de tabhost (BEG-107)" },
+    AdapterInventory { adapter: "acp", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — cliente ACP con vocabulario propio de turnos; clasificarlo ahora no aportaría evidencia nueva" },
+    AdapterInventory { adapter: "atspi", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — reglas puras de acotación y guía AT-SPI sin superficie de adaptador; adopción diferida a cuando una salida lo necesite" },
+    AdapterInventory { adapter: "ax", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — veredictos puros AX; la inspección real vive en el arnés CDP de QA, no en una exportación de este módulo" },
+    AdapterInventory { adapter: "channel_compare", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ya distingue anunciada de realizada con tipos propios (AgentToolEvidence); traducirlos no cambiaría ningún veredicto hoy" },
+    AdapterInventory { adapter: "client", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — cliente mínimo del socket (status/wait/revoke); transporte, no productor de observaciones" },
+    AdapterInventory { adapter: "clipping_engine_check", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — oráculo de equivalencia entre motores solo para tests; no es productor en tiempo de ejecución" },
+    AdapterInventory { adapter: "clipping", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — regla pura única de recorte con veredicto tipado propio; no es una observación de adaptador" },
+    AdapterInventory { adapter: "correlation", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de hechos BEG-015 (aceptado no es confirmado) con vocabulario propio; adopción diferida, BEG-112 no lo obliga" },
+    AdapterInventory { adapter: "evidence", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ventana de evidencia en memoria con Source tipado propio; infraestructura de hechos, no exportación clasificada" },
+    AdapterInventory { adapter: "findings", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — informe y persistencia de hallazgos desde fragmentos cerrados; no emite observaciones de adaptador" },
+    AdapterInventory { adapter: "guide", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — máquina local de pasos de la guía; estado de sesión, no observación de un adaptador externo" },
+    AdapterInventory { adapter: "internal_measure", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — medida interna de recorte sin capacidad de exportar por construcción (BEG-035); nada que clasificar en la frontera" },
+    AdapterInventory { adapter: "jsonwire", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — codificación JSON única de los adaptadores; infraestructura de serialización, no productor" },
+    AdapterInventory { adapter: "main", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — binario y subcomandos; composición de módulos, no adaptador de observación" },
+    AdapterInventory { adapter: "mcp", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — servidor MCP de solo lectura con contrato JSON-RPC propio sobre la sesión compartida; no usa el de observación" },
+    AdapterInventory { adapter: "mcpclient", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — cliente MCP externo; el recurso asociado entra como hecho de dominio (BEG-015), no como observación clasificada" },
+    AdapterInventory { adapter: "nextdraw", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — lectura de escena con sello propio verificado en cada lectura; adopción diferida sin doble clasificación forzada" },
+    AdapterInventory { adapter: "notice", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — aviso pasivo de fin de comando en la PTY con registro de eventos propio; no es exportación clasificada" },
+    AdapterInventory { adapter: "obi", coverage: Coverage::Classified, note: "decisión BEG-112: classified — status y resumen con clave ontology (BEG-107) y referencias tipadas registradas; veredictos sin cambio" },
+    AdapterInventory { adapter: "otlp", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ingesta OTLP con explicación por operación y vocabulario propio de tramos; adopción diferida" },
+    AdapterInventory { adapter: "pipelinek", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de lectura cuyo veredicto nace del RunFinished filtrado por runId; adopción diferida, BEG-112 no lo obliga" },
+    AdapterInventory { adapter: "pressure", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — gobernanza de presión de cola sobre almacenes ya acotados con contadores propios; no son observaciones de adaptador" },
+    AdapterInventory { adapter: "process", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — observación del proceso hijo y su presión PSI con identidad propia (pid, arranque, ámbito); adopción diferida" },
+    AdapterInventory { adapter: "proposal", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — borradores de propuesta desde hallazgos guardados; no es productor de observaciones" },
+    AdapterInventory { adapter: "protocol", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — protocolo sobre el socket Unix y JSON de estado; transporte, no productor" },
+    AdapterInventory { adapter: "pty", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador PTY mínimo de transporte de bytes; no emite observaciones clasificadas" },
+    AdapterInventory { adapter: "remote", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — transporte remoto opcional de solo lectura; no es productor de observaciones" },
+    AdapterInventory { adapter: "repetition", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — evaluación de intentos sobre AttemptObservation propio; traducción diferida sin veredicto nuevo en BEG-112" },
+    AdapterInventory { adapter: "representation", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — comparación de representación por etapas con el sello BEG-017; diagnóstico propio, no exportación clasificada" },
+    AdapterInventory { adapter: "save_watch", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — escucha del recibo natural de autoguardado de NextDraw con eventos propios; adopción diferida" },
+    AdapterInventory { adapter: "screen", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — proyección VT de la salida de la PTY; modelo interno de bytes, no productor" },
+    AdapterInventory { adapter: "serve", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — servidor de sesión que posee el comando y el socket; infraestructura, no adaptador de observación" },
+    AdapterInventory { adapter: "shoulder", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de lectura de una sesión de Shoulder ya compartida; adopción diferida, su salida sigue sin nivel afirmado" },
+    AdapterInventory { adapter: "tabhost", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — campos propios sin nivel; el catálogo webmcp embebido sí clasifica con referencias registradas" },
+    AdapterInventory { adapter: "turn", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — turno único de escritura revocable (BEG-022); régimen de autorización propio, no observación" },
+    AdapterInventory { adapter: "uat", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — recorrido UAT con evidencia mínima por caso e informe propio; no es exportación clasificada" },
+    AdapterInventory { adapter: "wasmrules", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — anfitrión de analizadores WASM de reglas ajenas acotadas; no produce observaciones propias" },
+    AdapterInventory { adapter: "web_delegate", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — delegación web de un turno que compone BEG-022 y BEG-010; no es fuente de observaciones clasificadas" },
+    AdapterInventory { adapter: "webmcp", coverage: Coverage::Classified, note: "decisión BEG-112: classified — catálogo con clave ontology en el status de tabhost (BEG-107) y referencias tipadas registradas; veredictos sin cambio" },
 ];
 
 /// Inventario renderizado: superficie visible de la cobertura.
@@ -416,7 +662,7 @@ mod tests {
     #[test]
     fn deduced_never_rendered_as_observed() {
         // BEG-107 AC2: la superficie visible distingue el nivel.
-        let d = Classified::deduced(7u64, "regla: edad monotónica");
+        let d = Classified::deduced(7u64, BasisRef::rule("ensayo.tendencia"));
         assert!(!d.is_observed());
         let entry = d.to_entry("edad");
         let json = entry.to_json();
@@ -424,7 +670,7 @@ mod tests {
         assert!(!json.contains("\"level\":\"observed\""), "{json}");
         assert!(json.contains("\"value\":7"), "{json}");
 
-        let o = Classified::observed(7u64, "fuente: contador almacenado");
+        let o = Classified::observed(7u64, BasisRef::source("ensayo.lecturas_almacenadas"));
         assert!(o.to_entry("conteo").to_json().contains("\"level\":\"observed\""));
 
         let absent = Classified::absent(7u64, "sin clasificar en BEG-107");
@@ -435,11 +681,131 @@ mod tests {
 
     #[test]
     fn empty_basis_rejected() {
-        assert_eq!(Classified::observed(1u64, "").validate(), Err("basis_vacia"));
-        assert_eq!(Classified::deduced(1u64, "  ").validate(), Err("basis_vacia"));
-        assert_eq!(Classified::verified(true, "evidencia: x").validate(), Ok(()));
-        let entry = Classified::observed(1u64, "fuente").to_entry("");
+        assert_eq!(
+            Classified::observed(1u64, BasisRef::source("")).validate(),
+            Err("basis_vacia")
+        );
+        assert_eq!(
+            Classified::deduced(1u64, BasisRef::rule("  ")).validate(),
+            Err("basis_vacia")
+        );
+        assert_eq!(
+            Classified::verified(true, BasisRef::evidence("ensayo.verificacion_lecturas"))
+                .validate(),
+            Ok(())
+        );
+        let entry =
+            Classified::observed(1u64, BasisRef::source("ensayo.lecturas_almacenadas")).to_entry("");
         assert_eq!(entry.validate(), Err("nombre_vacio"));
+    }
+
+    #[test]
+    fn registry_resolves_only_with_matching_kind() {
+        // BEG-112 AC3: toda fila registrada resuelve consigo
+        // misma, con descripción no vacía, y sin duplicados;
+        // un identificador con otro tipo no resuelve.
+        for row in BASIS_REGISTRY {
+            assert!(!row.id.trim().is_empty(), "{row:?}");
+            assert!(!row.description.trim().is_empty(), "{row:?}");
+            assert!(basis_registration(row.kind, row.id).is_some(), "{row:?}");
+        }
+        let mut ids: Vec<(BasisKind, &str)> =
+            BASIS_REGISTRY.iter().map(|r| (r.kind, r.id)).collect();
+        let total = ids.len();
+        ids.sort_by_key(|(kind, id)| format!("{}:{id}", kind.as_str()));
+        ids.dedup();
+        assert_eq!(ids.len(), total, "registro con duplicados");
+        assert!(BasisRef::evidence("obi.ingest_verification").resolves());
+        assert!(!BasisRef::rule("obi.ingest_verification").resolves());
+        assert!(!BasisRef::evidence("obi.no_registrada").resolves());
+        assert!(!BasisRef::absent("  ").resolves());
+        assert!(BasisRef::absent("motivo").resolves());
+    }
+
+    #[test]
+    fn unregistered_or_mistyped_basis_rejected() {
+        // BEG-112 AC1/AC3: H04 — «verified» con texto no
+        // registrado ya no pasa; y el tipo debe casar con el
+        // nivel aunque la referencia exista para otro nivel.
+        assert_eq!(
+            Classified::verified(true, BasisRef::evidence("texto libre descriptivo")).validate(),
+            Err("referencia_no_registrada")
+        );
+        assert_eq!(
+            Classified::verified(true, BasisRef::rule("obi.state_of")).validate(),
+            Err("tipo_basis_incorrecto")
+        );
+        assert_eq!(
+            Classified::deduced(1u64, BasisRef::source("obi.accepted_obi_spans")).validate(),
+            Err("tipo_basis_incorrecto")
+        );
+        assert_eq!(
+            Classified::observed(1u64, BasisRef::absent("sin fuente")).validate(),
+            Err("tipo_basis_incorrecto")
+        );
+        assert_eq!(
+            Classified::absent(1u64, "").validate(),
+            Err("basis_vacia")
+        );
+    }
+
+    #[test]
+    fn frontier_rejects_invalid_without_manual_validate() {
+        // BEG-112 AC2: nadie llama a validate(); la exportación
+        // es la frontera. Una evidencia inexistente jamás sale
+        // como verified: sale ausente con el motivo.
+        let libre = Classified::verified(true, BasisRef::evidence("evidencia: texto libre"))
+            .to_entry("origen");
+        let json = export_json("ensayo", &[libre]);
+        assert!(!json.contains("\"level\":\"verified\""), "{json}");
+        assert!(json.contains("\"name\":\"origen\",\"level\":\"absent\""), "{json}");
+        assert!(json.contains("invalidado en la frontera de exportación (BEG-112)"), "{json}");
+        assert!(json.contains("referencia_no_registrada"), "{json}");
+        assert!(json.contains("\"value\":true"), "{json}");
+
+        // Tipo incorrecto y base vacía también se degradan.
+        let cruzada = Classified::deduced(1u64, BasisRef::source("obi.accepted_obi_spans"))
+            .to_entry("conteo");
+        let vacia = Classified::verified(true, BasisRef::evidence("")).to_entry("vacio");
+        let json = export_json("ensayo", &[cruzada, vacia]);
+        assert!(!json.contains("\"level\":\"deduced\""), "{json}");
+        assert!(!json.contains("\"level\":\"verified\""), "{json}");
+        assert!(json.contains("tipo_basis_incorrecto"), "{json}");
+        assert!(json.contains("basis_vacia"), "{json}");
+    }
+
+    /// Adaptador inválido (BEG-112 AC2): emite un verified sin
+    /// evidencia registrada junto a un observado válido.
+    struct InvalidAdapter;
+
+    impl ObservationAdapter for InvalidAdapter {
+        fn adapter_name(&self) -> &str {
+            "invalido"
+        }
+
+        fn observations(&self) -> Vec<ClassifiedEntry> {
+            vec![
+                Classified::verified(true, BasisRef::evidence("evidencia.inexistente"))
+                    .to_entry("origen"),
+                Classified::observed(3u64, BasisRef::source("ensayo.lecturas_almacenadas"))
+                    .to_entry("lecturas"),
+            ]
+        }
+    }
+
+    #[test]
+    fn export_adapter_is_the_frontier() {
+        // AC2 por la vía del adaptador: sin validate() manual,
+        // lo inválido se degrada y lo válido pasa intacto.
+        let json = export_adapter(&InvalidAdapter);
+        assert!(!json.contains("\"level\":\"verified\""), "{json}");
+        assert!(json.contains("\"name\":\"origen\",\"level\":\"absent\""), "{json}");
+        assert!(json.contains("referencia_no_registrada"), "{json}");
+        assert!(
+            json.contains("\"name\":\"lecturas\",\"level\":\"observed\""),
+            "{json}"
+        );
+        assert!(json.contains("fuente: lecturas almacenadas del ensayo"), "{json}");
     }
 
     /// Adaptador de ensayo (BEG-107 AC3): emite por el contrato
@@ -457,12 +823,17 @@ mod tests {
             vec![
                 Classified::observed(
                     self.lecturas,
-                    "fuente: lecturas almacenadas del ensayo",
+                    BasisRef::source("ensayo.lecturas_almacenadas"),
                 )
                 .to_entry("lecturas"),
+                Classified::verified(
+                    self.lecturas > 0,
+                    BasisRef::evidence("ensayo.verificacion_lecturas"),
+                )
+                .to_entry("lecturas_comprobadas"),
                 Classified::deduced(
                     self.lecturas > 0,
-                    "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)",
+                    BasisRef::rule("ensayo.tendencia"),
                 )
                 .to_entry("tendencia"),
                 Classified::absent(
@@ -484,8 +855,17 @@ mod tests {
         let json = export_adapter(&ensayo);
         assert!(json.contains("\"adapter\":\"ensayo\""), "{json}");
         assert!(json.contains("\"name\":\"lecturas\",\"level\":\"observed\""), "{json}");
+        assert!(
+            json.contains("\"name\":\"lecturas_comprobadas\",\"level\":\"verified\""),
+            "{json}"
+        );
         assert!(json.contains("\"name\":\"tendencia\",\"level\":\"deduced\""), "{json}");
         assert!(json.contains("\"name\":\"efecto_real\",\"level\":\"absent\""), "{json}");
+        // BEG-112: las bases visibles salen del registro.
+        assert!(
+            json.contains("evidencia: conteo almacenado del ensayo contrastado"),
+            "{json}"
+        );
     }
 
     #[test]
@@ -496,7 +876,25 @@ mod tests {
             .filter(|r| r.coverage == Coverage::Classified)
             .map(|r| r.adapter)
             .collect();
+        // BEG-112 AC4: ningún módulo nuevo entra clasificado
+        // solo para cumplir el inventario.
         assert_eq!(classified, ["obi", "webmcp"]);
+        // Cada productor lleva su decisión BEG-112 explícita;
+        // los clasificados nombran las referencias registradas
+        // y los ausentes justifican la ausencia declarada.
+        for row in ADAPTER_INVENTORY {
+            assert!(row.note.contains("decisión BEG-112"), "{row:?}");
+            match row.coverage {
+                Coverage::Classified => assert!(
+                    row.note.contains("referencias tipadas registradas"),
+                    "{row:?}"
+                ),
+                Coverage::AbsentDeclared => assert!(
+                    row.note.contains("absent_declared"),
+                    "{row:?}"
+                ),
+            }
+        }
         let json = inventory_json();
         assert!(json.contains("\"adapter\":\"obi\",\"coverage\":\"classified\""), "{json}");
         assert!(json.contains("\"adapter\":\"tabhost\",\"coverage\":\"absent_declared\""), "{json}");
