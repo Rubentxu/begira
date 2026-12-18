@@ -44,15 +44,27 @@ medido (la API ni tiene campo de texto) y los propios anchos.
 
 ## Matriz comparativa (DoD)
 
-18 casos idénticos en ambos motores — bordes exactos (igual, +1,
+23 casos idénticos en ambos motores — bordes exactos (igual, +1,
 −1, cero), falta de fuente (medida, caja, parcial), escala distinta
 (unidades y factor), desorden de llegada, pérdida (interior,
 inicial, duplicados, incompleto declarado, precedencia hueco>falta)
 y última-entrada-vigente — más la prueba NEGATIVA de falsa
 correlación: dos lotes parecidos (`ev-A` recorta, `ev-B` no, mismo
 objeto y seq) reutilizando la misma instancia WASM en orden A-B-A
-sin contaminarse. La matriz dorada vive en `src/clipping.rs`
-(`CASES`) y la espejan `worker.js`/`run-node.mjs` como datos.
+sin contaminarse, un lote inválido declarado y los límites de
+escala explícitos (`escala_max_exacta` con 4096 entradas vale;
+`escala_sobre_max` con 4097 es `invalid_batch`).
+
+La matriz dorada ya no vive como literales en cada superficie
+(BEG-070): la colección versionada única `casos-v1.txt` (formato
+v1: `CASO` + secciones `WIRE`/`ESPERADO`/`FIN`) alimenta la prueba
+nativa y el oráculo wasmtime (`src/clipping.rs`,
+`src/clipping_engine_check.rs`), este Worker (la página entrega el
+texto junto a los bytes del WASM), `run-node.mjs` y el laboratorio
+`lab/037-sonda-qa` (cada copia se contrasta contra el `ESPERADO`
+de la colección; una divergencia nombra el caso y hace fallar el
+ensayo). Los parsers del formato existen por superficie (Rust/JS),
+los datos no se duplican.
 
 ## Cómo compilar y ejecutar
 
@@ -87,7 +99,7 @@ setsid -f flatpak run --filesystem=/var/mnt/DiscoAgentic:ro com.google.Chrome \
   --user-data-dir=/tmp/beg034-profile2 about:blank
 node demo/clipping/run-chrome-cdp.mjs \
   file:///var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-034/demo/clipping/index.html
-# Resultado observado: cdp_verdict=PASS, los 18 casos ok,
+# Resultado observado (BEG-034): cdp_verdict=PASS, los 18 casos ok,
 # false_correlation A-B-A: ok, invalid_batch_declared: ok,
 # verdict=PASS cases=18 runtime=worker
 pkill -f '[b]eg034-profile2'   # solo la instancia propia de arriba

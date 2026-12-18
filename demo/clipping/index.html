@@ -15,12 +15,15 @@ worker.onerror = (e) => {
   res.textContent = 'WORKER ERROR ' + (e.message || e);
   document.body.dataset.verdict = 'FAIL';
 };
-// La página solo transporta los bytes al Worker (en file:// su
-// fetch interno no resuelve en Chrome headless); instanciar y
-// evaluar ocurre íntegramente dentro del Worker.
-fetch('./clipping.wasm')
-  .then((r) => r.arrayBuffer())
-  .then((bytes) => worker.postMessage({ bytes }, [bytes]))
+// La página solo transporta los bytes del WASM y el texto de la
+// colección versionada única (casos-v1.txt, BEG-070) al Worker (en
+// file:// su fetch interno no resuelve en Chrome headless);
+// instanciar y evaluar ocurre íntegramente dentro del Worker.
+Promise.all([
+  fetch('./clipping.wasm').then((r) => r.arrayBuffer()),
+  fetch('./casos-v1.txt').then((r) => r.text()),
+])
+  .then(([bytes, casosText]) => worker.postMessage({ bytes, casosText }, [bytes]))
   .catch((e) => {
     res.textContent = 'FETCH ERROR ' + (e && e.stack || e);
     document.body.dataset.verdict = 'FAIL';
