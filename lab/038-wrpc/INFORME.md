@@ -184,6 +184,38 @@ bancos; la mediana local del lote pequeño está en el suelo de
 resolución de `Instant` y solo vale como suelo, no como coste
 fino. Nada de esto se extrapola a otra máquina sin re-medir.
 
+## Comparabilidad para BEG-069: no comparable (declarado)
+
+BEG-069 exige comparar el mismo lote entre la llamada local y el
+laboratorio, o declarar el laboratorio no comparable. Se declara
+**no comparable** para el contrato del analizador de BEG-069, por
+tres motivos comprobables:
+
+- **Contrato distinto.** Este laboratorio implementa
+  `begira-lab:analyzer@0.1.0`, espejo de `begira.clipping/1` (lote de
+  medidas de recorte → resumen de veredictos, BEG-034). El contrato
+  de BEG-069 es `begira:analyzer@0.1.0` (lote de muestras de
+  operación → hallazgos, BEG-033): otros tipos, otra operación,
+  otra salida. No existe un mismo lote que ambos lados acepten sin
+  escribir un servidor nuevo para el contrato del analizador.
+- **La equivalencia ya medida aquí no se transfiere.** Lo probado
+  arriba (18/18 dorados byte a byte y bancos mismo-lote local frente
+  a wRPC sobre socket Unix) vale para el lote de recorte de este
+  laboratorio. No demuestra nada sobre el lote de operaciones del
+  analizador ni sobre sus hallazgos.
+- **Repetirlo exigiría meter transporte en producción.** Servir el
+  contrato del analizador por socket desde el producto requeriría
+  una ruta wRPC (o un protocolo socket nuevo) en producción, justo
+  lo que la decisión de este informe descarta y lo que BEG-069 deja
+  fuera de alcance. No se ha hecho.
+
+Lo que sí se comparó en BEG-069 es el mismo lote del analizador por
+la ruta local en proceso (anfitrión wasmtime, firma tipada exigida
+antes de instanciar), con tipo, límites, aislamiento y recuperación
+probados sobre ese lote; el laboratorio queda como evidencia
+reutilizable del camino socket para recorte, no como oráculo del
+analizador.
+
 ## Verificación del producto
 
 El laboratorio no toca `src/`: `cargo test` del crate principal

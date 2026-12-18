@@ -1,19 +1,47 @@
-// Contrato del analizador WASM de Begira (BEG-033), versión 1 = paquete
-// `@0.1.0`. El anfitrión valida ESTA versión antes de entregar datos: un
-// componente que declara otra versión es rechazado sin ejecutar su
-// lógica de análisis (AC#1).
+// Contrato del analizador WASM de Begira (BEG-033, firma exigible en
+// BEG-069), versión 1 = paquete `@0.1.0`. Un número de versión solo
+// NUNCA basta para declarar compatible un componente externo: hacen
+// falta la versión Y la firma tipada del contrato aceptado. Un
+// componente que declara otra versión, u otra firma con la misma
+// versión, es rechazado sin ejecutar su lógica de análisis (AC#1).
 //
-// SUSTITUCIÓN DECLARADA DE ESTA ENTREGA: las reglas de prueba circulan
-// como módulos core wasm32-unknown-unknown con una ABI equivalente
-// documentada en `src/wasmrules.rs` (handshake `begira_contract_version`,
-// lote filtrado en memoria, hallazgos tipados empaquetados), no como
-// componentes wasmtime. El límite de la sustitución es la superficie:
-// sin modelo de componentes no hay downgrading/validación WIT en tiempo
-// de enlace; la denegación de importaciones se impone inspeccionando
-// los imports del módulo (superficie vacía: nada enlazado, sin WASI).
-// Límites de CPU/tiempo/memoria/respuesta son wasmtime reales en ambos
-// casos. Este fichero WIT es la forma normativa a la que migrar cuando
-// se adopte el modelo de componentes.
+// SUSTITUCIÓN DECLARADA (ejecutable en este entorno): las reglas
+// circulan como módulos core wasm32-unknown-unknown con la ABI de la
+// tabla siguiente, no como componentes wasmtime, porque el enlace de
+// componentes no es construible aquí sin red (la macro
+// `component-model` de wasmtime 46 exige un crate ausente en la caché
+// local y no hay target `wasm32-wasip2` ni `wasm-tools` instalados).
+// La ruta tipada del anfitrión (`RuleHost::run` en
+// `src/wasmrules.rs`) exige, ANTES de instanciar y sin ejecutar nada
+// del invitado, exactamente este conjunto de exportaciones y firmas;
+// cualquier desviación es `signature_mismatch` declarado:
+//
+//   memory                  : memoria de 32 bits (sin imports)
+//   begira_contract_version : () -> i32          baja de contract-version
+//   begira_alloc            : (i32) -> i32       reserva del lote en memoria
+//   begira_analyze          : (i32, i32) -> i64  baja de analyze
+//                               (ptr|len del lote; respuesta ptr|len<<32)
+//
+// Solo tras aceptar la firma se llama a `begira_contract_version`;
+// si declara otra versión, rechazo `incompatible_contract` sin
+// entregar el lote. Límite de la sustitución: los registros WIT
+// bajan a `ptr|len` y no se contrastan campo a campo como haría el
+// modelo de componentes; la denegación de importaciones se impone
+// inspeccionando los imports del módulo (superficie vacía: nada
+// enlazado, sin WASI) y cada hallazgo se valida contra el
+// vocabulario cerrado de este fichero.
+//
+// RUTA LEGACY EXPLÍCITA (AC#2): `RuleHost::run_legacy` conserva el
+// camino del módulo anterior a BEG-069 (instanciar, handshake de
+// versión y funciones core recuperadas después, sin exigir el
+// conjunto exacto). Es una ruta declarada para módulos previos, NO
+// la ruta tipada: nunca debe presentarse como compatible con este
+// contrato WIT. En ambas rutas los presupuestos de
+// CPU/tiempo/memoria/respuesta son wasmtime reales y abarcan el
+// ciclo completo (instanciar, versión, alloc y analyze) con un
+// único presupuesto que no se renueva por fase. Este fichero WIT
+// sigue siendo la forma normativa a la que migrar cuando el modelo
+// de componentes esté disponible en el entorno.
 
 package begira:analyzer@0.1.0;
 

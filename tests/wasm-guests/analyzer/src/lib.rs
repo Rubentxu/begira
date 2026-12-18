@@ -11,9 +11,25 @@
 //! Selecciona el comportamiento con UNA feature por build
 //! (`tests/wasm-guests/build.sh` genera cada `.wasm` de fixtures).
 
+/// Quema de CPU sin efectos observables (features slow-version y
+/// split-burn de BEG-069): cadena serial que el JIT no puede eliminar.
+#[allow(dead_code)]
+fn burn(iterations: u64) {
+    let mut x: u64 = 0;
+    for _ in 0..iterations {
+        x = x.wrapping_add(1);
+        std::hint::black_box(x);
+    }
+    std::hint::black_box(x);
+}
+
 /// Versión de contrato que declara esta regla antes de recibir datos.
 #[no_mangle]
 pub extern "C" fn begira_contract_version() -> i32 {
+    #[cfg(feature = "slow-version")]
+    burn(300_000_000);
+    #[cfg(feature = "split-burn")]
+    burn(3_000_000);
     if cfg!(feature = "incompatible") {
         2
     } else {
@@ -21,12 +37,32 @@ pub extern "C" fn begira_contract_version() -> i32 {
     }
 }
 
+#[cfg(not(feature = "wrong-alloc"))]
 #[no_mangle]
 pub extern "C" fn begira_alloc(size: usize) -> *mut u8 {
     let mut buf = Vec::<u8>::with_capacity(size);
     let ptr = buf.as_mut_ptr();
     std::mem::forget(buf);
     ptr
+}
+
+/// Misma versión numérica (1) con firma distinta (BEG-069): un
+/// parámetro extra que el contrato aceptado no declara.
+#[cfg(feature = "wrong-alloc")]
+#[no_mangle]
+pub extern "C" fn begira_alloc(size: usize, _extra: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(size);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+/// Exportación fuera del contrato aceptado (BEG-069): la ruta tipada
+/// la rechaza; la ruta legacy del módulo anterior la tolera.
+#[cfg(feature = "extra-export")]
+#[no_mangle]
+pub extern "C" fn begira_extra_probe() -> i32 {
+    7
 }
 
 #[cfg(feature = "importer")]
@@ -46,8 +82,23 @@ fn leak(bytes: Vec<u8>) -> i64 {
     pack(ptr, len)
 }
 
+#[cfg(not(feature = "wrong-analyze"))]
 #[no_mangle]
 pub extern "C" fn begira_analyze(ptr: *mut u8, len: usize) -> i64 {
+    analyze_body(ptr, len)
+}
+
+/// Misma versión numérica (1) con firma distinta (BEG-069): un
+/// parámetro extra que el contrato aceptado no declara.
+#[cfg(feature = "wrong-analyze")]
+#[no_mangle]
+pub extern "C" fn begira_analyze(ptr: *mut u8, len: usize, _extra: usize) -> i64 {
+    analyze_body(ptr, len)
+}
+
+fn analyze_body(ptr: *mut u8, len: usize) -> i64 {
+    #[cfg(feature = "split-burn")]
+    burn(3_000_000);
     #[cfg(feature = "cpu-loop")]
     {
         let mut x: u64 = 0;

@@ -12,7 +12,12 @@ for spec in \
   "mem-bomb:mem-bomb" \
   "importer:importer" \
   "oversize:oversize" \
-  "bad-code:bad-code"
+  "bad-code:bad-code" \
+  "wrong-analyze:wrong-analyze" \
+  "wrong-alloc:wrong-alloc" \
+  "extra-export:extra-export" \
+  "slow-version:slow-version" \
+  "split-burn:split-burn"
 do
   name=${spec%%:*}
   feature=${spec##*:}

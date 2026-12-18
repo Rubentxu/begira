@@ -7,19 +7,43 @@
 //!   `Store` e instancia nuevos; el código de terceros no comparte
 //!   memoria con la aplicación, así que interrumpirlo no tumba la
 //!   sesión y las demás reglas continúan (AC#2).
-//! - **Contrato versionado (AC#1)**: forma normativa en
-//!   `wit/analyzer.wit` (paquete `begira:analyzer@0.1.0` = versión 1).
-//!   El anfitrión llama `begira_contract_version` y SOLO si declara la
-//!   versión soportada entrega el lote; una versión distinta se
-//!   rechaza sin ejecutar la lógica de análisis.
-//! - **SUSTITUCIÓN DECLARADA**: en esta entrega las reglas circulan
-//!   como módulos core `wasm32-unknown-unknown` con ABI equivalente
-//!   (handshake de versión + lote en memoria + respuesta empaquetada
-//!   `ptr|len<<32`), no como componentes wasmtime. Límite: sin modelo
-//!   de componentes no hay validación WIT en el enlace; se compensa
-//!   inspeccionando los imports del módulo y validando cada hallazgo
-//!   contra el vocabulario cerrado. Los límites de recursos son
-//!   wasmtime reales en ambos casos (fuel, epoch, limiter, tamaño).
+//! - **Contrato versionado y firmado (AC#1, BEG-069)**: forma
+//!   normativa en `wit/analyzer.wit` (paquete
+//!   `begira:analyzer@0.1.0` = versión 1). Un número de versión solo
+//!   NUNCA basta para declarar compatible un módulo: la ruta tipada
+//!   (`RuleHost::run`) valida ANTES de instanciar el conjunto exacto
+//!   de exportaciones y firmas core que el WIT baja a esta ABI
+//!   (`memory`, `begira_contract_version: () -> i32`,
+//!   `begira_alloc: (i32) -> i32`, `begira_analyze: (i32, i32) -> i64`).
+//!   Cualquier desviación —falta, firma distinta o exportación
+//!   fuera del contrato— se rechaza con `signature_mismatch`
+//!   declarado sin ejecutar código del invitado. Solo con la firma
+//!   aceptada se llama `begira_contract_version`; si declara otra
+//!   versión, rechazo `incompatible_contract` sin entregar el lote.
+//! - **Ruta legacy explícita (AC#2)**: `RuleHost::run_legacy` conserva
+//!   el camino del módulo anterior (BEG-033): instancia, handshake
+//!   de versión y recuperación de funciones tipadas core, sin
+//!   validación de conjunto exacto. Sigue exigiendo las firmas core
+//!   al recuperarlas, pero NO es la ruta tipada ni debe presentarse
+//!   como compatible WIT: para una exportación extra, por ejemplo,
+//!   la ruta tipada rechaza y la legacy ejecuta.
+//! - **SUSTITUCIÓN DECLARADA**: las reglas circulan como módulos
+//!   core `wasm32-unknown-unknown` con ABI equivalente (handshake de
+//!   versión + lote en memoria + respuesta empaquetada
+//!   `ptr|len<<32`), no como componentes wasmtime: en este entorno
+//!   no están disponibles la macro `component-model` de wasmtime 46
+//!   (crate ausente sin red) ni el target `wasm32-wasip2`, así que el
+//!   enlace WIT real de componentes no es ejecutable aquí. La tabla
+//!   de firmas anterior es el equivalente ejecutable y exigible de
+//!   `wit/analyzer.wit`; su límite es que los tipos WIT de registro
+//!   bajan a `ptr|len` y no se contrastan campo a campo como haría
+//!   el modelo de componentes. Se compensa inspeccionando además
+//!   los imports del módulo y validando cada hallazgo contra el
+//!   vocabulario cerrado. Los límites de recursos son wasmtime
+//!   reales en ambos casos (fuel, epoch, limiter, tamaño) y, desde
+//!   BEG-069, abarcan el ciclo completo (instanciar, versión,
+//!   alloc y analyze) con un único presupuesto que no se renueva
+//!   por fase.
 //! - **Importaciones denegadas (AC#3)**: superficie vacía. No enlazamos
 //!   WASI ni ningún import: el host rechaza TODO módulo que declare
 //!   imports (red, archivos, actuación) antes de instanciar, con la
@@ -48,7 +72,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "wasm-analyzer")]
-use wasmtime::{Config, Engine, Instance, Module, ResourceLimiter, Store, TypedFunc};
+use wasmtime::{
+    Config, Engine, ExternType, Instance, Module, ResourceLimiter, Store, TypedFunc, ValType,
+};
 
 /// Versión de contrato soportada (= `@0.1.0` del WIT).
 pub const CONTRACT_VERSION: i32 = 1;
@@ -62,9 +88,11 @@ const MAX_SESSION_LEN: usize = 64;
 /// Límites por ejecución de una regla.
 #[derive(Clone, Debug)]
 pub struct ResourceLimits {
-    /// Presupuesto de fuel para la llamada de análisis.
+    /// Presupuesto de fuel para el ciclo completo de ejecución
+    /// (instanciar + versión + alloc + analyze), sin renovación
+    /// por fase (BEG-069).
     pub fuel: u64,
-    /// Ticks de epoch hasta el deadline de la llamada de análisis.
+    /// Ticks de epoch hasta el deadline del ciclo completo.
     pub epoch_ticks: u64,
     /// Intervalo entre incrementos de epoch del hilo ticker
     /// (1 tick ≈ este intervalo de reloj de pared).
@@ -122,6 +150,7 @@ pub enum RuleError {
     InvalidResponse { reason: String },
     InvalidBatch { reason: String },
     InvalidComponent { reason: String },
+    SignatureMismatch { reason: String },
     Trap { message: String },
     /// El motor no está incluido en este perfil de compilación
     /// (BEG-068): error declarado, nunca éxito fingido ni pánico.
@@ -142,6 +171,7 @@ impl RuleError {
             Self::InvalidResponse { .. } => "invalid_response",
             Self::InvalidBatch { .. } => "invalid_batch",
             Self::InvalidComponent { .. } => "invalid_component",
+            Self::SignatureMismatch { .. } => "signature_mismatch",
             Self::Trap { .. } => "trap",
             Self::EngineUnavailable => "engine_unavailable",
         }
@@ -170,6 +200,9 @@ impl fmt::Display for RuleError {
             Self::InvalidResponse { reason } => write!(f, "respuesta inválida: {reason}"),
             Self::InvalidBatch { reason } => write!(f, "lote inválido: {reason}"),
             Self::InvalidComponent { reason } => write!(f, "componente inválido: {reason}"),
+            Self::SignatureMismatch { reason } => {
+                write!(f, "firma incompatible con el contrato aceptado: {reason}")
+            }
             Self::Trap { message } => write!(f, "trampa del componente: {message}"),
             Self::EngineUnavailable => write!(
                 f,
@@ -356,6 +389,101 @@ impl RuleHost {
     ) -> Result<Vec<Finding>, RuleError> {
         Err(RuleError::EngineUnavailable)
     }
+
+    pub fn run_legacy(
+        &self,
+        _wasm_bytes: &[u8],
+        _batch: &FilteredBatch,
+        _limits: &ResourceLimits,
+    ) -> Result<Vec<Finding>, RuleError> {
+        Err(RuleError::EngineUnavailable)
+    }
+}
+
+/// Firma core aceptada por el anfitrión: la bajada ejecutable del
+/// contrato `wit/analyzer.wit` (BEG-069). La ruta tipada la exige
+/// exacta ANTES de instanciar; la versión numérica sola nunca basta.
+#[cfg(feature = "wasm-analyzer")]
+fn fmt_val_types(types: &[ValType]) -> String {
+    let names: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+    format!("({})", names.join(", "))
+}
+
+#[cfg(feature = "wasm-analyzer")]
+fn validate_contract_signature(module: &Module) -> Result<(), RuleError> {
+    let mismatch = |reason: String| RuleError::SignatureMismatch { reason };
+    let expected_funcs: [(&str, &[ValType], &[ValType]); 3] = [
+        ("begira_contract_version", &[], &[ValType::I32]),
+        ("begira_alloc", &[ValType::I32], &[ValType::I32]),
+        (
+            "begira_analyze",
+            &[ValType::I32, ValType::I32],
+            &[ValType::I64],
+        ),
+    ];
+    let exports: Vec<(String, ExternType)> = module
+        .exports()
+        .map(|e| (e.name().to_string(), e.ty().clone()))
+        .collect();
+    let find = |name: &str| exports.iter().find(|(n, _)| n == name).map(|(_, ty)| ty);
+    for (name, params, results) in expected_funcs {
+        let expected = format!("{} -> {}", fmt_val_types(params), fmt_val_types(results));
+        match find(name) {
+            None => {
+                return Err(mismatch(format!(
+                    "falta la exportación {name} exigida por el contrato aceptado"
+                )))
+            }
+            Some(ExternType::Func(func_ty)) => {
+                let found_params: Vec<ValType> = func_ty.params().collect();
+                let found_results: Vec<ValType> = func_ty.results().collect();
+                if fmt_val_types(&found_params) != fmt_val_types(params)
+                    || fmt_val_types(&found_results) != fmt_val_types(results)
+                {
+                    return Err(mismatch(format!(
+                        "{name}: firma esperada {expected}; encontrada {} -> {}",
+                        fmt_val_types(&found_params),
+                        fmt_val_types(&found_results)
+                    )));
+                }
+            }
+            Some(_) => {
+                return Err(mismatch(format!(
+                    "{name}: se esperaba una función con firma {expected}"
+                )))
+            }
+        }
+    }
+    match find("memory") {
+        None => {
+            return Err(mismatch(
+                "falta la exportación memory exigida por el contrato aceptado".to_string(),
+            ))
+        }
+        Some(ExternType::Memory(memory_ty)) if !memory_ty.is_64() => {}
+        Some(ExternType::Memory(_)) => {
+            return Err(mismatch(
+                "memory: se esperaba memoria de 32 bits; encontrada memoria de 64 bits".to_string(),
+            ))
+        }
+        Some(_) => {
+            return Err(mismatch(
+                "memory: se esperaba una memoria de 32 bits".to_string(),
+            ))
+        }
+    }
+    for (name, _) in &exports {
+        let known = name == "memory"
+            || expected_funcs
+                .iter()
+                .any(|(expected, _, _)| expected == name);
+        if !known {
+            return Err(mismatch(format!(
+                "exportación fuera del contrato aceptado: {name}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "wasm-analyzer")]
@@ -402,14 +530,41 @@ impl RuleHost {
         store.set_epoch_deadline(limits.epoch_ticks);
     }
 
-    /// Ejecuta UNA regla sobre el lote YA filtrado de una sesión.
-    /// Devuelve solo hallazgos tipados validados, o el error declarado
-    /// de la regla (el anfitrión y la sesión continúan tras el error).
+    /// Ruta tipada (BEG-069): valida la firma exacta contra el
+    /// contrato aceptado antes de instanciar y ejecuta la regla con
+    /// un único presupuesto para todo el ciclo. Devuelve solo
+    /// hallazgos tipados validados, o el error declarado de la regla
+    /// (el anfitrión y la sesión continúan tras el error).
     pub fn run(
         &self,
         wasm_bytes: &[u8],
         batch: &FilteredBatch,
         limits: &ResourceLimits,
+    ) -> Result<Vec<Finding>, RuleError> {
+        self.run_inner(wasm_bytes, batch, limits, true)
+    }
+
+    /// Ruta legacy explícita para el módulo anterior (BEG-033): el
+    /// mismo ciclo y presupuestos que `run`, pero sin la validación
+    /// previa del conjunto exacto de exportaciones y firmas; la
+    /// compatibilidad se decide al instanciar, con el handshake de
+    /// versión y la recuperación de funciones tipadas core. Esta
+    /// ruta no declara compatibilidad WIT tipada.
+    pub fn run_legacy(
+        &self,
+        wasm_bytes: &[u8],
+        batch: &FilteredBatch,
+        limits: &ResourceLimits,
+    ) -> Result<Vec<Finding>, RuleError> {
+        self.run_inner(wasm_bytes, batch, limits, false)
+    }
+
+    fn run_inner(
+        &self,
+        wasm_bytes: &[u8],
+        batch: &FilteredBatch,
+        limits: &ResourceLimits,
+        typed: bool,
     ) -> Result<Vec<Finding>, RuleError> {
         if batch.wire().len() > limits.max_batch_bytes {
             return Err(RuleError::InvalidBatch {
@@ -434,6 +589,12 @@ impl RuleHost {
         if !imports.is_empty() {
             return Err(RuleError::ImportDenied { imports });
         }
+        // BEG-069, ruta tipada: la firma exacta se exige ANTES de
+        // instanciar; ningún código del invitado corre si difiere.
+        // La ruta legacy conserva el orden anterior a propósito.
+        if typed {
+            validate_contract_signature(&module)?;
+        }
 
         let exceeded = Arc::new(AtomicBool::new(false));
         let mut store = Store::new(
@@ -445,7 +606,12 @@ impl RuleHost {
         );
         store.limiter(|state| state as &mut dyn ResourceLimiter);
 
+        // BEG-069: UN presupuesto para todo el ciclo (instanciar,
+        // versión, alloc y analyze). No se renueva por fase y el
+        // ticker corre desde antes de instanciar; su Drop lo para
+        // en cualquier salida temprana.
         Self::arm(&mut store, limits);
+        let mut ticker = EpochTicker::start(self.engine.clone(), limits.tick_interval);
         let instance =
             Instance::new(&mut store, &module, &[]).map_err(|e| Self::classify(&e, &exceeded))?;
         let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
@@ -460,7 +626,6 @@ impl RuleHost {
             .map_err(|e| RuleError::InvalidComponent {
                 reason: format!("sin begira_contract_version: {e}"),
             })?;
-        Self::arm(&mut store, limits);
         let declared = version_fn
             .call(&mut store, ())
             .map_err(|e| Self::classify(&e, &exceeded))?;
@@ -482,7 +647,6 @@ impl RuleHost {
                 reason: format!("sin begira_analyze: {e}"),
             })?;
 
-        Self::arm(&mut store, limits);
         let wire = batch.wire();
         let ptr = alloc_fn
             .call(&mut store, wire.len() as i32)
@@ -493,8 +657,6 @@ impl RuleHost {
                 message: format!("escribir el lote en la memoria: {e}"),
             })?;
 
-        Self::arm(&mut store, limits);
-        let mut ticker = EpochTicker::start(self.engine.clone(), limits.tick_interval);
         let packed = analyze_fn.call(&mut store, (ptr, wire.len() as i32));
         ticker.stop();
         let packed = packed.map_err(|e| Self::classify(&e, &exceeded))?;
@@ -574,6 +736,11 @@ mod tests {
     const IMPORTER: &[u8] = include_bytes!("../tests/fixtures/wasm/importer.wasm");
     const OVERSIZE: &[u8] = include_bytes!("../tests/fixtures/wasm/oversize.wasm");
     const BAD_CODE: &[u8] = include_bytes!("../tests/fixtures/wasm/bad-code.wasm");
+    const WRONG_ANALYZE: &[u8] = include_bytes!("../tests/fixtures/wasm/wrong-analyze.wasm");
+    const WRONG_ALLOC: &[u8] = include_bytes!("../tests/fixtures/wasm/wrong-alloc.wasm");
+    const EXTRA_EXPORT: &[u8] = include_bytes!("../tests/fixtures/wasm/extra-export.wasm");
+    const SLOW_VERSION: &[u8] = include_bytes!("../tests/fixtures/wasm/slow-version.wasm");
+    const SPLIT_BURN: &[u8] = include_bytes!("../tests/fixtures/wasm/split-burn.wasm");
 
     fn entry(operation: &str, duration_ms: u64, failed: bool) -> BatchEntry {
         BatchEntry {
@@ -644,6 +811,142 @@ mod tests {
             }
             other => panic!("error inesperado: {other}"),
         }
+    }
+
+    /// BEG-069: la versión numérica 1 no basta. Un módulo que declara
+    /// versión 1 pero cuya firma de `begira_analyze` difiere del
+    /// contrato aceptado debe rechazarse con motivo declarado de
+    /// firma, sin entregar el lote (y el anfitrión sigue usable).
+    #[cfg(feature = "wasm-analyzer")]
+    #[test]
+    fn same_version_wrong_analyze_signature_is_rejected() {
+        let host = RuleHost::new().expect("anfitrión");
+        let err = host
+            .run(WRONG_ANALYZE, &batch_a(), &ResourceLimits::default())
+            .expect_err("misma versión, firma distinta: debe rechazarse");
+        assert_eq!(err.kind(), "signature_mismatch", "{err}");
+        match err {
+            RuleError::SignatureMismatch { reason } => {
+                assert!(reason.contains("begira_analyze"), "{reason}");
+            }
+            other => panic!("error inesperado: {other}"),
+        }
+        let findings = host
+            .run(VALID, &batch_a(), &ResourceLimits::default())
+            .expect("la regla válida sigue funcionando tras el rechazo");
+        assert_eq!(findings.len(), 2);
+    }
+
+    #[cfg(feature = "wasm-analyzer")]
+    #[test]
+    fn same_version_wrong_alloc_signature_is_rejected() {
+        let host = RuleHost::new().expect("anfitrión");
+        let err = host
+            .run(WRONG_ALLOC, &batch_a(), &ResourceLimits::default())
+            .expect_err("misma versión, firma distinta: debe rechazarse");
+        assert_eq!(err.kind(), "signature_mismatch", "{err}");
+        match err {
+            RuleError::SignatureMismatch { reason } => {
+                assert!(reason.contains("begira_alloc"), "{reason}");
+            }
+            other => panic!("error inesperado: {other}"),
+        }
+    }
+
+    /// BEG-069: una exportación fuera del conjunto del contrato
+    /// aceptado tampoco enlaza por la ruta tipada.
+    #[cfg(feature = "wasm-analyzer")]
+    #[test]
+    fn extra_export_outside_contract_is_rejected() {
+        let host = RuleHost::new().expect("anfitrión");
+        let err = host
+            .run(EXTRA_EXPORT, &batch_a(), &ResourceLimits::default())
+            .expect_err("exportación fuera del contrato: debe rechazarse");
+        assert_eq!(err.kind(), "signature_mismatch", "{err}");
+        match err {
+            RuleError::SignatureMismatch { reason } => {
+                assert!(reason.contains("begira_extra_probe"), "{reason}");
+            }
+            other => panic!("error inesperado: {other}"),
+        }
+    }
+
+    /// BEG-069: la ruta legacy explícita conserva el módulo anterior
+    /// (ejecuta la exportación extra que la tipada rechaza) y sigue
+    /// exigiendo las firmas core al recuperarlas; no es un sí a todo.
+    #[cfg(feature = "wasm-analyzer")]
+    #[test]
+    fn legacy_route_runs_extra_export_but_still_checks_core_signatures() {
+        let host = RuleHost::new().expect("anfitrión");
+        let findings = host
+            .run_legacy(EXTRA_EXPORT, &batch_a(), &ResourceLimits::default())
+            .expect("la ruta legacy ejecuta el módulo anterior");
+        assert_eq!(
+            findings,
+            vec![
+                Finding {
+                    code: "slow-operation".to_string(),
+                    operation: "alpha-slow".to_string(),
+                    duration_ms: 2500,
+                },
+                Finding {
+                    code: "failed-operation".to_string(),
+                    operation: "alpha-broken".to_string(),
+                    duration_ms: 30,
+                },
+            ]
+        );
+        let err = host
+            .run_legacy(WRONG_ANALYZE, &batch_a(), &ResourceLimits::default())
+            .expect_err("la legacy también exige la firma core de analyze");
+        assert_eq!(err.kind(), "invalid_component", "{err}");
+    }
+
+    /// BEG-069: el presupuesto de fuel abarca el ciclo completo
+    /// (instanciar + versión + alloc + analyze), no se renueva por
+    /// fase. Cada fase de SPLIT_BURN quema ~19 M y el ciclo ~38 M;
+    /// el límite de 26 M solo rechazaba si el presupuesto se renovaba.
+    #[cfg(feature = "wasm-analyzer")]
+    #[test]
+    fn fuel_budget_covers_whole_cycle_not_each_phase() {
+        let host = RuleHost::new().expect("anfitrión");
+        let mut limits = ResourceLimits::default();
+        limits.fuel = 26_000_000;
+        let err = host
+            .run(SPLIT_BURN, &batch_a(), &limits)
+            .expect_err("el ciclo completo supera el presupuesto único");
+        assert_eq!(err.kind(), "fuel_exhausted", "{err}");
+        let findings = host
+            .run(VALID, &batch_a(), &ResourceLimits::default())
+            .expect("la regla válida sigue funcionando tras el fuel");
+        assert_eq!(findings.len(), 2);
+    }
+
+    /// BEG-069: el deadline de epoch también abarca el ciclo completo,
+    /// incluida la fase de versión (antes el ticker solo corría
+    /// durante `analyze` y una versión lenta escapaba al plazo).
+    #[cfg(feature = "wasm-analyzer")]
+    #[test]
+    fn epoch_budget_covers_version_phase() {
+        let host = RuleHost::new().expect("anfitrión");
+        let mut limits = ResourceLimits::default();
+        limits.fuel = 5_000_000_000;
+        limits.epoch_ticks = 5;
+        limits.tick_interval = Duration::from_millis(1);
+        let started = Instant::now();
+        let err = host
+            .run(SLOW_VERSION, &batch_a(), &limits)
+            .expect_err("la versión lenta debe morir por el plazo único");
+        assert_eq!(err.kind(), "timeout", "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "el deadline debe interrumpir pronto: {:?}",
+            started.elapsed()
+        );
+        let findings = host
+            .run(VALID, &batch_a(), &ResourceLimits::default())
+            .expect("la regla válida sigue funcionando tras el timeout");
+        assert_eq!(findings.len(), 2);
     }
 
     #[cfg(feature = "wasm-analyzer")]
