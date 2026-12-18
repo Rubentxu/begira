@@ -41,8 +41,12 @@ fn read_frame_from<R: Read>(reader: &mut R) -> Option<String> {
 
 impl Host {
     fn spawn() -> Host {
+        Host::spawn_with_args(&["tab-host"])
+    }
+
+    fn spawn_with_args(args: &[&str]) -> Host {
         let mut child = Command::new(bin())
-            .arg("tab-host")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -186,5 +190,30 @@ fn tab_host_stdio_adverse_cases_and_reconnect() {
     assert!(reply.contains("\"granted\""), "reconnect-grant={reply}");
     let reply = host2.send(CHANGE_ROUTE);
     assert!(reply.contains("\"accepted\""), "reconnect-change={reply}");
+    assert_eq!(host2.finish(), 0);
+}
+
+/// BEG-043: el manifiesto Native Messaging apunta al binario sin
+/// subcomando y Chromium pasa el origen de la extensión como primer
+/// argumento. Esa invocación (stdin por tubería) debe servir el
+/// anfitrión, igual que `begira tab-host` a mano; sin tubería, el
+/// binario sin argumentos sigue mostrando el uso (cubierto por la
+/// guarda `is_terminal`, no ejercitable aquí sin tty).
+#[test]
+fn native_messaging_invocation_serves_tab_host() {
+    // Como lo lanza Chromium: argv[1] = origen de la extensión.
+    let mut host = Host::spawn_with_args(&["chrome-extension://cgdpfloakfnaeaceloaplmimjhlpmndk/"]);
+    let reply = host.send("{\"type\":\"status\"}");
+    assert!(reply.contains("\"sharing\":false"), "status={reply}");
+    let reply = host.send(GRANT);
+    assert!(reply.contains("\"granted\""), "grant={reply}");
+    let reply = host.send(CHANGE_ROUTE);
+    assert!(reply.contains("\"accepted\""), "change={reply}");
+    assert_eq!(host.finish(), 0);
+
+    // Sin argumento (otro lanzador NM): stdin por tubería basta.
+    let mut host2 = Host::spawn_with_args(&[]);
+    let reply = host2.send("{\"type\":\"status\"}");
+    assert!(reply.contains("\"sharing\":false"), "status2={reply}");
     assert_eq!(host2.finish(), 0);
 }
