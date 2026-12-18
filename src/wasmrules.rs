@@ -7,26 +7,40 @@
 //!   `Store` e instancia nuevos; el código de terceros no comparte
 //!   memoria con la aplicación, así que interrumpirlo no tumba la
 //!   sesión y las demás reglas continúan (AC#2).
+//! - **Identificación explícita del complemento (BEG-103)**: todo
+//!   binario entrante se clasifica ANTES de compilar con
+//!   `identify_complement` por su cabecera (`\0asm` + versión/capa):
+//!   módulo core (`01 00 00 00`) o componente WIT (`0d 00 01 00`).
+//!   El resultado viaja en `RunOutcome`/`CompilationRecord`
+//!   (tipo, huella FNV-1a, bytes, coste de compilación medido
+//!   aparte y firmas de exportación), así que el llamador puede
+//!   saber qué tipo de complemento ha aceptado el anfitrión. Un
+//!   componente WIT en el producto NO se compila como módulo core
+//!   ni se disfraza de error genérico: recibe
+//!   `unsupported_complement_kind` declarado antes de `Module::new`.
 //! - **Contrato versionado y firmado (AC#1, BEG-069)**: forma
 //!   normativa en `wit/analyzer.wit` (paquete
 //!   `begira:analyzer@0.1.0` = versión 1). Un número de versión solo
-//!   NUNCA basta para declarar compatible un módulo: la ruta tipada
-//!   (`RuleHost::run`) valida ANTES de instanciar el conjunto exacto
-//!   de exportaciones y firmas core que el WIT baja a esta ABI
-//!   (`memory`, `begira_contract_version: () -> i32`,
+//!   NUNCA basta para declarar compatible un módulo: la ruta core
+//!   exacta (`RuleHost::run`) valida ANTES de instanciar el conjunto
+//!   exacto de exportaciones y firmas core que el WIT baja a esta
+//!   ABI (`memory`, `begira_contract_version: () -> i32`,
 //!   `begira_alloc: (i32) -> i32`, `begira_analyze: (i32, i32) -> i64`).
 //!   Cualquier desviación —falta, firma distinta o exportación
-//!   fuera del contrato— se rechaza con `signature_mismatch`
+//!   fuera del conjunto— se rechaza con `signature_mismatch`
 //!   declarado sin ejecutar código del invitado. Solo con la firma
 //!   aceptada se llama `begira_contract_version`; si declara otra
 //!   versión, rechazo `incompatible_contract` sin entregar el lote.
+//!   Ojo (BEG-103): esta validación es de la ABI core, NO un enlace
+//!   ni una validación del modelo de componentes WIT; el conjunto
+//!   exacto no convierte un módulo core en componente compatible.
 //! - **Ruta legacy explícita (AC#2)**: `RuleHost::run_legacy` conserva
 //!   el camino del módulo anterior (BEG-033): instancia, handshake
 //!   de versión y recuperación de funciones tipadas core, sin
 //!   validación de conjunto exacto. Sigue exigiendo las firmas core
-//!   al recuperarlas, pero NO es la ruta tipada ni debe presentarse
-//!   como compatible WIT: para una exportación extra, por ejemplo,
-//!   la ruta tipada rechaza y la legacy ejecuta.
+//!   al recuperarlas, pero tampoco es validación WIT: para una
+//!   exportación extra, por ejemplo, la ruta core exacta rechaza y
+//!   la legacy ejecuta —en ambos casos es un módulo core.
 //! - **SUSTITUCIÓN DECLARADA**: las reglas circulan como módulos
 //!   core `wasm32-unknown-unknown` con ABI equivalente (handshake de
 //!   versión + lote en memoria + respuesta empaquetada
@@ -80,6 +94,116 @@ use wasmtime::{
 pub const CONTRACT_VERSION: i32 = 1;
 /// Vocabulario cerrado de códigos de hallazgo (AC#1).
 pub const FINDING_CODES: [&str; 2] = ["slow-operation", "failed-operation"];
+
+/// Tipo de complemento entrante, identificado por la cabecera del
+/// binario ANTES de compilar nada (BEG-103). Es la respuesta a
+/// «qué tipo de complemento ha aceptado el anfitrión»: un módulo
+/// core heredado NO es un componente WIT validado, y viceversa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComplementKind {
+    /// Módulo core `wasm32` (versión `01 00 00 00`): la ABI de las
+    /// reglas actuales (`begira_*`), rutas core exacta y legacy.
+    CoreModule,
+    /// Componente del modelo de componentes WIT (versión
+    /// `0d 00 01 00`): en el producto no se enlaza (sin feature
+    /// `component-model` de wasmtime); se ejercita en el
+    /// laboratorio `lab/103-componentes` y aquí se diagnostica.
+    WitComponent,
+}
+
+impl ComplementKind {
+    /// Nombre estable del tipo (JSON y diagnósticos).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CoreModule => "core_module",
+            Self::WitComponent => "wit_component",
+        }
+    }
+}
+
+impl fmt::Display for ComplementKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Identifica el tipo de complemento por su cabecera, sin motor ni
+/// ejecución (solo std: válido también en el perfil ligero).
+/// Binario demasiado corto, magia `\0asm` ausente o
+/// versión/capa desconocida = `InvalidComponent` declarado.
+pub fn identify_complement(bytes: &[u8]) -> Result<ComplementKind, RuleError> {
+    const MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
+    if bytes.len() < 8 {
+        return Err(RuleError::InvalidComponent {
+            reason: format!(
+                "binario demasiado corto para identificar (${} bytes; hacen falta 8 de cabecera)",
+                bytes.len()
+            ),
+        });
+    }
+    if bytes[0..4] != MAGIC {
+        return Err(RuleError::InvalidComponent {
+            reason: format!(
+                "sin cabecera wasm (magia {:?}); no se identifica como módulo core ni como componente WIT",
+                &bytes[0..4]
+            ),
+        });
+    }
+    match &bytes[4..8] {
+        [0x01, 0x00, 0x00, 0x00] => Ok(ComplementKind::CoreModule),
+        [0x0d, 0x00, 0x01, 0x00] => Ok(ComplementKind::WitComponent),
+        other => Err(RuleError::InvalidComponent {
+            reason: format!(
+                "versión/capa wasm desconocida {:02x?}; esperada core 01000000 o componente 0d000100",
+                other
+            ),
+        }),
+    }
+}
+
+/// Huella determinista del binario (FNV-1a de 64 bits, hex de 16):
+/// reproducible entre ejecuciones y perfiles —a diferencia del
+/// `DefaultHasher` con claves aleatorias— pero NO criptográfica;
+/// sirve para reconocer «el mismo complemento», nunca para
+/// autenticar su procedencia.
+pub fn complement_fingerprint(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Registro de compilación, medido APARTE de la ejecución
+/// (BEG-103): qué se compiló (tipo y huella), cuánto ocupaba,
+/// cuánto costó compilarlo y qué firmas de exportación declara.
+/// Se obtiene con `RuleHost::inspect` o viaja en `RunOutcome`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompilationRecord {
+    pub kind: ComplementKind,
+    pub fingerprint: String,
+    pub byte_len: usize,
+    /// Coste de `Module::new` (o `Component::new` en el laboratorio),
+    /// en milisegundos de reloj de pared de esta máquina. No incluye
+    /// instanciar ni ejecutar la regla.
+    pub compile_ms: u64,
+    /// Firmas de exportación tal como las declara el binario
+    /// compilado (p. ej. `begira_analyze: (i32, i32) -> i64`).
+    pub types: Vec<String>,
+}
+
+/// Resultado de una ejecución aceptada: hallazgos más la
+/// identificación del complemento que los produjo (BEG-103).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub findings: Vec<Finding>,
+    /// Tipo de complemento aceptado por el anfitrión (en el producto
+    /// siempre `core_module`: la ruta WIT no se enlaza aquí).
+    pub kind: ComplementKind,
+    /// Compilación registrada aparte de la ejecución.
+    pub compilation: CompilationRecord,
+}
 
 const MAX_OPERATION_LEN: usize = 64;
 const MAX_ENTRIES: usize = 4096;
@@ -150,6 +274,13 @@ pub enum RuleError {
     InvalidResponse { reason: String },
     InvalidBatch { reason: String },
     InvalidComponent { reason: String },
+    /// El binario es un componente WIT y esta ruta del producto solo
+    /// enlaza módulos core (BEG-103): identificado por cabecera
+    /// antes de compilar, nunca confundido con un módulo inválido.
+    UnsupportedComplementKind {
+        kind: ComplementKind,
+        route: &'static str,
+    },
     SignatureMismatch { reason: String },
     Trap { message: String },
     /// El motor no está incluido en este perfil de compilación
@@ -171,6 +302,7 @@ impl RuleError {
             Self::InvalidResponse { .. } => "invalid_response",
             Self::InvalidBatch { .. } => "invalid_batch",
             Self::InvalidComponent { .. } => "invalid_component",
+            Self::UnsupportedComplementKind { .. } => "unsupported_complement_kind",
             Self::SignatureMismatch { .. } => "signature_mismatch",
             Self::Trap { .. } => "trap",
             Self::EngineUnavailable => "engine_unavailable",
@@ -200,6 +332,12 @@ impl fmt::Display for RuleError {
             Self::InvalidResponse { reason } => write!(f, "respuesta inválida: {reason}"),
             Self::InvalidBatch { reason } => write!(f, "lote inválido: {reason}"),
             Self::InvalidComponent { reason } => write!(f, "componente inválido: {reason}"),
+            Self::UnsupportedComplementKind { kind, route } => write!(
+                f,
+                "tipo de complemento no soportado en esta ruta: {kind} en la ruta {route}; \
+                 el producto solo enlaza módulos core (sin validación WIT) y los componentes \
+                 WIT se ejercitan en el laboratorio lab/103-componentes"
+            ),
             Self::SignatureMismatch { reason } => {
                 write!(f, "firma incompatible con el contrato aceptado: {reason}")
             }
@@ -398,11 +536,34 @@ impl RuleHost {
     ) -> Result<Vec<Finding>, RuleError> {
         Err(RuleError::EngineUnavailable)
     }
+
+    pub fn run_identified(
+        &self,
+        _wasm_bytes: &[u8],
+        _batch: &FilteredBatch,
+        _limits: &ResourceLimits,
+    ) -> Result<RunOutcome, RuleError> {
+        Err(RuleError::EngineUnavailable)
+    }
+
+    pub fn run_legacy_identified(
+        &self,
+        _wasm_bytes: &[u8],
+        _batch: &FilteredBatch,
+        _limits: &ResourceLimits,
+    ) -> Result<RunOutcome, RuleError> {
+        Err(RuleError::EngineUnavailable)
+    }
+
+    pub fn inspect(&self, _wasm_bytes: &[u8]) -> Result<CompilationRecord, RuleError> {
+        Err(RuleError::EngineUnavailable)
+    }
 }
 
 /// Firma core aceptada por el anfitrión: la bajada ejecutable del
-/// contrato `wit/analyzer.wit` (BEG-069). La ruta tipada la exige
-/// exacta ANTES de instanciar; la versión numérica sola nunca basta.
+/// contrato `wit/analyzer.wit` (BEG-069). La ruta core exacta la
+/// exige exacta ANTES de instanciar; la versión numérica sola
+/// nunca basta. Esto valida la ABI core, no enlaza el WIT.
 #[cfg(feature = "wasm-analyzer")]
 fn fmt_val_types(types: &[ValType]) -> String {
     let names: Vec<String> = types.iter().map(|t| t.to_string()).collect();
@@ -530,18 +691,97 @@ impl RuleHost {
         store.set_epoch_deadline(limits.epoch_ticks);
     }
 
-    /// Ruta tipada (BEG-069): valida la firma exacta contra el
-    /// contrato aceptado antes de instanciar y ejecuta la regla con
+    /// Firmas de exportación de un módulo core ya compilado, para
+    /// el registro de compilación (BEG-103). No instancia ni ejecuta.
+    fn export_types_of(module: &Module) -> Vec<String> {
+        module
+            .exports()
+            .map(|e| match e.ty() {
+                ExternType::Func(func_ty) => {
+                    let params: Vec<ValType> = func_ty.params().collect();
+                    let results: Vec<ValType> = func_ty.results().collect();
+                    format!(
+                        "{}: {} -> {}",
+                        e.name(),
+                        fmt_val_types(&params),
+                        fmt_val_types(&results)
+                    )
+                }
+                ExternType::Memory(memory_ty) => format!(
+                    "{}: memory{}",
+                    e.name(),
+                    if memory_ty.is_64() { "64" } else { "32" }
+                ),
+                _ => format!("{}: otro", e.name()),
+            })
+            .collect()
+    }
+
+    /// Identifica el complemento y, si es un módulo core, lo compila
+    /// registrando el coste APARTE de cualquier ejecución (BEG-103).
+    /// Un componente WIT se diagnostica aquí, antes de `Module::new`,
+    /// con el nombre de la ruta que lo rechaza.
+    fn compile_core(
+        &self,
+        wasm_bytes: &[u8],
+        route: &'static str,
+    ) -> Result<(Module, CompilationRecord), RuleError> {
+        let kind = identify_complement(wasm_bytes)?;
+        if kind != ComplementKind::CoreModule {
+            return Err(RuleError::UnsupportedComplementKind { kind, route });
+        }
+        let started = std::time::Instant::now();
+        let module =
+            Module::new(&self.engine, wasm_bytes).map_err(|e| RuleError::InvalidComponent {
+                reason: format!("{e}"),
+            })?;
+        let record = CompilationRecord {
+            kind,
+            fingerprint: complement_fingerprint(wasm_bytes),
+            byte_len: wasm_bytes.len(),
+            compile_ms: started.elapsed().as_millis() as u64,
+            types: Self::export_types_of(&module),
+        };
+        Ok((module, record))
+    }
+
+    /// Inspecciona sin ejecutar (BEG-103): identifica el tipo de
+    /// complemento y compila el módulo core registrando huella,
+    /// tipos y coste de compilación, sin instanciar ni entregar
+    /// lote alguno. Es el camino para saber qué aceptaría el
+    /// anfitrión antes de ejecutar regla alguna.
+    pub fn inspect(&self, wasm_bytes: &[u8]) -> Result<CompilationRecord, RuleError> {
+        self.compile_core(wasm_bytes, "inspect (solo módulos core)")
+            .map(|(_, record)| record)
+    }
+
+    /// Ruta core exacta (BEG-069): valida la firma exacta contra el
+    /// conjunto aceptado antes de instanciar y ejecuta la regla con
     /// un único presupuesto para todo el ciclo. Devuelve solo
-    /// hallazgos tipados validados, o el error declarado de la regla
-    /// (el anfitrión y la sesión continúan tras el error).
+    /// hallazgos validados, o el error declarado de la regla (el
+    /// anfitrión y la sesión continúan tras el error). Esto NO es
+    /// validación WIT de componentes (BEG-103): el complemento
+    /// aceptado es siempre un módulo core, y así se declara en
+    /// `run_identified`.
     pub fn run(
         &self,
         wasm_bytes: &[u8],
         batch: &FilteredBatch,
         limits: &ResourceLimits,
     ) -> Result<Vec<Finding>, RuleError> {
-        self.run_inner(wasm_bytes, batch, limits, true)
+        self.run_identified(wasm_bytes, batch, limits)
+            .map(|outcome| outcome.findings)
+    }
+
+    /// Como `run`, pero el resultado identifica el complemento:
+    /// tipo aceptado y compilación registrada aparte (BEG-103).
+    pub fn run_identified(
+        &self,
+        wasm_bytes: &[u8],
+        batch: &FilteredBatch,
+        limits: &ResourceLimits,
+    ) -> Result<RunOutcome, RuleError> {
+        self.run_inner(wasm_bytes, batch, limits, true, "run (core exacta)")
     }
 
     /// Ruta legacy explícita para el módulo anterior (BEG-033): el
@@ -549,14 +789,31 @@ impl RuleHost {
     /// previa del conjunto exacto de exportaciones y firmas; la
     /// compatibilidad se decide al instanciar, con el handshake de
     /// versión y la recuperación de funciones tipadas core. Esta
-    /// ruta no declara compatibilidad WIT tipada.
+    /// ruta tampoco declara validación WIT: acepta módulos core.
     pub fn run_legacy(
         &self,
         wasm_bytes: &[u8],
         batch: &FilteredBatch,
         limits: &ResourceLimits,
     ) -> Result<Vec<Finding>, RuleError> {
-        self.run_inner(wasm_bytes, batch, limits, false)
+        self.run_legacy_identified(wasm_bytes, batch, limits)
+            .map(|outcome| outcome.findings)
+    }
+
+    /// Como `run_legacy`, pero identificando el complemento.
+    pub fn run_legacy_identified(
+        &self,
+        wasm_bytes: &[u8],
+        batch: &FilteredBatch,
+        limits: &ResourceLimits,
+    ) -> Result<RunOutcome, RuleError> {
+        self.run_inner(
+            wasm_bytes,
+            batch,
+            limits,
+            false,
+            "run_legacy (core heredada)",
+        )
     }
 
     fn run_inner(
@@ -564,8 +821,16 @@ impl RuleHost {
         wasm_bytes: &[u8],
         batch: &FilteredBatch,
         limits: &ResourceLimits,
-        typed: bool,
-    ) -> Result<Vec<Finding>, RuleError> {
+        core_exact: bool,
+        route: &'static str,
+    ) -> Result<RunOutcome, RuleError> {
+        // BEG-103: primero se sabe qué tipo de complemento es; un
+        // componente WIT se diagnostica aquí y jamás llega a
+        // `Module::new` disfrazado de módulo core inválido.
+        let kind = identify_complement(wasm_bytes)?;
+        if kind != ComplementKind::CoreModule {
+            return Err(RuleError::UnsupportedComplementKind { kind, route });
+        }
         if batch.wire().len() > limits.max_batch_bytes {
             return Err(RuleError::InvalidBatch {
                 reason: format!(
@@ -575,10 +840,7 @@ impl RuleHost {
                 ),
             });
         }
-        let module =
-            Module::new(&self.engine, wasm_bytes).map_err(|e| RuleError::InvalidComponent {
-                reason: format!("{e}"),
-            })?;
+        let (module, compilation) = self.compile_core(wasm_bytes, route)?;
         // AC#3: superficie vacía. Cualquier import declarado (red,
         // archivos o actuación) se deniega ANTES de
         // instanciar; nunca enlazamos WASI ni host functions.
@@ -589,10 +851,11 @@ impl RuleHost {
         if !imports.is_empty() {
             return Err(RuleError::ImportDenied { imports });
         }
-        // BEG-069, ruta tipada: la firma exacta se exige ANTES de
-        // instanciar; ningún código del invitado corre si difiere.
+        // BEG-069, ruta core exacta: la firma exacta se exige ANTES
+        // de instanciar; ningún código del invitado corre si difiere.
         // La ruta legacy conserva el orden anterior a propósito.
-        if typed {
+        // Ninguna de las dos es validación WIT de componentes.
+        if core_exact {
             validate_contract_signature(&module)?;
         }
 
@@ -675,7 +938,12 @@ impl RuleHost {
             .map_err(|_| RuleError::InvalidResponse {
                 reason: "puntero de respuesta fuera de la memoria".to_string(),
             })?;
-        parse_findings(&buf, limits)
+        let findings = parse_findings(&buf, limits)?;
+        Ok(RunOutcome {
+            findings,
+            kind,
+            compilation,
+        })
     }
 }
 
@@ -741,6 +1009,13 @@ mod tests {
     const EXTRA_EXPORT: &[u8] = include_bytes!("../tests/fixtures/wasm/extra-export.wasm");
     const SLOW_VERSION: &[u8] = include_bytes!("../tests/fixtures/wasm/slow-version.wasm");
     const SPLIT_BURN: &[u8] = include_bytes!("../tests/fixtures/wasm/split-burn.wasm");
+    /// Componentes WIT reales del laboratorio 103 (mundo
+    /// `begira:analyzer`, misma versión declarada, registros
+    /// `operation-sample` distintos); ver `lab/103-componentes`.
+    const COMPONENT_COMPATIBLE: &[u8] =
+        include_bytes!("../tests/fixtures/wasm/component-compatible.wasm");
+    const COMPONENT_INCOMPATIBLE: &[u8] =
+        include_bytes!("../tests/fixtures/wasm/component-incompatible.wasm");
 
     fn entry(operation: &str, duration_ms: u64, failed: bool) -> BatchEntry {
         BatchEntry {
@@ -1089,6 +1364,125 @@ mod tests {
             .run(VALID, &empty, &ResourceLimits::default())
             .expect("lote vacío ejecuta");
         assert!(findings.is_empty());
+    }
+
+    /// BEG-103: la identificación por cabecera distingue el módulo
+    /// core heredado del componente WIT sin motor (también vale en
+    /// el perfil ligero) y la huella es la acordada (FNV-1a).
+    #[test]
+    fn identify_distinguishes_core_module_from_wit_component() {
+        assert_eq!(
+            identify_complement(VALID).expect("fixture core"),
+            ComplementKind::CoreModule
+        );
+        assert_eq!(
+            identify_complement(COMPONENT_COMPATIBLE).expect("fixture componente"),
+            ComplementKind::WitComponent
+        );
+        assert_eq!(
+            identify_complement(COMPONENT_INCOMPATIBLE).expect("fixture componente"),
+            ComplementKind::WitComponent
+        );
+        assert_eq!(complement_fingerprint(VALID), "d161a23b4012d612");
+        assert_eq!(
+            complement_fingerprint(COMPONENT_COMPATIBLE),
+            "45f4d3f774c58e6a"
+        );
+        for bad in [&b""[..], b"\0asm", b"no wasm here at all"] {
+            let err = identify_complement(bad).expect_err("cabecera inválida");
+            assert_eq!(err.kind(), "invalid_component", "{err}");
+        }
+        let mut unknown = VALID[..8].to_vec();
+        unknown[4] = 0x02;
+        let err = identify_complement(&unknown).expect_err("versión desconocida");
+        assert_eq!(err.kind(), "invalid_component", "{err}");
+    }
+
+    /// BEG-103: un componente WIT no se disfraza de módulo core
+    /// inválido en ninguna ruta del producto: se identifica y se
+    /// diagnostica como tal antes de compilar o ejecutar nada.
+    #[cfg(feature = "wasm-analyzer")]
+    #[test]
+    fn wit_component_is_diagnosed_by_kind_not_run_as_core() {
+        let host = RuleHost::new().expect("anfitrión");
+        for bytes in [COMPONENT_COMPATIBLE, COMPONENT_INCOMPATIBLE] {
+            let err = host
+                .inspect(bytes)
+                .expect_err("inspect no enlaza componentes en el producto");
+            assert_eq!(err.kind(), "unsupported_complement_kind", "{err}");
+            match err {
+                RuleError::UnsupportedComplementKind { kind, route } => {
+                    assert_eq!(kind, ComplementKind::WitComponent);
+                    assert!(route.contains("core"), "{route}");
+                }
+                other => panic!("error inesperado: {other}"),
+            }
+            let err = host
+                .run(bytes, &batch_a(), &ResourceLimits::default())
+                .expect_err("run no ejecuta componentes como módulos core");
+            assert_eq!(err.kind(), "unsupported_complement_kind", "{err}");
+            let err = host
+                .run_legacy(bytes, &batch_a(), &ResourceLimits::default())
+                .expect_err("run_legacy tampoco ejecuta componentes");
+            assert_eq!(err.kind(), "unsupported_complement_kind", "{err}");
+        }
+        // El anfitrión sigue sirviendo módulos core tras el diagnóstico.
+        let findings = host
+            .run(VALID, &batch_a(), &ResourceLimits::default())
+            .expect("la regla core sigue funcionando");
+        assert_eq!(findings.len(), 2);
+    }
+
+    /// BEG-103: lo aceptado se declara —tipo, huella y compilación
+    /// registrada aparte— en la ruta exacta y en la legacy (ambas
+    /// core, ninguna validación WIT), y `inspect` compila sin
+    /// ejecutar ninguna regla.
+    #[cfg(feature = "wasm-analyzer")]
+    #[test]
+    fn accepted_core_complement_reports_kind_fingerprint_and_compilation() {
+        let host = RuleHost::new().expect("anfitrión");
+        let limits = ResourceLimits::default();
+        let outcome = host
+            .run_identified(VALID, &batch_a(), &limits)
+            .expect("regla core válida ejecuta");
+        assert_eq!(outcome.kind, ComplementKind::CoreModule);
+        assert_eq!(outcome.kind.as_str(), "core_module");
+        assert_eq!(outcome.findings.len(), 2);
+        assert_eq!(outcome.compilation.kind, ComplementKind::CoreModule);
+        assert_eq!(
+            outcome.compilation.fingerprint,
+            complement_fingerprint(VALID)
+        );
+        assert_eq!(outcome.compilation.byte_len, VALID.len());
+        assert!(
+            outcome
+                .compilation
+                .types
+                .iter()
+                .any(|t| t == "begira_analyze: (i32, i32) -> (i64)"),
+            "tipos registrados: {:?}",
+            outcome.compilation.types
+        );
+        assert!(
+            outcome
+                .compilation
+                .types
+                .iter()
+                .any(|t| t == "memory: memory32"),
+            "tipos registrados: {:?}",
+            outcome.compilation.types
+        );
+
+        let legacy = host
+            .run_legacy_identified(EXTRA_EXPORT, &batch_a(), &limits)
+            .expect("la legacy ejecuta el módulo anterior");
+        assert_eq!(legacy.kind, ComplementKind::CoreModule);
+        assert_eq!(legacy.compilation.fingerprint, "2d8779f02c1f2676");
+
+        let inspected = host.inspect(VALID).expect("inspección core");
+        assert_eq!(inspected.kind, ComplementKind::CoreModule);
+        assert_eq!(inspected.fingerprint, outcome.compilation.fingerprint);
+        assert_eq!(inspected.types, outcome.compilation.types);
     }
 
     /// Perfil ligero (BEG-068): sin la feature no hay motor y la

@@ -4396,8 +4396,9 @@ fn cmd_wasm_rules(args: &[String]) -> i32 {
         Ok(host) => host,
         Err(e) => return report_error(e.kind(), &e.to_string()),
     };
-    match host.run(&wasm_bytes, &batch, &limits) {
-        Ok(findings) => {
+    match host.run_identified(&wasm_bytes, &batch, &limits) {
+        Ok(outcome) => {
+            let findings = outcome.findings;
             let rendered: Vec<String> = findings
                 .iter()
                 .map(|f| {
@@ -4410,9 +4411,12 @@ fn cmd_wasm_rules(args: &[String]) -> i32 {
                 })
                 .collect();
             println!(
-                "{{\"state\":\"ok\",\"session\":{},\"contract_version\":{},\"findings\":[{}]}}",
+                "{{\"state\":\"ok\",\"session\":{},\"contract_version\":{},\"complement_kind\":{},\"fingerprint\":{},\"compile_ms\":{},\"findings\":[{}]}}",
                 evidence::json_string(&session),
                 wasmrules::CONTRACT_VERSION,
+                evidence::json_string(outcome.kind.as_str()),
+                evidence::json_string(&outcome.compilation.fingerprint),
+                outcome.compilation.compile_ms,
                 rendered.join(",")
             );
             0

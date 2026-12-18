@@ -1,0 +1,22 @@
+[package]
+name = "begira-lab-103-componentes"
+version = "0.1.0"
+edition = "2021"
+description = "BEG-103: laboratorio aislado que enlaza el mundo begira:analyzer con dos componentes reales (misma versión, registros distintos) y contrasta sus tipos antes de ejecutar. NO es dependencia del producto Begira."
+license = "MIT"
+
+# Laboratorio deliberadamente fuera del crate principal (mismo
+# patrón que lab/038-wrpc): el producto fija wasmtime 46.0.3 sin la
+# feature component-model; su crate
+# `wasmtime-internal-component-macro` 46.0.3 no está en la caché
+# local sin red, así que el enlace de componentes se ejercita aquí
+# con wasmtime 48.0.11 (presente en caché). Esta diferencia de
+# versión es un límite declarado, no un detalle oculto: ver
+# INFORME.md. La identificación y la ruta core del producto sí se
+# prueban contra la versión fijada 46.0.3 en la suite principal.
+[dependencies]
+wasmtime = { version = "=48.0.11", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "wat", "anyhow"] }
+wat = "=1.264.0"
+
+[profile.release]
+opt-level = 2
