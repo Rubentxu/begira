@@ -189,7 +189,7 @@ use crate::findings::{
     assemble_finding, build_preview, fragments_json, parse_fragment_list, summarize_marks,
     valid_revision_format, FindingError, FindingStore, BUILD,
 };
-use crate::guide::{percent_decode, Guide, ScreenFreshness};
+use crate::guide::{percent_decode, Guide, ScreenFreshness, ScreenStamp};
 use crate::notice::{EventKind, NoticeConfig, NoticeEvent, NoticeStore};
 use crate::otlp::{explain_snapshot, DomainLinkView, TraceStore, MAX_BODY_BYTES};
 use crate::protocol::{
@@ -1939,6 +1939,19 @@ impl Inner {
         }
     }
 
+    /// Líneas y sello de generación de la misma instantánea
+    /// (BEG-087): la guía liga su marca a la generación para no
+    /// acreditar lo restaurado tras un cambio de pantalla.
+    fn guide_lines_stamp(&self) -> (Vec<String>, ScreenStamp) {
+        match &self.screen {
+            Some(screen) => {
+                let snap = screen.lock().unwrap().snapshot();
+                (snap.lines.clone(), ScreenStamp::from_snapshot(&snap))
+            }
+            None => (Vec::new(), ScreenStamp::ZERO),
+        }
+    }
+
     /// Avisos nuevos desde el cursor de la guía (BEG-003). El cursor
     /// es propio y nunca supera la cabeza; si aun así el registro
     /// respondiera `cursor_ahead`, se reinicia a la cabeza declarada
@@ -1969,9 +1982,9 @@ impl Inner {
         // BEG-048: la marca del primer paso se fija con la pantalla
         // y la cabeza de avisos de este instante; el texto que ya
         // estaba en pantalla no resuelve la primera orden.
-        let prime_lines = self.guide_lines();
+        let (prime_lines, prime_stamp) = self.guide_lines_stamp();
         let prime_cursor = self.notice.as_ref().map(|s| s.head()).unwrap_or(0);
-        machine.prime(&prime_lines, prime_cursor);
+        machine.prime_at(&prime_lines, prime_cursor, prime_stamp);
         {
             let mut slot = self.guide.lock().unwrap();
             if let Some(existing) = slot.as_ref() {
@@ -1997,7 +2010,7 @@ impl Inner {
             return Err(GuideError::NotStarted);
         };
         let (events, next_cursor) = self.guide_events(guide.cursor());
-        let lines = self.guide_lines();
+        let (lines, stamp) = self.guide_lines_stamp();
         // BEG-047 reutilizado, sin duplicar: si la entrega aún no
         // se aplicó, la guía no avanza sobre esa vista.
         let (up_to_date, pending_apply, ..) = self.continuity_view(None);
@@ -2006,7 +2019,7 @@ impl Inner {
             pending_apply,
         };
         Ok(guide
-            .evaluate_fresh(&lines, &events, next_cursor, freshness)
+            .evaluate_at(&lines, &events, next_cursor, freshness, stamp)
             .to_json())
     }
 

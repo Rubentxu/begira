@@ -98,6 +98,13 @@ pub struct Snapshot {
     /// RIS procesadas desde el nacimiento (BEG-081): cada una es
     /// una frontera íntegra sobre la que acreditar resincronización.
     pub resyncs: u64,
+    /// Cambios de pantalla (principal↔alternativa) efectivos desde
+    /// el nacimiento (BEG-087): al salir de la alternativa la
+    /// principal restaurada es la misma rejilla de antes, pero la
+    /// época de pantalla es otra; quien acredita evidencia (la
+    /// guía) liga su marca a este contador para no contar lo
+    /// restaurado como prueba nueva.
+    pub switches: u64,
     pub cols: usize,
     pub rows: usize,
     pub cursor: CursorPos,
@@ -165,6 +172,8 @@ pub struct Screen {
     invalidate_pending: bool,
     /// RIS procesadas (BEG-081); ver [`Snapshot::resyncs`].
     resyncs: u64,
+    /// Cambios de pantalla efectivos (BEG-087); ver [`Snapshot::switches`].
+    switches: u64,
     last_printed: Option<(usize, usize)>,
     last_char: Option<char>,
 }
@@ -210,6 +219,7 @@ impl Screen {
             dirty: vec![false; rows],
             invalidate_pending: true,
             resyncs: 0,
+            switches: 0,
             last_printed: None,
             last_char: None,
         }
@@ -726,6 +736,7 @@ impl Screen {
                 self.alt_return = self.save_cursor();
             }
             self.alt_active = true;
+            self.switches += 1;
             if mode != 47 {
                 self.alt_grid = blank_grid(self.cols, self.rows);
             }
@@ -738,6 +749,7 @@ impl Screen {
                 self.pause_reason = None;
             }
             self.alt_active = false;
+            self.switches += 1;
             self.touch_all();
             self.invalidate_pending = true;
             self.last_printed = None;
@@ -1037,6 +1049,7 @@ impl Screen {
         Snapshot {
             gen: self.gen,
             resyncs: self.resyncs,
+            switches: self.switches,
             cols: self.cols,
             rows: self.rows,
             cursor: self.cursor(),
@@ -1417,6 +1430,23 @@ mod tests {
         let g2 = s.gen();
         s.feed_str("\u{1B}[?1049h");
         assert!(matches!(s.diff(g2), Diff::Snapshot(_)), "alt invalida");
+    }
+
+    #[test]
+    fn switches_cuenta_solo_cambios_efectivos() {
+        // BEG-087: entrar y salir de la alternativa cuenta una vez
+        // cada cambio efectivo; repetir entrar estando ya dentro
+        // es un no-op sin nuevo cambio de época.
+        let mut s = Screen::new(20, 4);
+        assert_eq!(s.snapshot().switches, 0);
+        s.feed_str("\u{1B}[?1049h");
+        assert_eq!(s.snapshot().switches, 1);
+        s.feed_str("\u{1B}[?1049h");
+        assert_eq!(s.snapshot().switches, 1, "ya en la alternativa: no-op");
+        s.feed_str("\u{1B}[?1049l");
+        assert_eq!(s.snapshot().switches, 2);
+        s.feed_str("\u{1B}[?1049l");
+        assert_eq!(s.snapshot().switches, 2, "ya en la principal: no-op");
     }
 
     #[test]

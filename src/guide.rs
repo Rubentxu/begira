@@ -91,9 +91,26 @@
 //! equivalente posterior que acredita la condición y cierra sin
 //! error sí resuelve. Cada evaluación avanza **como máximo un
 //! paso**, y el avance queda registrado en el historial en orden.
+//!
+//! **Generación, último comando válido y restauración (BEG-087).**
+//! La marca del paso liga también la generación de la pantalla
+//! ([`ScreenStamp`]: generación, cambios de pantalla alternativa,
+//! resincronizaciones y pantalla activa). Si entre la marca y la
+//! evaluación hubo un cambio de época —entrar en una TUI o volver
+//! de ella restaurando la principal—, las líneas restauradas se
+//! toman como marca nueva, nunca como evidencia del paso: solo
+//! acredita lo producido en la época vigente tras la marca.
+//! Además, un marcador de contradicción posterior a la línea que
+//! acredita, sin un cierre cierto de éxito posterior que lo
+//! resuelva (p. ej. el error de un segundo comando sin marca OSC
+//! `133;D`), bloquea el avance aunque la condición tenga una
+//! aparición fresca anterior: «`Cargo.toml` y luego un error» no
+//! resuelve el paso; solo una resolución acreditada —evidencia
+//! nueva tras el error o un cierre `133;D` con código 0 posterior—
+//! lo hace. Releer sin eventos conserva veredicto, paso y cursor.
 
 use crate::notice::{Certainty, EventKind, NoticeEvent, Origin};
-use crate::screen::quoted;
+use crate::screen::{quoted, Snapshot as ScreenSnapshot};
 
 /// Recorrido de referencia de esta entrega.
 pub const JOURNEY_LOCATE_PROJECT: &str = "locate-project";
@@ -356,14 +373,57 @@ impl ScreenFreshness {
     };
 }
 
+/// Generación de la pantalla en un instante (BEG-087): la
+/// generación visible, los cambios de pantalla alternativa y las
+/// resincronizaciones acumulados, y si la alternativa está
+/// activa. La época de pantalla es `(switches, resyncs, alt)`:
+/// si cambia entre la marca del paso y una evaluación, las
+/// líneas visibles son de otra época (p. ej. la principal
+/// restaurada al salir de una TUI) y no cuentan como evidencia
+/// producida tras la orden del paso.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenStamp {
+    pub gen: u64,
+    pub switches: u64,
+    pub resyncs: u64,
+    pub alt: bool,
+}
+
+impl ScreenStamp {
+    /// Sello sin pantalla conocida (sin PTY): época por defecto.
+    pub const ZERO: ScreenStamp = ScreenStamp {
+        gen: 0,
+        switches: 0,
+        resyncs: 0,
+        alt: false,
+    };
+
+    /// Sello tomado de una instantánea de pantalla (BEG-002).
+    pub fn from_snapshot(snap: &ScreenSnapshot) -> ScreenStamp {
+        ScreenStamp {
+            gen: snap.gen,
+            switches: snap.switches,
+            resyncs: snap.resyncs,
+            alt: snap.alt,
+        }
+    }
+
+    fn same_epoch(&self, other: &ScreenStamp) -> bool {
+        self.switches == other.switches && self.resyncs == other.resyncs && self.alt == other.alt
+    }
+}
+
 /// Marca de inicio de un paso (BEG-048): cuántas líneas acreditaban
 /// la condición y cuántas declaraban su contradicción al empezar.
 /// Solo un recuento mayor en una evaluación posterior cuenta como
-/// evidencia producida tras la orden del paso.
+/// evidencia producida tras la orden del paso. Desde BEG-087 la
+/// marca liga además el sello de generación de ese instante
+/// (`None` en las llamadas históricas sin pantalla sellada).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StepBaseline {
     condition: usize,
     contradiction: usize,
+    stamp: Option<ScreenStamp>,
 }
 
 /// La máquina de pasos local. Vive en el supervisor (lo guarda
@@ -387,6 +447,11 @@ pub struct Guide {
     /// error (`Some(!=0)`). Un cierre posterior con código 0 lo
     /// limpia; un indicio sin código no lo toca.
     last_finish_failed: bool,
+    /// Un error del paso quedó sin resolución acreditada (BEG-087):
+    /// un cierre cierto con código 0 posterior lo resuelve
+    /// (`resolved_after_error`); un indicio o un nuevo fallo, no.
+    unresolved_error: bool,
+    resolved_after_error: bool,
     /// Marca de inicio del paso actual (BEG-048). `None` solo hasta
     /// fijarla [`Guide::prime`] o la primera evaluación activa.
     step_baseline: Option<StepBaseline>,
@@ -488,6 +553,8 @@ impl Guide {
             open_command: None,
             finished_on_current: false,
             last_finish_failed: false,
+            unresolved_error: false,
+            resolved_after_error: false,
             step_baseline: None,
             full_baseline_after_resume: false,
             last_notice: None,
@@ -549,9 +616,23 @@ impl Guide {
                     }
                     self.finished_on_current = true;
                     match ev.code {
-                        Some(c) if c != 0 => self.last_finish_failed = true,
-                        Some(_) => self.last_finish_failed = false,
-                        None => {}
+                        Some(c) if c != 0 => {
+                            self.last_finish_failed = true;
+                            self.resolved_after_error = false;
+                        }
+                        Some(_) => {
+                            // BEG-087: un cierre cierto con éxito
+                            // tras un fallo acreditado (o tras un
+                            // error bloqueado en pantalla) es la
+                            // resolución acreditada del error.
+                            if self.last_finish_failed || self.unresolved_error {
+                                self.resolved_after_error = true;
+                            }
+                            self.last_finish_failed = false;
+                        }
+                        // Sin código (indicio o `133;D` sin código)
+                        // no hay resolución acreditada nueva.
+                        None => self.resolved_after_error = false,
                     }
                 }
                 // Indicio sin cierre (BEG-086): el ciclo cierto
@@ -570,13 +651,25 @@ impl Guide {
     /// cuenta evidencia nueva: lo que ya estaba en pantalla y los
     /// avisos anteriores a la guía quedan fuera por construcción.
     pub fn prime(&mut self, lines: &[String], cursor: u64) {
+        self.prime_inner(lines, cursor, None);
+    }
+
+    /// Como [`Guide::prime`], ligando la marca a la generación de
+    /// la pantalla de ese instante (BEG-087; lo usa `serve`).
+    pub fn prime_at(&mut self, lines: &[String], cursor: u64, stamp: ScreenStamp) {
+        self.prime_inner(lines, cursor, Some(stamp));
+    }
+
+    fn prime_inner(&mut self, lines: &[String], cursor: u64, stamp: Option<ScreenStamp>) {
         if let Some(step) = self.current_step().cloned() {
             let trimmed: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
-            self.step_baseline = Some(baseline_for(&step, &trimmed));
+            self.step_baseline = Some(baseline_for(&step, &trimmed, stamp));
         }
         self.cursor = cursor;
         self.finished_on_current = false;
         self.last_finish_failed = false;
+        self.unresolved_error = false;
+        self.resolved_after_error = false;
         self.full_baseline_after_resume = false;
     }
 
@@ -607,6 +700,32 @@ impl Guide {
         next_cursor: u64,
         freshness: ScreenFreshness,
     ) -> GuideView {
+        self.evaluate_inner(lines, events, next_cursor, freshness, None)
+    }
+
+    /// Como [`Guide::evaluate_fresh`], ligando la evidencia a la
+    /// generación de la pantalla evaluada (BEG-087; lo usa
+    /// `serve`): si la época de pantalla cambió desde la marca
+    /// del paso, lo restaurado no cuenta como prueba nueva.
+    pub fn evaluate_at(
+        &mut self,
+        lines: &[String],
+        events: &[NoticeEvent],
+        next_cursor: u64,
+        freshness: ScreenFreshness,
+        stamp: ScreenStamp,
+    ) -> GuideView {
+        self.evaluate_inner(lines, events, next_cursor, freshness, Some(stamp))
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        lines: &[String],
+        events: &[NoticeEvent],
+        next_cursor: u64,
+        freshness: ScreenFreshness,
+        stamp: Option<ScreenStamp>,
+    ) -> GuideView {
         self.consume(events, next_cursor);
         let mut advanced_from: Option<&'static str> = None;
         let (verdict, reason) = match self.status {
@@ -623,12 +742,42 @@ impl Guide {
                 // vista activa fija la marca: lo que ya estaba en
                 // pantalla no cuenta como evidencia del paso.
                 if self.step_baseline.is_none() {
-                    self.step_baseline = Some(baseline_for(&step, &trimmed));
+                    self.step_baseline = Some(baseline_for(&step, &trimmed, stamp));
+                }
+                // BEG-087: si la época de pantalla cambió desde la
+                // marca (una TUI entró/salió, un RIS), las líneas
+                // visibles son restauradas o de otra época: se
+                // toman como marca nueva y nunca como evidencia
+                // del paso. Los fines consumidos en esta lectura
+                // no se atribuyen a la época vigente.
+                if let (Some(base_stamp), Some(now)) = (
+                    self.step_baseline.expect("marca fijada arriba").stamp,
+                    stamp,
+                ) {
+                    if now.gen < base_stamp.gen || !now.same_epoch(&base_stamp) {
+                        self.step_baseline = Some(baseline_for(&step, &trimmed, stamp));
+                        self.finished_on_current = false;
+                        self.last_finish_failed = false;
+                        self.unresolved_error = false;
+                        self.resolved_after_error = false;
+                    }
                 }
                 let base = self.step_baseline.expect("marca del paso fijada arriba");
                 let fresh_condition = condition_count(&step.condition, &trimmed) > base.condition;
                 let fresh_marker = contradiction_count(&step, &trimmed) > base.contradiction;
                 let marker_reason = contradiction(&step, &trimmed);
+                // BEG-087: el marcador posterior a la aparición que
+                // acredita es un error posterior a la evidencia; sin
+                // resolución acreditada bloquea el avance (AC2).
+                let marker_after_condition = fresh_condition
+                    && fresh_marker
+                    && matches!(
+                        (
+                            last_line_index(&step.condition, &trimmed),
+                            last_contradicting_index(&step, &trimmed)
+                        ),
+                        (Some(c), Some(m)) if m > c
+                    );
                 if self.open_command.is_some() {
                     // Un ciclo cierto sigue abierto: el comando aún
                     // no terminó. Ni éxito ni fracaso todavía; un
@@ -646,7 +795,10 @@ impl Guide {
                             "snapshot_required"
                         },
                     )
-                } else if fresh_condition && !self.last_finish_failed {
+                } else if fresh_condition
+                    && !self.last_finish_failed
+                    && !(marker_after_condition && !self.resolved_after_error)
+                {
                     // Evidencia nueva tras la orden (propuesta literal
                     // o acción equivalente: la máquina no distingue
                     // lo tecleado, solo el resultado en pantalla) y
@@ -661,6 +813,8 @@ impl Guide {
                     self.current += 1;
                     self.finished_on_current = false;
                     self.last_finish_failed = false;
+                    self.unresolved_error = false;
+                    self.resolved_after_error = false;
                     self.hints_on_current = 0;
                     // BEG-075: la marca del paso siguiente cubre la
                     // pantalla hasta la aparición que acreditó este
@@ -672,14 +826,15 @@ impl Guide {
                     // vuelve a la pantalla completa (BEG-048).
                     if self.full_baseline_after_resume {
                         self.full_baseline_after_resume = false;
-                        self.step_baseline =
-                            self.current_step().map(|next| baseline_for(next, &trimmed));
+                        self.step_baseline = self
+                            .current_step()
+                            .map(|next| baseline_for(next, &trimmed, stamp));
                     } else {
                         let prefix =
                             accrediting_prefix_len(&step.condition, &trimmed, base.condition);
                         self.step_baseline = self
                             .current_step()
-                            .map(|next| baseline_for(next, &trimmed[..prefix]));
+                            .map(|next| baseline_for(next, &trimmed[..prefix], stamp));
                     }
                     if self.current >= self.steps.len() {
                         self.status = GuideStatus::Completed;
@@ -687,9 +842,17 @@ impl Guide {
                     } else {
                         ("satisfied", "condition_met")
                     }
+                } else if fresh_condition && marker_after_condition && !self.resolved_after_error {
+                    // BEG-087 AC2: la condición tiene aparición
+                    // fresca, pero un error posterior la contradice
+                    // sin resolución acreditada; el paso no avanza
+                    // hasta acreditar la resolución.
+                    self.unresolved_error = true;
+                    ("not_satisfied", marker_reason.unwrap_or("command_failed"))
                 } else if fresh_condition && self.last_finish_failed {
                     // Hay línea nueva, pero el último cierre del paso
                     // fue un error: lo nuevo manda el no-avance.
+                    self.unresolved_error = true;
                     let reason = if fresh_marker {
                         marker_reason.unwrap_or("command_failed")
                     } else {
@@ -746,6 +909,8 @@ impl Guide {
             self.status = GuideStatus::Active;
             self.finished_on_current = false;
             self.last_finish_failed = false;
+            self.unresolved_error = false;
+            self.resolved_after_error = false;
             self.full_baseline_after_resume = true;
         }
         true
@@ -856,11 +1021,30 @@ fn accrediting_prefix_len(condition: &Condition, lines: &[&str], baseline: usize
     lines.len()
 }
 
-fn baseline_for(step: &StepDef, lines: &[&str]) -> StepBaseline {
+fn baseline_for(step: &StepDef, lines: &[&str], stamp: Option<ScreenStamp>) -> StepBaseline {
     StepBaseline {
         condition: condition_count(&step.condition, lines),
         contradiction: contradiction_count(step, lines),
+        stamp,
     }
+}
+
+/// ¿Acredita esta línea la condición del paso?
+fn line_matches(condition: &Condition, line: &str) -> bool {
+    match condition {
+        Condition::ScreenLineEquals(text) => line == text.as_str(),
+        Condition::ScreenLineStartsWith(prefix) => line.starts_with(prefix.as_str()),
+    }
+}
+
+/// Índice de la última línea que acredita la condición.
+fn last_line_index(condition: &Condition, lines: &[&str]) -> Option<usize> {
+    lines.iter().rposition(|l| line_matches(condition, l))
+}
+
+/// Índice de la última línea que declara la contradicción.
+fn last_contradicting_index(step: &StepDef, lines: &[&str]) -> Option<usize> {
+    lines.iter().rposition(|l| line_contradicts(step, l))
 }
 
 /// Motivo de contradicción si la pantalla la declara, o `None`.
@@ -967,6 +1151,19 @@ mod tests {
             kind: EventKind::CommandFinished,
             command_id,
             started_seq: None,
+            certainty: Certainty::Indication,
+            origin: Origin::Silence,
+            code: None,
+            silence_ms: Some(5_000),
+        }
+    }
+
+    fn waiting(seq: u64, command_id: u64) -> NoticeEvent {
+        NoticeEvent {
+            seq,
+            kind: EventKind::CommandWaiting,
+            command_id,
+            started_seq: Some(seq - 1),
             certainty: Certainty::Indication,
             origin: Origin::Silence,
             code: None,
@@ -1413,6 +1610,198 @@ mod tests {
         assert!(v.history.is_empty());
         let v = g.evaluate(&lines(&[PROJ]), &[], 0);
         assert_eq!(v.advanced_from, Some("confirm-folder"), "{v:?}");
+    }
+
+    #[test]
+    fn success_line_followed_by_error_without_osc_does_not_advance() {
+        // BEG-087 AC2: `Cargo.toml` acreditado por un comando y un
+        // error posterior sin cierre OSC (`133;D`) acreditado dejan
+        // el paso sin avanzar; una resolución posterior acreditada
+        // (línea nueva tras el error y cierre con éxito) sí avanza.
+        let mut g = guide();
+        let _ = g.evaluate(&lines(&[PROJ]), &[], 0);
+        let err_line = "ls: cannot access 'Cargo.toml': No such file or directory";
+        let screen = lines(&[PROJ, "Cargo.toml", err_line]);
+        let v = g.evaluate(
+            &screen,
+            &[
+                started(1, 1),
+                finished(2, 1, Some(0)),
+                started(3, 2),
+                indication(4, 2),
+            ],
+            4,
+        );
+        assert_eq!(v.step_id, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.advanced_from, None, "{v:?}");
+        assert_eq!(
+            v.history.len(),
+            1,
+            "el error posterior no se acreditó: {v:?}"
+        );
+        // Resolución acreditada: línea nueva posterior al error y
+        // cierre cierto con código 0.
+        let screen = lines(&[PROJ, "Cargo.toml", err_line, "Cargo.toml"]);
+        let v = g.evaluate(&screen, &[started(5, 3), finished(6, 3, Some(0))], 6);
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-toolchain"));
+    }
+
+    #[test]
+    fn error_then_success_order_advances() {
+        // BEG-087 (orden invertido): el error precede a la línea que
+        // acredita y el último cierre cierto es de éxito; el paso
+        // avanza una sola vez.
+        let mut g = guide();
+        let _ = g.evaluate(&lines(&[PROJ]), &[], 0);
+        let err_line = "ls: cannot access 'Cargo.toml': No such file or directory";
+        let v = g.evaluate(
+            &lines(&[PROJ, err_line, "Cargo.toml"]),
+            &[
+                started(1, 1),
+                finished(2, 1, Some(2)),
+                started(3, 2),
+                finished(4, 2, Some(0)),
+            ],
+            4,
+        );
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.history.len(), 2);
+    }
+
+    #[test]
+    fn reread_without_events_preserves_result() {
+        // BEG-087 AC3: dos lecturas seguidas sin eventos conservan
+        // paso, veredicto, historial y cursor de avisos.
+        let mut g = guide();
+        let v = g.evaluate(&lines(&[PROJ]), &[], 0);
+        assert_eq!(v.advanced_from, Some("confirm-folder"), "{v:?}");
+        for _ in 0..2 {
+            let v = g.evaluate(&lines(&[PROJ]), &[], 0);
+            assert_eq!(v.step_id, Some("confirm-manifest"), "{v:?}");
+            assert_eq!(v.verdict, "pending", "{v:?}");
+            assert_eq!(v.verdict_reason, "awaiting_command", "{v:?}");
+            assert_eq!(v.history.len(), 1);
+            assert_eq!(g.cursor(), 0);
+        }
+    }
+
+    #[test]
+    fn waiting_without_osc_keeps_step_pending() {
+        // BEG-087 AC2 (variante BEG-086): el error llega con un
+        // `command_waiting` sin cierre OSC; el ciclo cierto sigue
+        // abierto y el paso queda pendiente, sin avanzar.
+        let mut g = guide();
+        let _ = g.evaluate(&lines(&[PROJ]), &[], 0);
+        let err_line = "ls: cannot access 'Cargo.toml': No such file or directory";
+        let v = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml", err_line]),
+            &[
+                started(1, 1),
+                finished(2, 1, Some(0)),
+                started(3, 2),
+                waiting(4, 2),
+            ],
+            4,
+        );
+        assert_eq!(v.verdict, "pending", "{v:?}");
+        assert_eq!(v.verdict_reason, "command_running", "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-manifest"));
+        assert_eq!(v.history.len(), 1);
+    }
+
+    #[test]
+    fn accredited_success_finish_resolves_unosc_error_same_screen() {
+        // BEG-087 AC2: tras el bloqueo por error posterior sin OSC,
+        // un cierre cierto con código 0 posterior resuelve el paso
+        // con la misma pantalla (como el fallo OSC de BEG-048).
+        let mut g = guide();
+        let _ = g.evaluate(&lines(&[PROJ]), &[], 0);
+        let err_line = "ls: cannot access 'Cargo.toml': No such file or directory";
+        let screen = lines(&[PROJ, "Cargo.toml", err_line]);
+        let v = g.evaluate(
+            &screen,
+            &[started(1, 1), finished(2, 1, Some(0)), indication(3, 2)],
+            3,
+        );
+        assert_eq!(v.step_id, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.history.len(), 1);
+        let v = g.evaluate(&screen, &[started(4, 3), finished(5, 3, Some(0))], 5);
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-toolchain"));
+    }
+
+    #[test]
+    fn restored_main_screen_does_not_accredit_current_step() {
+        // BEG-087 AC1/AC3: la marca del paso queda ligada a la
+        // generación de la pantalla. Volver de una TUI restaura la
+        // principal anterior, pero eso no es prueba nueva; solo la
+        // evidencia producida en la época vigente tras la marca
+        // acredita el paso.
+        use crate::screen::Screen;
+        let mut screen = Screen::new(40, 6);
+        screen.feed_str(&format!("{PROJ}\r\n"));
+        let mut g = Guide::new(JOURNEY_LOCATE_PROJECT, Some(PROJ.to_string())).unwrap();
+        let snap = screen.snapshot();
+        g.prime_at(&snap.lines, 0, ScreenStamp::from_snapshot(&snap));
+        // `pwd` fresco acredita la carpeta en la época inicial.
+        screen.feed_str(&format!("{PROJ}\r\n"));
+        let snap = screen.snapshot();
+        let v = g.evaluate_at(
+            &snap.lines,
+            &[],
+            0,
+            ScreenFreshness::TRUSTED,
+            ScreenStamp::from_snapshot(&snap),
+        );
+        assert_eq!(v.advanced_from, Some("confirm-folder"), "{v:?}");
+        // `ls` en la principal deja `Cargo.toml`, pero nadie lo
+        // consulta antes de abrir la TUI.
+        screen.feed_str("Cargo.toml\r\n");
+        screen.feed_str("\u{1B}[?1049h");
+        let snap = screen.snapshot();
+        assert!(snap.alt, "la TUI ocupa la alternativa");
+        let v = g.evaluate_at(
+            &snap.lines,
+            &[],
+            0,
+            ScreenFreshness::TRUSTED,
+            ScreenStamp::from_snapshot(&snap),
+        );
+        assert_eq!(v.step_id, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.history.len(), 1);
+        // Al salir, la principal restaurada trae la línea anterior:
+        // no cuenta como prueba nueva del paso.
+        screen.feed_str("\u{1B}[?1049l");
+        let snap = screen.snapshot();
+        assert!(!snap.alt, "vuelta a la principal");
+        assert!(
+            snap.lines.iter().any(|l| l == "Cargo.toml"),
+            "la restaurada conserva la línea: {:?}",
+            snap.lines
+        );
+        let v = g.evaluate_at(
+            &snap.lines,
+            &[],
+            0,
+            ScreenFreshness::TRUSTED,
+            ScreenStamp::from_snapshot(&snap),
+        );
+        assert_eq!(v.advanced_from, None, "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.history.len(), 1);
+        // Evidencia nueva en la época vigente sí acredita.
+        screen.feed_str("Cargo.toml\r\n");
+        let snap = screen.snapshot();
+        let v = g.evaluate_at(
+            &snap.lines,
+            &[],
+            0,
+            ScreenFreshness::TRUSTED,
+            ScreenStamp::from_snapshot(&snap),
+        );
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-toolchain"));
     }
 
     #[test]
