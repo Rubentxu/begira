@@ -55,7 +55,7 @@ operaciones), **EXPLÍCITA** (disco, un fichero por acto del usuario).
 | `uat.rs` `UatRun.receipts` | 1 por `(generation, seq)` despachado en el recorrido, deduplicado | Sin cota por justificación, ver nota |
 | `atspi.rs` adaptador/anunciador | sello y último anuncio como `Option<String>` con reemplazo | `dropped_other_app`, `dropped_no_coverage` |
 | `serve.rs` `Shared`/`Continuity`/`InputArbiter` | escalares y `Option` | INTRÍNSECA |
-| `process.rs` `ProcessWatch` | escalares (identidad y línea base) | INTRÍNSECA |
+| `process.rs` `ProcessWatch` | escalares y dos rutas acotadas por el kernel (identidad capturada una vez y línea base) | INTRÍNSECA |
 | `pipelinek.rs` `Tracker.console_cursors` (+lectura) | ≤ operaciones distintas del único recorrido explicado | INTRÍNSECA al artefacto: el log de una ejecución es finito y la instantánea se sobrescribe por run |
 | `findings.rs` `FindingStore` | en memoria solo el directorio; disco: 1 fichero por hallazgo | EXPLÍCITA: cada fichero nace de un guardado del usuario y hay API de borrado |
 | `clipping.rs` `AbiBuffers` | marca de agua ≤ 1 MiB entrada/salida (`ABI_MAX_*_BYTES`, BEG-102) | ACOTADA (BEG-102, no repetido aquí) |

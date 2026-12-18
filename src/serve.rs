@@ -116,7 +116,9 @@
 //!
 //! La observación del proceso hijo (BEG-028, `process.rs`) vive
 //! también aquí: al lanzar al hijo se captura su identidad
-//! `(pid, arranque, ámbito cgroup)` y `GET /process` la revalida
+//! `(pid, generación/arranque, ámbito cgroup, uid, cwd, exe)`
+//! —los tres últimos, solo del hijo consentido y solo en esa
+//! captura (BEG-120)— y `GET /process` la revalida
 //! bajo demanda, declarando salida o reutilización del PID sin
 //! seguir al ocupante nuevo, junto a la presión PSI de su grupo
 //! (nunca atribuida a la orden). Sin permisos o sin PSI degrada
@@ -2732,8 +2734,9 @@ pub fn run(
                 }
             }
         });
-        // Identidad del hijo (BEG-028) antes de que el hilo de
-        // espera pueda reaparlo: `(pid, arranque, ámbito)`.
+        // Identidad del hijo (BEG-028/BEG-120) antes de que el
+        // hilo de espera pueda reaparlo: `(pid, arranque,
+        // ámbito, uid, cwd, exe)`.
         let child_pid = handle.pid();
         *inner.process.lock().unwrap() =
             Some(crate::process::ProcessWatch::system(child_pid as u32));

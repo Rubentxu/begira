@@ -14,6 +14,29 @@
 //! cambiado de ámbito (`scope_changed` declarado; la presión se
 //! lee entonces del ámbito actual, donde la instancia está).
 //!
+//! Identidad unificada (BEG-120): esa tupla se amplía con la
+//! **generación** de la instancia —el propio arranque, que
+//! distingue incarnaciones del mismo PID: un reinicio estrena
+//! generación y nunca se mezcla con la anterior— y con los
+//! atributos resueltos solo del hijo consentido en la captura:
+//! UID real (`/proc/<pid>/status`), `cwd` y `exe` (enlaces de
+//! `/proc/<pid>/`). Todo campo no legible en la captura queda
+//! `None` y se exporta como desconocido declarado (`null` en
+//! JSON), jamás inventado ni deducido del ocupante posterior:
+//! la captura se hace una sola vez, al lanzar, y `observe`
+//! nunca relee esos atributos del PID —si el PID fue
+//! reutilizado, lo capturado sigue describiendo a la instancia
+//! observada, no al ocupante nuevo—. [`ObservedIdentity`]
+//! compone además la ventana consentida (el sello exacto de
+//! `atspi` o el documento de la concesión, como textos ya
+//! validados por quien concede) con esta identidad de proceso,
+//! y su veredicto de relación solo afirma «misma identidad» con
+//! aplicación, ventana, PID y generación conocidos e iguales;
+//! cualquier campo desconocido degrada a `unverifiable`
+//! nombrando el campo. La memoria es acotada: un conjunto fijo
+//! de escalares y dos rutas (acotadas por el kernel), sin
+//! histórico ni acumulación por observación.
+//!
 //! Ámbito de observación: solo el hijo que el propio supervisor
 //! de esta sesión lanzó. No se escanea `/proc` ni se inspecciona
 //! ningún proceso ajeno: el pid observado lo fija `serve` al
@@ -52,9 +75,12 @@
 //! legible se conserva el estado básico de la sesión
 //! (`running`/`finished` con su resultado) y la presión o la
 //! instancia se declaran no disponibles con su motivo cerrado.
-//! En ningún caso se leen `cmdline`, `environ`, `cwd` ni `exe`
-//! de proceso alguno (ni siquiera del propio hijo más allá del
-//! pid, el arranque y el ámbito que la sesión ya conoce).
+//! Cada atributo de identidad es una fuente independiente: el
+//! que falte queda desconocido declarado sin descartar a los
+//! demás ni a la instancia. En ningún caso se leen `cmdline`
+//! ni `environ` de proceso alguno; `cwd`, `exe` y UID solo se
+//! resuelven del pid que esta sesión lanzó, en el instante de
+//! la captura, dentro de ese alcance consentido.
 //!
 //! Adaptador sin privilegios: solo lecturas permitidas a nuestro
 //! usuario (`/proc` propio + PSI legible). Si algo exigiera
@@ -64,6 +90,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::atspi::AppSeal;
 use crate::protocol::{Outcome, SessionState};
 
 /// Raíz `/proc` del sistema (producción).
@@ -72,15 +99,174 @@ pub const PROC_ROOT: &str = "/proc";
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 /// Identidad capturada de la instancia observada al lanzarla:
-/// `(pid, arranque, ámbito)`. `start_ticks`/`scope` son `None`
-/// cuando no pudieron leerse en el instante de la captura (p.
-/// ej. un hijo que terminó al instante); la observación lo
-/// degrada declarando `unknown` en vez de inventar una identidad.
+/// `(pid, arranque, ámbito)` más los atributos BEG-120 (`uid`,
+/// `cwd`, `exe`) resueltos solo de este pid en ese instante.
+/// Cada campo salvo `pid` es `None` cuando no pudo leerse en
+/// la captura (p. ej. un hijo que terminó al instante o sin
+/// permiso): desconocido declarado, nunca inventado; la
+/// observación degrada la instancia a `unknown` en vez de
+/// inventar una identidad cuando falta el arranque. Los
+/// atributos se capturan una sola vez: si el PID se reutiliza,
+/// describen a la instancia observada, jamás al ocupante nuevo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub pid: u32,
     pub start_ticks: Option<u64>,
     pub scope: Option<String>,
+    /// UID real en la captura (`Uid:` de `/proc/<pid>/status`).
+    pub uid: Option<u32>,
+    /// Directorio de trabajo en la captura (`/proc/<pid>/cwd`).
+    pub cwd: Option<PathBuf>,
+    /// Ejecutable en la captura (`/proc/<pid>/exe`).
+    pub exe: Option<PathBuf>,
+}
+
+impl ProcessIdentity {
+    /// Generación de la instancia (BEG-120): el tiempo de
+    /// arranque distingue incarnaciones del mismo PID —un
+    /// reinicio, con el mismo o con otro PID, estrena
+    /// generación y nunca se mezcla con la anterior—. Sin
+    /// arranque capturado la generación es desconocida (`None`),
+    /// jamás deducida.
+    pub fn generation(&self) -> Option<u64> {
+        self.start_ticks
+    }
+
+    /// ¿Es la misma incarnación que `other`? Solo afirmable con
+    /// el mismo PID y el mismo arranque, ambos conocidos: con
+    /// algún arranque desconocido no se afirma ni se niega.
+    pub fn same_incarnation(&self, other: &ProcessIdentity) -> bool {
+        self.pid == other.pid && self.start_ticks.is_some() && self.start_ticks == other.start_ticks
+    }
+}
+
+/// Veredicto de relación entre dos identidades observadas
+/// (BEG-120): «misma» solo con aplicación, ventana, PID y
+/// generación conocidos e iguales; la diferencia acreditada
+/// nombra el eje que difiere y la incógnita degrada a
+/// `Unverifiable` nombrando el campo desconocido. Nunca se
+/// mezcla una identidad con otra por parecido parcial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityRelation {
+    /// Mismos aplicación, ventana, PID y generación conocidos.
+    Same,
+    /// La aplicación difiere (ambas conocidas).
+    DifferentApp,
+    /// La ventana difiere (ambas conocidas).
+    DifferentWindow,
+    /// El PID difiere, o la generación difiere con el mismo PID
+    /// (proceso reiniciado o PID reutilizado).
+    DifferentProcess,
+    /// Falta el campo nombrado en alguna de las dos: no se
+    /// puede afirmar ni la igualdad ni la diferencia por él.
+    Unverifiable(&'static str),
+}
+
+/// Identidad unificada de la aplicación observada (BEG-120):
+/// la ventana consentida —aplicación y ventana/documento, ya
+/// validadas por quien concede (el sello exacto de `atspi`, la
+/// concesión de `tabhost`)— compuesta con la identidad de
+/// proceso capturada. `app_name`/`window_id` son `None` cuando
+/// no hay ventana consentida verificada: sin identidad de
+/// ventana no se finge cobertura. UID, `cwd` y `exe` viajan
+/// como atributos declarados de la instancia; los ejes que
+/// discriminan entre identidades son aplicación, ventana, PID
+/// y generación (el `cwd` puede cambiar en una misma instancia
+/// y no discrimina).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedIdentity {
+    pub app_name: Option<String>,
+    pub window_id: Option<String>,
+    pub process: ProcessIdentity,
+}
+
+impl ObservedIdentity {
+    /// Compone desde el sello exacto de la ventana elegida. Un
+    /// sello incompleto (sin aplicación o sin ventana) deja
+    /// ambos campos desconocidos: no hay ventana consentida
+    /// que declarar.
+    pub fn from_seal(seal: &AppSeal, process: ProcessIdentity) -> Self {
+        if seal.is_valid() {
+            Self {
+                app_name: Some(seal.app_name.clone()),
+                window_id: Some(seal.window_id.clone()),
+                process,
+            }
+        } else {
+            Self {
+                app_name: None,
+                window_id: None,
+                process,
+            }
+        }
+    }
+
+    /// Compone desde textos ya validados por quien concede la
+    /// ventana (p. ej. el `documentId` de una concesión de
+    /// `tabhost`): este módulo no revalida el alcance, solo
+    /// declara lo que recibe; `None` es desconocido declarado.
+    pub fn new(
+        app_name: Option<String>,
+        window_id: Option<String>,
+        process: ProcessIdentity,
+    ) -> Self {
+        Self {
+            app_name,
+            window_id,
+            process,
+        }
+    }
+
+    /// Generación de la instancia de proceso (ver
+    /// [`ProcessIdentity::generation`]).
+    pub fn generation(&self) -> Option<u64> {
+        self.process.generation()
+    }
+
+    /// Relación con `other` por ejes, en orden aplicación →
+    /// ventana → proceso: el primer eje que difiere con datos
+    /// conocidos decide; un eje desconocido en alguna de las
+    /// dos degrada a `Unverifiable(campo)` sin afirmar nada
+    /// sobre los ejes posteriores.
+    pub fn relation(&self, other: &ObservedIdentity) -> IdentityRelation {
+        match (&self.app_name, &other.app_name) {
+            (Some(a), Some(b)) if a != b => return IdentityRelation::DifferentApp,
+            (Some(_), Some(_)) => {}
+            _ => return IdentityRelation::Unverifiable("app_name"),
+        }
+        match (&self.window_id, &other.window_id) {
+            (Some(a), Some(b)) if a != b => return IdentityRelation::DifferentWindow,
+            (Some(_), Some(_)) => {}
+            _ => return IdentityRelation::Unverifiable("window_id"),
+        }
+        if self.process.pid != other.process.pid {
+            return IdentityRelation::DifferentProcess;
+        }
+        match (self.process.generation(), other.process.generation()) {
+            (Some(a), Some(b)) if a != b => IdentityRelation::DifferentProcess,
+            (Some(_), Some(_)) => IdentityRelation::Same,
+            _ => IdentityRelation::Unverifiable("generation"),
+        }
+    }
+
+    /// JSON aditivo de la identidad unificada: cada campo
+    /// desconocido va como `null` declarado, nunca omitido ni
+    /// inventado. Una ruta no representable en UTF-8 se declara
+    /// desconocida en vez de transcribirse con pérdida.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        out.push_str(&opt_str_json("app_name", self.app_name.as_deref()));
+        out.push_str(&opt_str_json("window_id", self.window_id.as_deref()));
+        out.push_str(&format!(",\"pid\":{}", self.process.pid));
+        out.push_str(&opt_u64_json("generation", self.generation()));
+        out.push_str(&opt_u64_json("start_ticks", self.process.start_ticks));
+        out.push_str(&opt_str_json("scope", self.process.scope.as_deref()));
+        out.push_str(&opt_u64_json("uid", self.process.uid.map(u64::from)));
+        out.push_str(&opt_path_json("cwd", self.process.cwd.as_deref()));
+        out.push_str(&opt_path_json("exe", self.process.exe.as_deref()));
+        out.push('}');
+        out
+    }
 }
 
 /// Cómo terminó la instancia observada respecto a la capturada.
@@ -226,17 +412,25 @@ pub struct ProcessWatch {
 
 impl ProcessWatch {
     /// Captura la identidad del `pid` recién lanzado leyendo el
-    /// sistema real. Nunca lee cmdline/environ/rutas.
+    /// sistema real. Nunca lee cmdline/environ; `cwd`, `exe` y
+    /// UID solo de este pid consentido, solo aquí (BEG-120).
     pub fn system(pid: u32) -> Self {
         Self::with_roots(Path::new(PROC_ROOT), Path::new(CGROUP_ROOT), pid)
     }
 
     /// Como [`ProcessWatch::system`] con raíces inyectables.
+    /// La captura es única, en el lanzamiento: `observe` jamás
+    /// relee UID/`cwd`/`exe`, así un PID reutilizado nunca
+    /// mezcla los atributos del ocupante nuevo con los de la
+    /// instancia observada.
     pub fn with_roots(proc_root: &Path, cgroup_root: &Path, pid: u32) -> Self {
         let identity = ProcessIdentity {
             pid,
             start_ticks: read_start_ticks(proc_root, pid).ok(),
             scope: read_scope(proc_root, pid),
+            uid: read_uid(proc_root, pid),
+            cwd: read_link_path(proc_root, pid, "cwd"),
+            exe: read_link_path(proc_root, pid, "exe"),
         };
         Self {
             proc_root: proc_root.to_path_buf(),
@@ -438,6 +632,34 @@ fn read_scope(proc_root: &Path, pid: u32) -> Option<String> {
     parse_cgroup_scope(&content)
 }
 
+/// Lee el UID real de `/proc/<pid>/status` (primer campo de
+/// la línea `Uid:`). `None` si el fichero no se puede leer o
+/// la línea no interpreta: desconocido declarado (BEG-120).
+/// Solo se invoca en la captura del pid consentido.
+fn read_uid(proc_root: &Path, pid: u32) -> Option<u32> {
+    let content = std::fs::read_to_string(proc_root.join(pid.to_string()).join("status")).ok()?;
+    parse_status_uid(&content)
+}
+
+fn parse_status_uid(content: &str) -> Option<u32> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Lee el enlace `cwd`/`exe` de `/proc/<pid>/`. `None` si no
+/// se puede leer (sin permiso, proceso desaparecido): el
+/// atributo queda desconocido declarado, jamás deducido de
+/// otro proceso. Solo se invoca en la captura (BEG-120). En
+/// procfs real, un ejecutable borrado en ejecución llega con
+/// el sufijo ` (deleted)` del kernel y se declara tal cual.
+fn read_link_path(proc_root: &Path, pid: u32, name: &str) -> Option<PathBuf> {
+    std::fs::read_link(proc_root.join(pid.to_string()).join(name)).ok()
+}
+
 fn parse_cgroup_scope(content: &str) -> Option<String> {
     for line in content.lines() {
         if let Some(path) = line.strip_prefix("0::") {
@@ -521,18 +743,26 @@ impl Observation {
     /// JSON aditivo de `GET /process`: primero el estado básico
     /// de la sesión (el mismo de `/status`, siempre presente) y
     /// después la instancia observada y la presión del grupo.
-    /// Ningún campo lleva argv, entorno ni rutas ajenas.
+    /// Ningún campo lleva argv ni entorno; `cwd`/`exe`/`uid`
+    /// (BEG-120) son solo los capturados del hijo consentido y
+    /// figuran como `null` cuando no pudieron leerse.
     pub fn to_json(&self, state: SessionState) -> String {
         let mut out = String::from("{");
         out.push_str(&state_fields(state));
         out.push_str(",\"process\":{");
         out.push_str(&format!("\"pid\":{}", self.identity.pid));
         out.push_str(&opt_u64_json("start_ticks", self.identity.start_ticks));
+        // BEG-120: generación (= arranque) y atributos de la
+        // captura; desconocido declarado como `null`.
+        out.push_str(&opt_u64_json("generation", self.identity.generation()));
         out.push_str(&opt_str_json("scope", self.identity.scope.as_deref()));
         out.push_str(&opt_str_json(
             "current_scope",
             self.current_scope.as_deref(),
         ));
+        out.push_str(&opt_u64_json("uid", self.identity.uid.map(u64::from)));
+        out.push_str(&opt_path_json("cwd", self.identity.cwd.as_deref()));
+        out.push_str(&opt_path_json("exe", self.identity.exe.as_deref()));
         out.push_str(&format!(",\"scope_changed\":{}", self.scope_changed));
         out.push_str(&format!(
             ",\"instance\":\"{}\",\"detail\":\"{}\",\"pid_reused\":{}",
@@ -633,6 +863,16 @@ fn opt_str_json(key: &str, value: Option<&str>) -> String {
     }
 }
 
+/// Ruta como cadena JSON, o `null` si no hay ruta o no es
+/// UTF-8 válido: lo no representable sin pérdida se declara
+/// desconocido, nunca transcrito con pérdida (BEG-120).
+fn opt_path_json(key: &str, value: Option<&Path>) -> String {
+    match value.and_then(|p| p.to_str()) {
+        Some(v) => format!(",\"{key}\":\"{}\"", escape_json(v)),
+        None => format!(",\"{key}\":null"),
+    }
+}
+
 fn line_json(line: &PsiLine) -> String {
     format!(
         "{{\"avg10\":{},\"avg60\":{},\"avg300\":{},\"total_us\":{}}}",
@@ -713,6 +953,36 @@ mod tests {
         let dir = proc_root.join(pid.to_string());
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("cgroup"), format!("0::{scope}\n")).unwrap();
+    }
+
+    fn write_status(proc_root: &Path, pid: u32, uid: u32) {
+        let dir = proc_root.join(pid.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("status"),
+            format!("Name:\tsleep\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn link_in(proc_root: &Path, pid: u32, name: &str, target: &str) {
+        let dir = proc_root.join(pid.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join(name);
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+    }
+
+    fn identidad(pid: u32, start: Option<u64>) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            start_ticks: start,
+            scope: Some(SCOPE_A.to_string()),
+            uid: Some(1000),
+            cwd: Some(PathBuf::from("/work/app-a")),
+            exe: Some(PathBuf::from("/usr/bin/app-a")),
+        }
     }
 
     fn write_pressure(cg_root: &Path, scope: &str, totals: (u64, u64, u64)) {
@@ -859,6 +1129,9 @@ mod tests {
         let json = obs.to_json(SessionState::Running);
         assert!(json.contains("\"state\":\"running\""), "{json}");
         assert!(json.contains("\"start_ticks\":null"), "{json}");
+        // BEG-120: sin arranque capturado la generación también
+        // queda desconocida declarada, nunca deducida.
+        assert!(json.contains("\"generation\":null"), "{json}");
     }
 
     #[test]
@@ -1133,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn never_reads_cmdline_environ_or_paths() {
+    fn never_reads_cmdline_or_environ() {
         let (proc_root, cg_root) = fake_roots("no-leak");
         write_stat(&proc_root, 4242, 777);
         write_scope(&proc_root, 4242, SCOPE_A);
@@ -1148,6 +1421,10 @@ mod tests {
         assert!(!json.contains("ENV_SENTINEL_PROC"), "{json}");
         assert!(!json.contains("secreto"), "{json}");
         assert!(!json.contains("/bin/sh"), "{json}");
+        // BEG-120: sin enlaces en la captura, cwd/exe quedan
+        // desconocidos (jamás se toman de cmdline).
+        assert!(json.contains("\"cwd\":null"), "{json}");
+        assert!(json.contains("\"exe\":null"), "{json}");
     }
 
     #[test]
@@ -1375,5 +1652,173 @@ mod tests {
         assert!(json.contains("\"code\":3"), "{json}");
         assert!(json.contains("\"process\":null"), "{json}");
         assert!(json.contains("\"available\":false"), "{json}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captura_resuelve_uid_cwd_exe_y_generacion() {
+        // BEG-120: la captura del hijo consentido resuelve UID,
+        // cwd y exe de su entrada en procfs, y la generación es
+        // el arranque de esa incarnación.
+        let (proc_root, cg_root) = fake_roots("beg120-captura");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_status(&proc_root, 4242, 1000);
+        link_in(&proc_root, 4242, "cwd", "/work/app-a");
+        link_in(&proc_root, 4242, "exe", "/usr/bin/app-a");
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let id = watch.identity();
+        assert_eq!(id.uid, Some(1000));
+        assert_eq!(id.cwd.as_deref(), Some(Path::new("/work/app-a")));
+        assert_eq!(id.exe.as_deref(), Some(Path::new("/usr/bin/app-a")));
+        assert_eq!(id.generation(), Some(777));
+        assert!(id.same_incarnation(&identidad(4242, Some(777))));
+        assert!(!id.same_incarnation(&identidad(4242, Some(888))));
+        let json = watch.observe().to_json(SessionState::Running);
+        assert!(json.contains("\"generation\":777"), "{json}");
+        assert!(json.contains("\"uid\":1000"), "{json}");
+        assert!(json.contains("\"cwd\":\"/work/app-a\""), "{json}");
+        assert!(json.contains("\"exe\":\"/usr/bin/app-a\""), "{json}");
+    }
+
+    #[test]
+    fn campos_inaccesibles_quedan_desconocidos() {
+        // BEG-120 AC2: sin status ni enlaces en la captura, UID,
+        // cwd y exe quedan desconocidos declarados (null), sin
+        // descartar arranque/generación ni estado básico.
+        let (proc_root, cg_root) = fake_roots("beg120-desconocido");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let id = watch.identity();
+        assert_eq!(id.uid, None);
+        assert_eq!(id.cwd, None);
+        assert_eq!(id.exe, None);
+        assert_eq!(id.generation(), Some(777));
+        // El parser de UID degrada sin inventar ante basura.
+        assert_eq!(parse_status_uid("Name:\tsleep\n"), None);
+        assert_eq!(parse_status_uid("Uid:\tabc\t1000\n"), None);
+        assert_eq!(
+            parse_status_uid("Uid:\t1000\t0\t0\t0\n"),
+            Some(1000),
+            "manda el UID real (primer campo)"
+        );
+        let json = watch.observe().to_json(SessionState::Running);
+        assert!(json.contains("\"uid\":null"), "{json}");
+        assert!(json.contains("\"cwd\":null"), "{json}");
+        assert!(json.contains("\"exe\":null"), "{json}");
+        assert!(json.contains("\"generation\":777"), "{json}");
+        assert!(json.contains("\"instance\":\"alive\""), "{json}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reemplazo_no_adopta_uid_cwd_exe_del_ocupante() {
+        // BEG-120 AC1 (proceso): si el PID se reutiliza, la
+        // identidad declarada sigue siendo la capturada de la
+        // instancia observada; los atributos del ocupante nuevo
+        // jamás se mezclan ni se siguen.
+        let (proc_root, cg_root) = fake_roots("beg120-reemplazo");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_status(&proc_root, 4242, 1000);
+        link_in(&proc_root, 4242, "cwd", "/work/app-a");
+        link_in(&proc_root, 4242, "exe", "/usr/bin/app-a");
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        // El proceso muere y el kernel reasigna el pid a otro
+        // proceso de root, en otro grupo y otro ejecutable.
+        write_stat(&proc_root, 4242, 888);
+        write_scope(&proc_root, 4242, SCOPE_B);
+        write_status(&proc_root, 4242, 0);
+        link_in(&proc_root, 4242, "cwd", "/root");
+        link_in(&proc_root, 4242, "exe", "/usr/bin/OCUPANTE-NUEVO");
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Replaced);
+        assert!(obs.pid_reused);
+        assert_eq!(obs.identity.uid, Some(1000));
+        assert_eq!(obs.identity.cwd.as_deref(), Some(Path::new("/work/app-a")));
+        assert_eq!(
+            obs.identity.exe.as_deref(),
+            Some(Path::new("/usr/bin/app-a"))
+        );
+        assert_eq!(obs.identity.generation(), Some(777));
+        let json = obs.to_json(SessionState::Finished(Outcome::Success));
+        assert!(json.contains("\"exe\":\"/usr/bin/app-a\""), "{json}");
+        assert!(json.contains("\"generation\":777"), "{json}");
+        assert!(!json.contains("OCUPANTE-NUEVO"), "{json}");
+        assert!(!json.contains("\"uid\":0"), "{json}");
+    }
+
+    #[test]
+    fn dos_aplicaciones_y_reinicio_no_se_mezclan() {
+        // BEG-120 AC1+AC3: dos aplicaciones observadas a la vez
+        // y un proceso reiniciado (mismo PID, otro arranque)
+        // jamás se confunden entre sí; el cambio de ventana
+        // tampoco; y lo desconocido degrada sin afirmar.
+        let sello_a = AppSeal::new("ensayo-gtk", "ventana-1");
+        let a = ObservedIdentity::from_seal(&sello_a, identidad(4242, Some(777)));
+        // Otra aplicación, otro proceso: el eje aplicación decide.
+        let b = ObservedIdentity::from_seal(
+            &AppSeal::new("otra-app", "ventana-9"),
+            identidad(5151, Some(888)),
+        );
+        assert_eq!(a.relation(&b), IdentityRelation::DifferentApp);
+        assert_eq!(b.relation(&a), IdentityRelation::DifferentApp);
+        // Misma aplicación y proceso, otra ventana: no se mezcla.
+        let otra_ventana = ObservedIdentity::from_seal(
+            &AppSeal::new("ensayo-gtk", "ventana-2"),
+            identidad(4242, Some(777)),
+        );
+        assert_eq!(a.relation(&otra_ventana), IdentityRelation::DifferentWindow);
+        // Proceso reiniciado: mismo PID y ventana, otro
+        // arranque = otra generación = otro proceso.
+        let reiniciado = ObservedIdentity::from_seal(&sello_a, identidad(4242, Some(999)));
+        assert_eq!(a.generation(), Some(777));
+        assert_eq!(reiniciado.generation(), Some(999));
+        assert_eq!(a.relation(&reiniciado), IdentityRelation::DifferentProcess);
+        // Copia fiel de la misma identidad: misma.
+        let copia = ObservedIdentity::from_seal(&sello_a, identidad(4242, Some(777)));
+        assert_eq!(a.relation(&copia), IdentityRelation::Same);
+        // Sin generación capturada no se afirma la igualdad.
+        // (Vía `new`: la composición desde textos ya validados
+        // por quien concede la ventana, p. ej. un documento de
+        // `tabhost`.)
+        let sin_gen = ObservedIdentity::new(
+            Some("ensayo-gtk".to_string()),
+            Some("ventana-1".to_string()),
+            identidad(4242, None),
+        );
+        assert_eq!(
+            a.relation(&sin_gen),
+            IdentityRelation::Unverifiable("generation")
+        );
+        // Sello incompleto: sin ventana consentida verificada,
+        // aplicación y ventana quedan desconocidas declaradas.
+        let sin_sello = ObservedIdentity::from_seal(
+            &AppSeal::new("ensayo-gtk", ""),
+            identidad(4242, Some(777)),
+        );
+        assert_eq!(sin_sello.app_name, None);
+        assert_eq!(sin_sello.window_id, None);
+        assert_eq!(
+            a.relation(&sin_sello),
+            IdentityRelation::Unverifiable("app_name")
+        );
+        let json = sin_sello.to_json();
+        assert!(json.contains("\"app_name\":null"), "{json}");
+        assert!(json.contains("\"window_id\":null"), "{json}");
+        assert!(json.contains("\"generation\":777"), "{json}");
+        // Y la identidad completa se declara con todos sus campos.
+        let json = a.to_json();
+        assert!(json.contains("\"app_name\":\"ensayo-gtk\""), "{json}");
+        assert!(json.contains("\"window_id\":\"ventana-1\""), "{json}");
+        assert!(json.contains("\"pid\":4242"), "{json}");
+        assert!(json.contains("\"generation\":777"), "{json}");
+        assert!(json.contains("\"uid\":1000"), "{json}");
+        assert!(json.contains("\"cwd\":\"/work/app-a\""), "{json}");
+        assert!(json.contains("\"exe\":\"/usr/bin/app-a\""), "{json}");
     }
 }

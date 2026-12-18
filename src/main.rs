@@ -135,9 +135,9 @@ fn main() {
         Some("status") => cmd_client(&args[1..], "GET", "/status"),
         Some("wait") => cmd_client_wait(&args[1..]),
         Some("revoke") => cmd_client(&args[1..], "DELETE", "/revoke"),
-        // BEG-028: proceso observado e instancia (pid, arranque,
-        // ámbito) con la presión PSI de su grupo, degradando
-        // por campo sin permisos o sin PSI.
+        // BEG-028/BEG-120: proceso observado e instancia (pid,
+        // generación, ámbito, uid, cwd, exe) con la presión PSI
+        // de su grupo, degradando por campo sin permisos o sin PSI.
         Some("process") => cmd_client(&args[1..], "GET", "/process"),
         // BEG-031: resumen local de presión (espera del origen,
         // evaluación, herramientas y modelo separados, pérdidas
@@ -273,11 +273,11 @@ fn print_help() {
          \x20                                 sigue ejecutándose (sin --pty; con --pty el\n\
          \x20                                 hijo puede recibir SIGHUP al quedarse sin PTY).\n\
          begira process --socket RUTA     CONSULTA (observador): proceso observado\n\
-         \x20                                 (BEG-028): instancia del hijo\n\
-         \x20                                 (pid, arranque, ámbito cgroup), veredicto\n\
-         \x20                                 (alive/finished/replaced/unknown; si el PID\n\
-         \x20                                 se reutiliza se declara y no se sigue al\n\
-         \x20                                 ocupante nuevo) y presión PSI del grupo\n\
+         \x20                                 (BEG-028/BEG-120): instancia del hijo\n\
+         \x20                                 (pid, generación, ámbito, uid, cwd, exe),\n\
+         \x20                                 veredicto (alive/finished/replaced/unknown;\n\
+         \x20                                 si el PID se reutiliza se declara y no se\n\
+         \x20                                 sigue al ocupante nuevo) y presión PSI del grupo\n\
          \x20                                 (cpu/memoria/io con incrementos), declarada\n\
          \x20                                 como presión del grupo, nunca de la orden.\n\
          \x20                                 Sin permisos o sin PSI: estado básico y\n\
