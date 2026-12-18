@@ -76,19 +76,32 @@ pub extern "C" fn clip_analyze(ptr: *mut u8, len: usize) -> i64 {
 mod tests {
     use super::*;
 
+    fn load_collection() -> Vec<clipping::CollectionCase> {
+        // BEG-070: la colección única vive en demo/clipping/ y este
+        // crate la lee desde el árbol (su raíz es rules/clipping-guest).
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../demo/clipping/casos-v1.txt");
+        let text = std::fs::read_to_string(&path).expect("leer casos-v1.txt");
+        clipping::parse_collection_cases(&text).expect("colección v1 válida")
+    }
+
     #[test]
     fn guest_shares_the_same_cases_as_native() {
         // Este crate compila el mismo clipping.rs: su `cargo test`
-        // nativo reejecuta la matriz dorada de la regla.
-        assert_eq!(clipping::CASES.len(), 18);
-        for (name, wire, expected) in clipping::CASES {
-            assert_eq!(&evaluate_text(wire), expected, "caso {name}");
+        // nativo reejecuta la colección versionada de la regla.
+        let cases = load_collection();
+        assert_eq!(cases.len(), 23);
+        for case in &cases {
+            assert_eq!(&evaluate_text(&case.wire), &case.expected, "caso {}", case.name);
         }
     }
 
     #[test]
     fn guest_declares_invalid_batches() {
-        let out = evaluate_text("H\tev\tcomplete\nE\t1\tobj-x\t100\tzz\t1000\t100\tpx\t1000\n");
+        let cases = load_collection();
+        let bad = clipping::find_case(&cases, "invalido_unidad");
+        let out = evaluate_text(&bad.wire);
         assert!(out.starts_with("X\tinvalid_batch\t"), "{out}");
+        assert_eq!(out, bad.expected, "caso invalido_unidad");
     }
 }

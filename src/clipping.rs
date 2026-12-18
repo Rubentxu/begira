@@ -494,99 +494,118 @@ pub fn render_json(summary: &Summary) -> String {
     )
 }
 
+/// Un caso de la colección versionada única (BEG-070):
+/// `demo/clipping/casos-v1.txt` alimenta la prueba nativa, el
+/// oráculo wasmtime, el Worker web, Node y el laboratorio. Ninguna
+/// superficie mantiene una copia literal de los casos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionCase {
+    pub name: String,
+    pub wire: String,
+    pub expected: String,
+    /// `valido`: `expected` es el TSV exacto de `render_tsv`.
+    /// `invalido`: `expected` es la línea X exacta del invitado.
+    pub valid: bool,
+}
+
+/// Parsea la colección v1: cabecera `# beg070-casos version=1` y,
+/// por caso, `CASO\t<nombre>\t<valido|invalido>` con secciones
+/// `WIRE` y `ESPERADO` cerradas por `FIN`. Los errores nombran la
+/// línea y, si se conoce, el caso.
+pub fn parse_collection_cases(text: &str) -> Result<Vec<CollectionCase>, String> {
+    let mut cases: Vec<CollectionCase> = Vec::new();
+    let mut saw_header = false;
+    // (nombre, valid, wire, expected, etapa) etapa: 0=WIRE, 1=en wire, 2=en esperado
+    let mut current: Option<(String, bool, String, String, u8)> = None;
+    for (lineno, line) in text.lines().enumerate() {
+        let n = lineno + 1;
+        if current.is_none() {
+            if line.starts_with('#') {
+                if line == "# beg070-casos version=1" {
+                    saw_header = true;
+                }
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() != 3 || parts[0] != "CASO" {
+                return Err(format!("línea {n}: se esperaba CASO\\t<nombre>\\t<tipo>"));
+            }
+            let valid = match parts[2] {
+                "valido" => true,
+                "invalido" => false,
+                other => return Err(format!("línea {n}: tipo de caso desconocido: {other:?}")),
+            };
+            if cases.iter().any(|c| c.name == parts[1]) {
+                return Err(format!("línea {n}: caso duplicado {}", parts[1]));
+            }
+            current = Some((parts[1].to_string(), valid, String::new(), String::new(), 0));
+            continue;
+        }
+        let (name, valid, wire, expected, stage) = current.as_mut().expect("caso en curso");
+        match *stage {
+            0 => {
+                if line != "WIRE" {
+                    return Err(format!("caso {name} línea {n}: se esperaba WIRE"));
+                }
+                *stage = 1;
+            }
+            1 => {
+                if line == "ESPERADO" {
+                    *stage = 2;
+                } else {
+                    wire.push_str(line);
+                    wire.push('\n');
+                }
+            }
+            _ => {
+                if line == "FIN" {
+                    if wire.is_empty() || expected.is_empty() {
+                        return Err(format!("caso {name}: WIRE o ESPERADO vacío"));
+                    }
+                    cases.push(CollectionCase {
+                        name: name.clone(),
+                        wire: std::mem::take(wire),
+                        expected: std::mem::take(expected),
+                        valid: *valid,
+                    });
+                    current = None;
+                } else {
+                    expected.push_str(line);
+                    expected.push('\n');
+                }
+            }
+        }
+    }
+    if !saw_header {
+        return Err("falta la cabecera # beg070-casos version=1".to_string());
+    }
+    if let Some((name, ..)) = &current {
+        return Err(format!("caso {name}: colección truncada sin FIN"));
+    }
+    if cases.is_empty() {
+        return Err("colección sin casos".to_string());
+    }
+    Ok(cases)
+}
+
+/// Carga la colección versionada única desde el árbol del repo.
 #[cfg(test)]
-pub(crate) const CASES: &[(&str, &str, &str)] = &[
-    (
-        "borde_exacto",
-        "H\tev-borde\tcomplete\nE\t1\tobj-x\t100000\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-borde\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n",
-    ),
-    (
-        "justo_sobre",
-        "H\tev-sobre\tcomplete\nE\t1\tobj-x\t100001\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-sobre\t1\t1\t0\t0\nV\tobj-x\trecorte_confirmado\tpx\t-\n",
-    ),
-    (
-        "justo_bajo",
-        "H\tev-bajo\tcomplete\nE\t1\tobj-x\t99999\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-bajo\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n",
-    ),
-    (
-        "cero_a_cero",
-        "H\tev-cero\tcomplete\nE\t1\tobj-x\t0\tpx\t1000\t0\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-cero\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n",
-    ),
-    (
-        "falta_medida",
-        "H\tev-falta\tcomplete\nE\t1\tobj-x\t-\t-\t-\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-falta\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "falta_caja",
-        "H\tev-falta2\tcomplete\nE\t1\tobj-x\t100000\tpx\t1000\t-\t-\t-\n",
-        "S\tbegira.clipping/1\tev-falta2\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "falta_parcial",
-        "H\tev-parcial\tcomplete\nE\t1\tobj-x\t100000\t-\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-parcial\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "escala_unidades",
-        "H\tev-uni\tcomplete\nE\t1\tobj-x\t100000\tpx\t1000\t100000\tpt\t1000\n",
-        "S\tbegira.clipping/1\tev-uni\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tescala_distinta\n",
-    ),
-    (
-        "escala_factor",
-        "H\tev-esc\tcomplete\nE\t1\tobj-x\t100000\tpx\t1000\t100000\tpx\t2000\n",
-        "S\tbegira.clipping/1\tev-esc\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tescala_distinta\n",
-    ),
-    (
-        "desorden",
-        "H\tev-orden\tcomplete\nE\t3\tobj-c\t-\t-\t-\t50000\tpx\t1000\nE\t1\tobj-a\t10000\tpx\t1000\t20000\tpx\t1000\nE\t2\tobj-b\t30000\tpx\t1000\t20000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-orden\t3\t1\t1\t1\nV\tobj-a\tsin_recorte\tpx\t-\nV\tobj-b\trecorte_confirmado\tpx\t-\nV\tobj-c\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "perdida_interior",
-        "H\tev-hueco\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\nE\t3\tobj-y\t10000\tpx\t1000\t20000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-hueco\t2\t0\t0\t2\nV\tobj-x\tno_afirmable\t-\thueco_relevante\nV\tobj-y\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "perdida_inicial",
-        "H\tev-hueco0\tcomplete\nE\t2\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-hueco0\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "duplicado",
-        "H\tev-dup\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\nE\t1\tobj-y\t10000\tpx\t1000\t20000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-dup\t2\t0\t0\t2\nV\tobj-x\tno_afirmable\t-\thueco_relevante\nV\tobj-y\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "incompleto_declarado",
-        "H\tev-inc\tincomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-inc\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "hueco_antes_que_falta",
-        "H\tev-prec\tcomplete\nE\t1\tobj-a\t-\t-\t-\t100000\tpx\t1000\nE\t3\tobj-b\t10000\tpx\t1000\t20000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-prec\t2\t0\t0\t2\nV\tobj-a\tno_afirmable\t-\thueco_relevante\nV\tobj-b\tno_afirmable\t-\thueco_relevante\n",
-    ),
-    (
-        "ultimo_gana",
-        "H\tev-ult\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\nE\t2\tobj-x\t100000\tpx\t1000\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-ult\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n",
-    ),
-    (
-        "ultimo_sin_fuente",
-        "H\tev-ult2\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\nE\t2\tobj-x\t-\t-\t-\t100000\tpx\t1000\n",
-        "S\tbegira.clipping/1\tev-ult2\t1\t0\t0\t1\nV\tobj-x\tno_afirmable\t-\tfalta_fuente\n",
-    ),
-    (
-        "vacio",
-        "H\tev-vacio\tcomplete\n",
-        "S\tbegira.clipping/1\tev-vacio\t0\t0\t0\t0\n",
-    ),
-];
+pub(crate) fn collection_cases() -> Vec<CollectionCase> {
+    parse_collection_cases(include_str!("../demo/clipping/casos-v1.txt"))
+        .expect("colección casos-v1 válida")
+}
+
+/// Busca un caso por nombre; el mensaje nombra el caso si falta.
+#[cfg(test)]
+pub(crate) fn find_case<'a>(cases: &'a [CollectionCase], name: &str) -> &'a CollectionCase {
+    cases
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("caso {name} ausente en la colección"))
+}
 
 #[cfg(test)]
 mod tests {
@@ -598,16 +617,41 @@ mod tests {
 
     #[test]
     fn matrix_matches_golden_on_native_engine() {
-        assert_eq!(CASES.len(), 18);
-        for (name, wire, expected) in CASES {
-            assert_eq!(&tsv(wire), expected, "caso {name}");
+        let cases = collection_cases();
+        assert_eq!(cases.len(), 23, "colección v1: 18 base + A/B + inválido + 2 de escala");
+        // Límites de escala explícitos en la colección (BEG-070):
+        // 4096 entradas exactas valen; 4097 es lote inválido.
+        let max_ok = find_case(&cases, "escala_max_exacta");
+        assert_eq!(max_ok.wire.lines().count(), 1 + MAX_ENTRIES);
+        let over = find_case(&cases, "escala_sobre_max");
+        assert_eq!(over.wire.lines().count(), 1 + MAX_ENTRIES + 1);
+        for case in &cases {
+            if case.valid {
+                assert_eq!(tsv(&case.wire), case.expected, "caso {}", case.name);
+            } else {
+                let err = evaluate_wire(&case.wire)
+                    .expect_err(&format!("caso {} debe ser inválido", case.name));
+                assert_eq!(err.kind(), "invalid_batch", "caso {}", case.name);
+                let reason: String = err
+                    .to_string()
+                    .chars()
+                    .filter(|c| *c != '\t' && *c != '\n')
+                    .collect();
+                assert_eq!(
+                    format!("X\t{}\t{reason}\n", err.kind()),
+                    case.expected,
+                    "caso {}",
+                    case.name
+                );
+            }
         }
     }
 
     #[test]
     fn disorder_yields_same_verdict_as_ordered() {
         let ordered = "H\tev-orden\tcomplete\nE\t1\tobj-a\t10000\tpx\t1000\t20000\tpx\t1000\nE\t2\tobj-b\t30000\tpx\t1000\t20000\tpx\t1000\nE\t3\tobj-c\t-\t-\t-\t50000\tpx\t1000\n";
-        let shuffled = CASES.iter().find(|(n, _, _)| *n == "desorden").unwrap().1;
+        let cases = collection_cases();
+        let shuffled = &find_case(&cases, "desorden").wire;
         assert_eq!(tsv(ordered), tsv(shuffled));
     }
 
@@ -615,7 +659,8 @@ mod tests {
     fn summary_excludes_widths_events_and_text() {
         // AC#3: el resumen solo lleva ids, veredicto, unidades,
         // revisión y razones. Ni anchos, ni seqs, ni texto alguno.
-        for (_, wire, _) in CASES {
+        for case in collection_cases().iter().filter(|c| c.valid) {
+            let wire = &case.wire;
             let text = tsv(wire);
             for line in text.lines() {
                 assert!(
@@ -670,7 +715,8 @@ mod tests {
 
     #[test]
     fn json_carries_revision_units_and_reason() {
-        let s = evaluate_wire(CASES[9].1).expect("válido");
+        let cases = collection_cases();
+        let s = evaluate_wire(&find_case(&cases, "desorden").wire).expect("válido");
         let j = render_json(&s);
         assert!(j.contains("\"rule_revision\":\"begira.clipping/1\""), "{j}");
         assert!(j.contains("\"evidence_id\":\"ev-orden\""), "{j}");

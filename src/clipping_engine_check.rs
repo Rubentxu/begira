@@ -54,6 +54,10 @@ impl Guest {
     }
 
     fn run(&mut self, wire: &str) -> String {
+        // Fuel por caso (BEG-070): la colección incluye el límite de
+        // escala (4096 entradas ≈ 37M de fuel); sin reponer, el caso
+        // de escala agotaría el fuel acumulado de los casos previos.
+        self.store.set_fuel(50_000_000).expect("fuel");
         let alloc: TypedFunc<i32, i32> = self
             .instance
             .get_typed_func(&mut self.store, "clip_alloc")
@@ -87,10 +91,12 @@ fn native_tsv(wire: &str) -> String {
 #[test]
 fn wasm_engine_matches_native_and_golden() {
     let mut guest = Guest::new();
-    for (name, wire, expected) in clipping::CASES {
-        let wasm = guest.run(wire);
-        assert_eq!(&wasm, expected, "WASM caso {name}");
-        assert_eq!(wasm, native_tsv(wire), "nativo vs WASM caso {name}");
+    for case in clipping::collection_cases() {
+        let wasm = guest.run(&case.wire);
+        assert_eq!(wasm, case.expected, "WASM caso {}", case.name);
+        if case.valid {
+            assert_eq!(wasm, native_tsv(&case.wire), "nativo vs WASM caso {}", case.name);
+        }
     }
 }
 
@@ -100,38 +106,40 @@ fn false_correlation_never_merges_on_reused_wasm_instance() {
     // misma seq) con veredictos opuestos NO deben fusionarse ni
     // contaminarse, ni siquiera reutilizando la MISMA instancia
     // WASM (A, B, A): estados separados y correctos.
-    let a = "H\tev-A\tcomplete\nE\t1\tobj-x\t200000\tpx\t1000\t100000\tpx\t1000\n";
-    let b = "H\tev-B\tcomplete\nE\t1\tobj-x\t50000\tpx\t1000\t100000\tpx\t1000\n";
-    let expected_a =
-        "S\tbegira.clipping/1\tev-A\t1\t1\t0\t0\nV\tobj-x\trecorte_confirmado\tpx\t-\n";
-    let expected_b = "S\tbegira.clipping/1\tev-B\t1\t0\t1\t0\nV\tobj-x\tsin_recorte\tpx\t-\n";
-    assert_eq!(native_tsv(a), expected_a);
-    assert_eq!(native_tsv(b), expected_b);
+    let cases = clipping::collection_cases();
+    let case_a = clipping::find_case(&cases, "falsa_correlacion_a");
+    let case_b = clipping::find_case(&cases, "falsa_correlacion_b");
+    let (a, b) = (&case_a.wire, &case_b.wire);
+    let (expected_a, expected_b) = (&case_a.expected, &case_b.expected);
+    assert_eq!(&native_tsv(a), expected_a);
+    assert_eq!(&native_tsv(b), expected_b);
 
     let mut guest = Guest::new();
     let a1 = guest.run(a);
     let b1 = guest.run(b);
     let a2 = guest.run(a);
-    assert_eq!(a1, expected_a);
-    assert_eq!(b1, expected_b);
-    assert_eq!(a2, expected_a, "A tras B no debe contaminarse");
+    assert_eq!(&a1, expected_a);
+    assert_eq!(&b1, expected_b);
+    assert_eq!(&a2, expected_a, "A tras B no debe contaminarse");
     assert_ne!(a1, b1);
     assert!(!b1.contains("ev-A") && !a2.contains("ev-B"));
 
     // Orden inverso con instancia nueva: mismos veredictos.
     let mut guest2 = Guest::new();
-    assert_eq!(guest2.run(b), expected_b);
-    assert_eq!(guest2.run(a), expected_a);
+    assert_eq!(&guest2.run(b), expected_b);
+    assert_eq!(&guest2.run(a), expected_a);
 }
 
 #[test]
 fn wasm_engine_declares_invalid_batches_like_native() {
+    let cases = clipping::collection_cases();
+    let bad = clipping::find_case(&cases, "invalido_unidad");
     let mut guest = Guest::new();
-    let bad = "H\tev\tcomplete\nE\t1\tobj-x\t100\tzz\t1000\t100\tpx\t1000\n";
-    let out = guest.run(bad);
+    let out = guest.run(&bad.wire);
     assert!(out.starts_with("X\tinvalid_batch\t"), "{out}");
+    assert_eq!(out, bad.expected, "caso invalido_unidad");
     assert_eq!(
-        clipping::evaluate_wire(bad).expect_err("inválido").kind(),
+        clipping::evaluate_wire(&bad.wire).expect_err("inválido").kind(),
         "invalid_batch"
     );
 }

@@ -3,7 +3,7 @@
 [ensayo] == 2. Herramientas de laboratorio ==
 [ensayo] whamm: whamm 2.0.1
 [ensayo] wirm: crate 6.0.0 sin binario (cargo install lo rechaza); se usa via API (wirm-instr/)
-[ensayo] runner y wirm-instr compilados en /var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-037/target/release
+[ensayo] runner y wirm-instr compilados en /var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-070/target/release
 [ensayo] == 3. Whamm sobre clipping.wasm (errores reales incluidos) ==
 [ensayo] whamm whamm-report: exit=101 (detalle en out/whamm-report.log)
 not implemented: Your target Wasm has no main or start function...we do not support report variables in this scenario.
@@ -16,19 +16,87 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 [ensayo] whamm whamm-empty: exit=0 (detalle en out/whamm-empty.log)
 [ensayo] == 4. Copia Wirm (API, global exportado, 0 imports) ==
 lab037-wirm: gid=1 call_sites=321 bytes_in=52419 bytes_out=51765
-[ensayo] == 5. Equivalencia de salidas (original vs copias que instancian) ==
-[ensayo] caso falta vs wirm: IGUALES
-[ensayo] caso falta vs whamm-empty: IGUALES
-[ensayo] caso grande vs wirm: IGUALES
-[ensayo] caso grande vs whamm-empty: IGUALES
-[ensayo] caso hueco vs wirm: IGUALES
-[ensayo] caso hueco vs whamm-empty: IGUALES
-[ensayo] caso invalido vs wirm: IGUALES
-[ensayo] caso invalido vs whamm-empty: IGUALES
-[ensayo] caso recorte vs wirm: IGUALES
-[ensayo] caso recorte vs whamm-empty: IGUALES
-[ensayo] caso sin-recorte vs wirm: IGUALES
-[ensayo] caso sin-recorte vs whamm-empty: IGUALES
+[ensayo] == 5. Paridad BEG-070: cada copia contra la colección versionada ==
+[ensayo] colección: demo/clipping/casos-v1.txt
+b11650eaca9cd1eac01d2ce9cff4c6132a3ecb89ca0ee435eb476cdcf48760d0  demo/clipping/casos-v1.txt
+[ensayo] caso borde_exacto copia original: IGUAL
+[ensayo] caso borde_exacto copia wirm: IGUAL
+[ensayo] caso borde_exacto copia whamm-empty: IGUAL
+[ensayo] caso justo_sobre copia original: IGUAL
+[ensayo] caso justo_sobre copia wirm: IGUAL
+[ensayo] caso justo_sobre copia whamm-empty: IGUAL
+[ensayo] caso justo_bajo copia original: IGUAL
+[ensayo] caso justo_bajo copia wirm: IGUAL
+[ensayo] caso justo_bajo copia whamm-empty: IGUAL
+[ensayo] caso cero_a_cero copia original: IGUAL
+[ensayo] caso cero_a_cero copia wirm: IGUAL
+[ensayo] caso cero_a_cero copia whamm-empty: IGUAL
+[ensayo] caso falta_medida copia original: IGUAL
+[ensayo] caso falta_medida copia wirm: IGUAL
+[ensayo] caso falta_medida copia whamm-empty: IGUAL
+[ensayo] caso falta_caja copia original: IGUAL
+[ensayo] caso falta_caja copia wirm: IGUAL
+[ensayo] caso falta_caja copia whamm-empty: IGUAL
+[ensayo] caso falta_parcial copia original: IGUAL
+[ensayo] caso falta_parcial copia wirm: IGUAL
+[ensayo] caso falta_parcial copia whamm-empty: IGUAL
+[ensayo] caso escala_unidades copia original: IGUAL
+[ensayo] caso escala_unidades copia wirm: IGUAL
+[ensayo] caso escala_unidades copia whamm-empty: IGUAL
+[ensayo] caso escala_factor copia original: IGUAL
+[ensayo] caso escala_factor copia wirm: IGUAL
+[ensayo] caso escala_factor copia whamm-empty: IGUAL
+[ensayo] caso desorden copia original: IGUAL
+[ensayo] caso desorden copia wirm: IGUAL
+[ensayo] caso desorden copia whamm-empty: IGUAL
+[ensayo] caso perdida_interior copia original: IGUAL
+[ensayo] caso perdida_interior copia wirm: IGUAL
+[ensayo] caso perdida_interior copia whamm-empty: IGUAL
+[ensayo] caso perdida_inicial copia original: IGUAL
+[ensayo] caso perdida_inicial copia wirm: IGUAL
+[ensayo] caso perdida_inicial copia whamm-empty: IGUAL
+[ensayo] caso duplicado copia original: IGUAL
+[ensayo] caso duplicado copia wirm: IGUAL
+[ensayo] caso duplicado copia whamm-empty: IGUAL
+[ensayo] caso incompleto_declarado copia original: IGUAL
+[ensayo] caso incompleto_declarado copia wirm: IGUAL
+[ensayo] caso incompleto_declarado copia whamm-empty: IGUAL
+[ensayo] caso hueco_antes_que_falta copia original: IGUAL
+[ensayo] caso hueco_antes_que_falta copia wirm: IGUAL
+[ensayo] caso hueco_antes_que_falta copia whamm-empty: IGUAL
+[ensayo] caso ultimo_gana copia original: IGUAL
+[ensayo] caso ultimo_gana copia wirm: IGUAL
+[ensayo] caso ultimo_gana copia whamm-empty: IGUAL
+[ensayo] caso ultimo_sin_fuente copia original: IGUAL
+[ensayo] caso ultimo_sin_fuente copia wirm: IGUAL
+[ensayo] caso ultimo_sin_fuente copia whamm-empty: IGUAL
+[ensayo] caso vacio copia original: IGUAL
+[ensayo] caso vacio copia wirm: IGUAL
+[ensayo] caso vacio copia whamm-empty: IGUAL
+[ensayo] caso falsa_correlacion_a copia original: IGUAL
+[ensayo] caso falsa_correlacion_a copia wirm: IGUAL
+[ensayo] caso falsa_correlacion_a copia whamm-empty: IGUAL
+[ensayo] caso falsa_correlacion_b copia original: IGUAL
+[ensayo] caso falsa_correlacion_b copia wirm: IGUAL
+[ensayo] caso falsa_correlacion_b copia whamm-empty: IGUAL
+[ensayo] caso invalido_unidad copia original: IGUAL
+[ensayo] caso invalido_unidad copia wirm: IGUAL
+[ensayo] caso invalido_unidad copia whamm-empty: IGUAL
+[ensayo] caso escala_max_exacta copia original: IGUAL
+[ensayo] caso escala_max_exacta copia wirm: IGUAL
+[ensayo] caso escala_max_exacta copia whamm-empty: IGUAL
+[ensayo] caso escala_sobre_max copia original: IGUAL
+[ensayo] caso escala_sobre_max copia wirm: IGUAL
+[ensayo] caso escala_sobre_max copia whamm-empty: IGUAL
+[ensayo] == 5b. Control alterado: 1 byte en copia temporal debe detectarse ==
+[ensayo] CONTROL ALTERADO ok: caso justo_sobre, copia temporal difiere en 1 byte y se detecta contra la salida
+b79410a564ad9a152c0074ea5c0c38f1d0df8b2d642fdc9684133b5b5c4f1114  lab/037-sonda-qa/out/control-alterado/esperado.txt
+[ensayo] == 5c. Huellas de los artefactos utilizados ==
+70f9b445407cbdf64abe5eadf1fc4c481960ba544333c0d0beb3466bcc51f246  tests/fixtures/wasm/clipping.wasm
+5f0e81d2155f9ff23cf9bc3fab60f9156701c93730f6bec5f751e6281e4cd87e  lab/037-sonda-qa/out/clipping-wirm.wasm
+acc29abbef2ee29b7d6006b2793703554ea3f15d4d4fe3d3bda75c2872ac5cfb  lab/037-sonda-qa/out/clipping-whamm-empty.wasm
+825221057b4c274422a59eb749b82a644e42f6ef3a077ec3e5e04a02883f24b1  /var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-070/target/release/begira-lab-037-runner
+0d17f0e40b4a0d5cb05ae86d0dd4ad32adfc4551920ac05579c3fd8f669c7078  /var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-070/target/release/begira-lab-037-wirm-instr
 [ensayo] == 6. Contador legible en la copia Wirm (global exportado) ==
 [ensayo] caso falta: lab037: global lab037_calls = I32(222)
 [ensayo] caso grande: lab037: global lab037_calls = I32(308757)
@@ -38,19 +106,19 @@ lab037-wirm: gid=1 call_sites=321 bytes_in=52419 bytes_out=51765
 [ensayo] caso sin-recorte: lab037: global lab037_calls = I32(213)
 [ensayo] == 7. Coste: original vs copia Wirm (lote grande, 5 repeticiones) ==
 [ensayo] -- tests/fixtures/wasm/clipping.wasm
-lab037: compile_ms=22.506
-lab037: rep=0 run_ms=5.782 fuel_used=37550353 mem_bytes=1769472
-lab037: rep=1 run_ms=5.545 fuel_used=37550353 mem_bytes=1769472
-lab037: rep=2 run_ms=5.558 fuel_used=37550353 mem_bytes=1769472
-lab037: rep=3 run_ms=5.665 fuel_used=37550353 mem_bytes=1769472
-lab037: rep=4 run_ms=5.534 fuel_used=37550353 mem_bytes=1769472
+lab037: compile_ms=21.478
+lab037: rep=0 run_ms=6.409 fuel_used=37550353 mem_bytes=1769472
+lab037: rep=1 run_ms=5.672 fuel_used=37550353 mem_bytes=1769472
+lab037: rep=2 run_ms=5.847 fuel_used=37550353 mem_bytes=1769472
+lab037: rep=3 run_ms=5.632 fuel_used=37550353 mem_bytes=1769472
+lab037: rep=4 run_ms=6.751 fuel_used=37550353 mem_bytes=1769472
 [ensayo] -- lab/037-sonda-qa/out/clipping-wirm.wasm
-lab037: compile_ms=21.492
-lab037: rep=0 run_ms=6.026 fuel_used=38785381 mem_bytes=1769472
-lab037: rep=1 run_ms=5.783 fuel_used=38785381 mem_bytes=1769472
-lab037: rep=2 run_ms=5.778 fuel_used=38785381 mem_bytes=1769472
-lab037: rep=3 run_ms=5.778 fuel_used=38785381 mem_bytes=1769472
-lab037: rep=4 run_ms=5.769 fuel_used=38785381 mem_bytes=1769472
+lab037: compile_ms=20.488
+lab037: rep=0 run_ms=6.158 fuel_used=38785381 mem_bytes=1769472
+lab037: rep=1 run_ms=5.793 fuel_used=38785381 mem_bytes=1769472
+lab037: rep=2 run_ms=5.842 fuel_used=38785381 mem_bytes=1769472
+lab037: rep=3 run_ms=5.773 fuel_used=38785381 mem_bytes=1769472
+lab037: rep=4 run_ms=5.807 fuel_used=38785381 mem_bytes=1769472
 [ensayo] == 8. Huellas: original intacto y copias identificadas ==
 70f9b445407cbdf64abe5eadf1fc4c481960ba544333c0d0beb3466bcc51f246  tests/fixtures/wasm/clipping.wasm
 acc29abbef2ee29b7d6006b2793703554ea3f15d4d4fe3d3bda75c2872ac5cfb  lab/037-sonda-qa/out/clipping-whamm-empty.wasm
@@ -63,4 +131,5 @@ lab/037-sonda-qa/out/clipping-whamm-empty.wasm 49823 bytes
 lab/037-sonda-qa/out/clipping-whamm-imported.wasm 61420 bytes
 lab/037-sonda-qa/out/clipping-wirm.wasm 51765 bytes
 lab/037-sonda-qa/out/mon.wasm 1818 bytes
+[ensayo] RESULTADO PARIDAD BEG-070: PASS (original y copias contra la colección; control alterado detectado; huellas en lab/037-sonda-qa/out/huellas.txt)
 [ensayo] fin del ensayo; salidas en lab/037-sonda-qa/out/
