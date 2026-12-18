@@ -19,19 +19,31 @@ Piezas:
   (`src/clipping.rs` por `#[path]`) y devuelve el resumen tipado.
 - `src/bin/cliente.rs` — consumidor externo en proceso
   independiente, con negociación de versión previa.
-- `src/bin/medir.rs` — equivalencia (matriz dorada 18/18),
-  adversos (versión, tamaño, inválido, corte + reintento) y bancos
-  mismo-lote local vs wRPC.
+- `src/bin/medir.rs` — equivalencia sobre la colección
+  versionada única de BEG-070 (`demo/clipping/casos-v1.txt`, 23
+  casos: los 18 heredados de BEG-038 en los primeros puestos;
+  válidos por wRPC e inválidos rechazados como en nativo),
+  adversos (versión, tamaño, inválido, corte + reintento) y
+  bancos mismo-lote local vs wRPC. El laboratorio lee la
+  colección con el lector vigente (`clipping::parse_collection_cases`
+  en `cargar_coleccion`); no mantiene copia de casos ni de
+  resultados esperados.
 - `src/lib.rs` — bindings generados, conversiones y cliente
   reutilizable.
 
-Uso rápido:
+Uso rápido (desde la raíz del repo):
 
 ```sh
-cargo test                 # conversiones y copia dorada vs producción
-cargo build --release
+cargo test --manifest-path lab/038-wrpc/Cargo.toml
+cargo build --release --manifest-path lab/038-wrpc/Cargo.toml
 <target-dir>/release/beg038-medir
 ```
+
+Regla de regresión (BEG-077): cada cambio en `src/clipping.rs`,
+en `demo/clipping/casos-v1.txt` o en este laboratorio debe pasar
+primero el `cargo test --manifest-path lab/038-wrpc/Cargo.toml`
+de arriba; que las reglas compilen también con este consumidor
+es parte del cambio, no una comprobación posterior opcional.
 
 Versión fijada a propósito: `wrpc = "=0.19.0-rc.3"` con
 `default-features = false` (transporte núcleo nada más), como en

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use begira_lab_038_wrpc::bindings;
 use begira_lab_038_wrpc::clipping;
 use begira_lab_038_wrpc::{
-    batch_a_tipado, ClienteRemoto, ErrorRemoto, CASOS_DORADOS, VERSION_ESPERADA,
+    batch_a_tipado, cargar_coleccion, ClienteRemoto, ErrorRemoto, VERSION_ESPERADA,
 };
 
 use bindings::begira_lab::analyzer::types::{AnalyzeError, Measurement};
@@ -92,6 +92,17 @@ fn resumir(mut muestras: Vec<Duration>) -> (f64, f64, f64) {
     let p95 = en_us(muestras[(n as f64 * 0.95) as usize]);
     let media = muestras.iter().map(|d| en_us(*d)).sum::<f64>() / n as f64;
     (mediana, p95, media)
+}
+
+/// Línea X de rechazo, con el mismo formato que declara el
+/// invitado WASM y comprueba la prueba nativa sobre la colección.
+fn linea_rechazo(error: &clipping::ClipError) -> String {
+    let reason: String = error
+        .to_string()
+        .chars()
+        .filter(|c| *c != '\t' && *c != '\n')
+        .collect();
+    format!("X\t{}\t{reason}\n", error.kind())
 }
 
 /// Lote grande válido: 4096 entradas (el límite del contrato) con
@@ -180,43 +191,68 @@ async fn ejecutar() -> anyhow::Result<Informe> {
     println!("\n## 1. Equivalencia con el contrato local (matriz dorada)");
     let mut cliente =
         ClienteRemoto::conectar(&socket, VERSION_ESPERADA).await?;
+    // Colección versionada única (BEG-070): el lector vigente de
+    // producción, sin copia paralela en el laboratorio. Los
+    // casos válidos cruzan por wRPC; los inválidos no tienen
+    // lote que enviar (el parser vigente los rechaza antes) y
+    // su veredicto es el rechazo local, contrastado aquí con la
+    // línea X ESPERADO de la colección, como en nativo.
+    let casos = cargar_coleccion().map_err(anyhow::Error::msg)?;
     let mut equivalentes = 0;
-    for (nombre, wire, esperado) in CASOS_DORADOS {
-        let lote = clipping::parse_wire(wire).expect("caso válido");
-        let remoto = tokio::time::timeout(
-            TIMEOUT,
-            cliente.analizar_tipado(&batch_a_tipado(&lote)),
-        )
-        .await;
-        let ok = matches!(&remoto, Ok(Ok(tsv)) if tsv == esperado);
-        if ok {
-            equivalentes += 1;
+    let mut rechazados = 0;
+    for caso in &casos {
+        if caso.valid {
+            let lote = clipping::parse_wire(&caso.wire).expect("caso válido");
+            let remoto = tokio::time::timeout(
+                TIMEOUT,
+                cliente.analizar_tipado(&batch_a_tipado(&lote)),
+            )
+            .await;
+            let ok = matches!(&remoto, Ok(Ok(tsv)) if tsv == &caso.expected);
+            if ok {
+                equivalentes += 1;
+            } else {
+                println!("  FALLO caso {}: {remoto:?}", caso.name);
+            }
         } else {
-            println!("  FALLO caso {nombre}: {remoto:?}");
+            let ok = match clipping::evaluate_wire(&caso.wire) {
+                Err(e) => linea_rechazo(&e) == caso.expected,
+                Ok(_) => false,
+            };
+            if ok {
+                equivalentes += 1;
+                rechazados += 1;
+            } else {
+                println!("  FALLO caso {}: rechazo distinto al esperado", caso.name);
+            }
         }
     }
+    let n_validos = casos.iter().filter(|c| c.valid).count();
     informe.comprobar(
-        "matriz dorada por wRPC",
-        equivalentes == CASOS_DORADOS.len(),
+        "colección v1 por wRPC (válidos) y rechazo local (inválidos)",
+        equivalentes == casos.len(),
         &format!(
-            "{equivalentes}/{} casos con TSV idéntico al dorado local",
-            CASOS_DORADOS.len()
+            "{equivalentes}/{} casos ({n_validos} válidos con TSV idéntico por wRPC, {rechazados} inválidos rechazados como en nativo)",
+            casos.len()
         ),
     );
 
     // Consumidor externo como proceso independiente (subproceso).
     let lote_desorden = dir.join("desorden.tsv");
-    let caso_desorden = CASOS_DORADOS.iter().find(|(n, _, _)| *n == "desorden").unwrap();
-    std::fs::write(&lote_desorden, caso_desorden.1)?;
+    let caso_desorden = casos
+        .iter()
+        .find(|c| c.name == "desorden")
+        .expect("caso desorden en la colección");
+    std::fs::write(&lote_desorden, &caso_desorden.wire)?;
     let salida = ejecutar_cliente(&socket, &lote_desorden);
     let stdout = String::from_utf8_lossy(&salida.stdout).to_string();
     informe.comprobar(
         "consumidor externo (subproceso beg038-cliente)",
-        salida.status.success() && stdout == caso_desorden.2,
+        salida.status.success() && stdout == caso_desorden.expected,
         &format!(
             "exit {} y stdout {} al esperado",
             salida.status.code().unwrap_or(-1),
-            if stdout == caso_desorden.2 { "idéntico" } else { "distinto" }
+            if stdout == caso_desorden.expected { "idéntico" } else { "distinto" }
         ),
     );
 
@@ -237,7 +273,7 @@ async fn ejecutar() -> anyhow::Result<Informe> {
             .collect::<String>(),
     );
     // Unidad fuera del vocabulario en el tipado: rechazo declarado.
-    let mut invalido = batch_a_tipado(&clipping::parse_wire(caso_desorden.1).unwrap());
+    let mut invalido = batch_a_tipado(&clipping::parse_wire(&caso_desorden.wire).unwrap());
     invalido.entries[0].measured = Some(Measurement {
         width_milli: 1,
         units: "yd".to_string(),
@@ -256,11 +292,11 @@ async fn ejecutar() -> anyhow::Result<Informe> {
             .collect::<String>(),
     );
     // La misma conexión sigue sirviendo tras los rechazos.
-    let lote_ok = clipping::parse_wire(caso_desorden.1).unwrap();
+    let lote_ok = clipping::parse_wire(&caso_desorden.wire).unwrap();
     let r = cliente.analizar_tipado(&batch_a_tipado(&lote_ok)).await;
     informe.comprobar(
         "la conexión sobrevive a los rechazos",
-        matches!(&r, Ok(tsv) if *tsv == caso_desorden.2),
+        matches!(&r, Ok(tsv) if *tsv == caso_desorden.expected),
         "tercer analyze en la misma conexión correcto",
     );
     drop(cliente);
@@ -322,7 +358,7 @@ async fn ejecutar() -> anyhow::Result<Informe> {
     informe.comprobar(
         "reintento tras corte: un solo resumen, sin efectos duplicados",
         salida.status.success()
-            && stdout == caso_desorden.2
+            && stdout == caso_desorden.expected
             && n_analyze_total == 2,
         &format!(
             "resumen único correcto; invocaciones analyze en el conteo: {n_analyze_total} (2 = corte + reintento; la función es pura, sin efectos persistidos)"
@@ -333,7 +369,7 @@ async fn ejecutar() -> anyhow::Result<Informe> {
     // ---- 5. Bancos mismo-lote ------------------------------------
     println!("\n## 5. Bancos mismo-lote: local vs wRPC (socket Unix)");
     let (cable_grande, lote_grande) = lote_grande();
-    let lote_pequeno = clipping::parse_wire(caso_desorden.1).unwrap();
+    let lote_pequeno = clipping::parse_wire(&caso_desorden.wire).unwrap();
     println!(
         "\n- Lote pequeño (caso desorden): {} entradas; lote grande: {} entradas ({} bytes de cable TSV)",
         lote_pequeno.entries.len(),
