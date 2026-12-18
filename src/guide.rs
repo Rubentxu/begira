@@ -80,7 +80,12 @@
 //! aparición *nueva* tras la marca resuelve el paso: una línea
 //! `Cargo.toml` que ya estaba en pantalla no resuelve la orden
 //! actual, y repetir `GET /guide` sin eventos conserva veredicto,
-//! paso y cursor. Un comando aún abierto, un cierre con error en
+//! paso y cursor. La marca del paso siguiente se toma sobre la
+//! pantalla hasta la aparición que acreditó el anterior
+//! (BEG-075): lo que apareció después de esa línea pertenece al
+//! paso nuevo aunque se consulte cuando ambos pasos ya figuran
+//! en pantalla, así que consultar entre pasos o solo al final
+//! acredita lo mismo. Un comando aún abierto, un cierre con error en
 //! este paso o una vista aún no aplicada (BEG-047:
 //! `pending_apply`/`up_to_date`) impiden avanzar; una acción
 //! equivalente posterior que acredita la condición y cierra sin
@@ -385,6 +390,11 @@ pub struct Guide {
     /// Marca de inicio del paso actual (BEG-048). `None` solo hasta
     /// fijarla [`Guide::prime`] o la primera evaluación activa.
     step_baseline: Option<StepBaseline>,
+    /// Recién reanudada una pausa (BEG-075): al acreditarse el paso
+    /// que estaba en pausa, la marca del siguiente se toma sobre
+    /// la pantalla completa —la evidencia producida durante la
+    /// pausa es anterior a su orden y no lo resuelve (BEG-048).
+    full_baseline_after_resume: bool,
     last_notice: Option<NoticeSummary>,
 }
 
@@ -479,6 +489,7 @@ impl Guide {
             finished_on_current: false,
             last_finish_failed: false,
             step_baseline: None,
+            full_baseline_after_resume: false,
             last_notice: None,
         })
     }
@@ -562,6 +573,7 @@ impl Guide {
         self.cursor = cursor;
         self.finished_on_current = false;
         self.last_finish_failed = false;
+        self.full_baseline_after_resume = false;
     }
 
     /// Evalúa el paso actual contra las líneas de pantalla y los
@@ -646,8 +658,25 @@ impl Guide {
                     self.finished_on_current = false;
                     self.last_finish_failed = false;
                     self.hints_on_current = 0;
-                    self.step_baseline =
-                        self.current_step().map(|next| baseline_for(next, &trimmed));
+                    // BEG-075: la marca del paso siguiente cubre la
+                    // pantalla hasta la aparición que acreditó este
+                    // paso; las líneas posteriores ya son del paso
+                    // nuevo, se consulten ahora o tras acreditarse
+                    // este paso en otra lectura. Tras una pausa
+                    // reanudada, la evidencia de la pausa es
+                    // anterior a la orden del paso nuevo y la marca
+                    // vuelve a la pantalla completa (BEG-048).
+                    if self.full_baseline_after_resume {
+                        self.full_baseline_after_resume = false;
+                        self.step_baseline =
+                            self.current_step().map(|next| baseline_for(next, &trimmed));
+                    } else {
+                        let prefix =
+                            accrediting_prefix_len(&step.condition, &trimmed, base.condition);
+                        self.step_baseline = self
+                            .current_step()
+                            .map(|next| baseline_for(next, &trimmed[..prefix]));
+                    }
                     if self.current >= self.steps.len() {
                         self.status = GuideStatus::Completed;
                         ("completed", "condition_met")
@@ -713,6 +742,7 @@ impl Guide {
             self.status = GuideStatus::Active;
             self.finished_on_current = false;
             self.last_finish_failed = false;
+            self.full_baseline_after_resume = true;
         }
         true
     }
@@ -799,6 +829,27 @@ fn line_contradicts(step: &StepDef, line: &str) -> bool {
 
 fn contradiction_count(step: &StepDef, lines: &[&str]) -> usize {
     lines.iter().filter(|l| line_contradicts(step, l)).count()
+}
+
+/// Longitud del prefijo de pantalla hasta la primera aparición de
+/// la condición que supera la marca (BEG-075): la línea que
+/// acredita el paso y todo lo anterior quedan del lado del paso
+/// que termina; lo posterior pertenece al siguiente.
+fn accrediting_prefix_len(condition: &Condition, lines: &[&str], baseline: usize) -> usize {
+    let mut count = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let matches = match condition {
+            Condition::ScreenLineEquals(text) => *line == text.as_str(),
+            Condition::ScreenLineStartsWith(prefix) => line.starts_with(prefix.as_str()),
+        };
+        if matches {
+            count += 1;
+            if count > baseline {
+                return index + 1;
+            }
+        }
+    }
+    lines.len()
 }
 
 fn baseline_for(step: &StepDef, lines: &[&str]) -> StepBaseline {
@@ -1236,6 +1287,29 @@ mod tests {
             &[started(3, 2), finished(4, 2, Some(0))],
             4,
         );
+        assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
+        assert_eq!(v.step_id, Some("confirm-toolchain"));
+    }
+
+    #[test]
+    fn lines_after_accrediting_line_belong_to_next_step() {
+        // BEG-075: con ambos pasos ya en pantalla, la marca del
+        // manifiesto se toma hasta la aparición que acreditó la
+        // carpeta; la línea del manifiesto, posterior, acredita
+        // en la siguiente evaluación sin consulta intermedia.
+        let mut g = guide();
+        let v = g.evaluate(
+            &lines(&[PROJ, "Cargo.toml"]),
+            &[
+                started(1, 1),
+                finished(2, 1, Some(0)),
+                started(3, 2),
+                finished(4, 2, Some(0)),
+            ],
+            4,
+        );
+        assert_eq!(v.advanced_from, Some("confirm-folder"), "{v:?}");
+        let v = g.evaluate(&lines(&[PROJ, "Cargo.toml"]), &[], 4);
         assert_eq!(v.advanced_from, Some("confirm-manifest"), "{v:?}");
         assert_eq!(v.step_id, Some("confirm-toolchain"));
     }
