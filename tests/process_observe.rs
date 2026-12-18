@@ -105,6 +105,17 @@ fn proceso_vivo_identificado_sin_filtraciones() {
     assert!(pid > 0, "body={body}");
     let start = extract_u64(&body, "\"start_ticks\":").expect("arranque capturado");
     assert!(start > 0, "body={body}");
+    // BEG-120: generación (= arranque de la incarnación) y
+    // atributos del hijo consentido resueltos en la captura,
+    // por el cable real.
+    assert_eq!(
+        extract_u64(&body, "\"generation\":"),
+        Some(start),
+        "la generación es el arranque capturado: body={body}"
+    );
+    assert!(extract_u64(&body, "\"uid\":").is_some(), "uid propio: body={body}");
+    assert!(body.contains("\"cwd\":\""), "cwd capturado: body={body}");
+    assert!(body.contains("\"exe\":\""), "exe capturado: body={body}");
     // Ámbito propio declarado (cgroup v2) o degradado con motivo:
     // en ambos casos la presión se declara, nunca se inventa.
     assert!(body.contains("\"available\":"), "body={body}");

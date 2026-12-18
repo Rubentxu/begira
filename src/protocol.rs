@@ -193,11 +193,12 @@ pub enum Route {
     /// `POST /turn/revoke?generation=N[&token=]` intervención humana:
     /// cancela lo no enviado y devuelve el turno.
     TurnRevoke,
-    /// Proceso observado (BEG-028): `GET /process` devuelve el
-    /// estado básico de la sesión más la instancia del hijo
-    /// `(pid, arranque, ámbito)`, su veredicto (viva/terminada/
-    /// PID reutilizado) y la presión PSI de su grupo cgroup v2,
-    /// degradando por campo cuando algo no es legible.
+    /// Proceso observado (BEG-028/BEG-120): `GET /process`
+    /// devuelve el estado básico de la sesión más la instancia
+    /// del hijo `(pid, generación, ámbito, uid, cwd, exe)`, su
+    /// veredicto (viva/terminada/PID reutilizado) y la presión
+    /// PSI de su grupo cgroup v2, degradando por campo cuando
+    /// algo no es legible.
     Process,
     /// BEG-029: ingesta OTLP/JSON (`POST /v1/traces`, cuerpo JSON)
     /// y listado de trazas (`GET /v1/traces`).
