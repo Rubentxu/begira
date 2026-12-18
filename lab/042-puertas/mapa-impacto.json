@@ -1798,6 +1798,30 @@
       ],
       "nota": "Módulo del crate (BEG-128): lo compila el binario `begira` que ejercitan las 19 de integración, igual que src/main.rs; sus pruebas propias son unitarias Rust (`decision_compare::`), no de la suite Node."
     },
+    "src/distill.rs": {
+      "pruebas": [
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "Módulo del crate (BEG-137): destilación de razonamiento en reglas candidatas Reflex revisables (borradores inactivos con procedencia, aprobación por permiso+digest y rollback por versión) sobre `reflex` (BEG-126), las regresiones mínimas de BEG-136 y los candidatos escalados de BEG-129; lo compila el binario `begira` que ejercitan las 19 de integración, igual que src/main.rs; sus pruebas propias son unitarias Rust (`distill::`), no de la suite Node."
+    },
     "src/system2.rs": {
       "pruebas": [
         "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
