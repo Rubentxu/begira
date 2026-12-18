@@ -992,6 +992,7 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
                         reference,
                         report.verdict,
                         report.stage,
+                        &report.clipping,
                     );
                     origin.dropped_fields = input.dropped.clone();
                     let clean = origin.is_clean();

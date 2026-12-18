@@ -51,10 +51,26 @@
 //! afirmable > medición > caja > sin-recorte. Sin afirmar nunca
 //! con unidades o escala distintas: la regla de recorte no
 //! convierte entre unidades y aquí tampoco se convierte.
+//!
+//! BEG-063 — el informe conserva siempre la matriz de recorte por
+//! destino de BEG-019 (alcance compartido/exclusivo/sin-recorte/
+//! no-afirmable y destinos que recortan o no), haya o no productor
+//! interno. Sin productor (`internal_presence` = `ausente`, o
+//! `descartada` si la muestra no vincula) el origen queda `null`
+//! y la falta se declara con su límite: la ausencia de medida
+//! interna no afirma ni niega recorte en destino alguno, solo
+//! impide acotar medición frente a caja. Con muestra vinculada
+//! (`presente`) se cita su `provenance` tal cual
+//! (`autorizada` o el doble fiel etiquetado de las pruebas).
+//! PARTE ABIERTA: el productor interno real de NextDraw sigue sin
+//! exponerse en el contrato v1 (ver `REQUIREMENT_NEXTDRAW`); en
+//! esta máquina no hay medida `autorizada` real que informar, y
+//! los tests usan el doble fiel etiquetado, nunca presentado
+//! como real.
 
 use crate::clipping::Measurement;
 use crate::nextdraw::{self, BridgeStatus, Stamp};
-use crate::representation::{self, Stage, StageSample, VerdictKind};
+use crate::representation::{self, ClippingMatrix, Stage, StageSample, VerdictKind};
 use crate::tabhost::{json_string, parse_json, Json};
 
 /// Revisión del informe de medida interna, en cada salida.
@@ -196,6 +212,14 @@ impl OriginStatus {
 pub struct OriginReport {
     pub representation_verdict: String,
     pub representation_stage: Option<String>,
+    /// Matriz de recorte por destino conservada de BEG-019
+    /// (BEG-063): alcance y destinos, con o sin productor interno.
+    pub clipping_scope: String,
+    pub clipped_destinations: Vec<String>,
+    pub clean_destinations: Vec<String>,
+    /// `presente` (muestra vinculada), `ausente` (sin puente o sin
+    /// muestra) o `descartada` (no vincula en lo exigido).
+    pub internal_presence: String,
     pub origin: Option<OriginKind>,
     pub status: OriginStatus,
     pub discard_reasons: Vec<String>,
@@ -234,11 +258,18 @@ fn push_reason(reasons: &mut Vec<String>, reason: &str) {
 fn assertable_verdict(verdict: VerdictKind) -> bool {
     matches!(
         verdict,
-        VerdictKind::RecorteExclusivoPng
+        VerdictKind::RecorteExclusivoPantalla
+            | VerdictKind::RecorteExclusivoSvg
+            | VerdictKind::RecorteExclusivoPng
+            | VerdictKind::RecorteCompartido
             | VerdictKind::EquivalenteSinRecorte
             | VerdictKind::EquivalenteConRecorte
             | VerdictKind::DivergenciaSinRecorte
     )
+}
+
+fn stage_names(stages: &[Stage]) -> Vec<String> {
+    stages.iter().map(|s| s.as_str().to_string()).collect()
 }
 
 /// Explica el origen de un recorte consumiendo la muestra de
@@ -254,10 +285,15 @@ pub fn explain(
     reference: Option<Measurement>,
     verdict: VerdictKind,
     stage: Option<Stage>,
+    clipping: &ClippingMatrix,
 ) -> OriginReport {
     let mut report = OriginReport {
         representation_verdict: verdict.as_str().to_string(),
         representation_stage: stage.map(|s| s.as_str().to_string()),
+        clipping_scope: clipping.scope.as_str().to_string(),
+        clipped_destinations: stage_names(&clipping.clipped_destinations),
+        clean_destinations: stage_names(&clipping.clean_destinations),
+        internal_presence: "ausente".to_string(),
         origin: None,
         status: OriginStatus::Missing,
         discard_reasons: Vec::new(),
@@ -288,6 +324,7 @@ pub fn explain(
     if !sample.validate() {
         push_reason(&mut report.discard_reasons, "invalid_sample");
         report.status = OriginStatus::Discarded;
+        report.internal_presence = "descartada".to_string();
         return report;
     }
     // Vinculación exacta: texto, sello completo (instancia,
@@ -317,8 +354,10 @@ pub fn explain(
     }
     if !report.discard_reasons.is_empty() {
         report.status = OriginStatus::Discarded;
+        report.internal_presence = "descartada".to_string();
         return report;
     }
+    report.internal_presence = "presente".to_string();
     report.provenance = Some(sample.provenance.clone());
     report.measured = Some(sample.measured);
     report.export_box = Some(sample.export_box);
@@ -398,14 +437,22 @@ impl OriginReport {
             .map(|d| json_string(d))
             .collect();
         let missing = self.status == OriginStatus::Missing;
+        let string_list = |items: &[String]| {
+            let quoted: Vec<String> = items.iter().map(|i| json_string(i)).collect();
+            format!("[{}]", quoted.join(","))
+        };
         format!(
-            "{{\"state\":\"ok\",\"task\":\"BEG-035\",\"revision\":{},\"representation_verdict\":{},\"representation_stage\":{},\"origin\":{},\"origin_status\":{},\"bound\":{},\"discard_reasons\":[{}],\"not_assertable_reasons\":[{}],\"missing_declared\":{},\"missing\":{},\"requirement\":{},\"provenance\":{},\"measured\":{},\"export_box\":{},\"reference\":{},\"new_exports\":{},\"new_saves\":{},\"dropped_fields\":[{}]}}",
+            "{{\"state\":\"ok\",\"task\":\"BEG-035\",\"revision\":{},\"representation_verdict\":{},\"representation_stage\":{},\"clipping_scope\":{},\"clipped_destinations\":{},\"clean_destinations\":{},\"internal_presence\":{},\"origin\":{},\"origin_status\":{},\"bound\":{},\"discard_reasons\":[{}],\"not_assertable_reasons\":[{}],\"missing_declared\":{},\"missing\":{},\"requirement\":{},\"provenance\":{},\"measured\":{},\"export_box\":{},\"reference\":{},\"new_exports\":{},\"new_saves\":{},\"dropped_fields\":[{}]}}",
             json_string(MEASURE_REVISION),
             json_string(&self.representation_verdict),
             self.representation_stage
                 .as_ref()
                 .map(|s| json_string(s))
                 .unwrap_or_else(|| "null".to_string()),
+            json_string(&self.clipping_scope),
+            string_list(&self.clipped_destinations),
+            string_list(&self.clean_destinations),
+            json_string(&self.internal_presence),
             self.origin
                 .map(|o| json_string(o.as_str()))
                 .unwrap_or_else(|| "null".to_string()),
@@ -681,6 +728,14 @@ mod tests {
         }
     }
 
+    fn matrix() -> ClippingMatrix {
+        ClippingMatrix {
+            scope: representation::ClippingScope::Exclusivo,
+            clipped_destinations: vec![Stage::Png],
+            clean_destinations: vec![Stage::Screen, Stage::Svg],
+        }
+    }
+
     fn explain_with(
         sample: &InternalMeasureSample,
         verdict: VerdictKind,
@@ -692,6 +747,7 @@ mod tests {
             Some(meas(90000, Unit::Px)),
             verdict,
             Some(Stage::Png),
+            &matrix(),
         )
     }
 
@@ -702,6 +758,8 @@ mod tests {
         assert_eq!(r.status, OriginStatus::Bound, "{r:?}");
         assert_eq!(r.origin, Some(OriginKind::Caja), "{r:?}");
         assert_eq!(r.provenance.as_deref(), Some("doble-fiel"), "{r:?}");
+        assert_eq!(r.internal_presence, "presente", "{r:?}");
+        assert_eq!(r.clipping_scope, "exclusivo", "{r:?}");
         assert_eq!(r.new_exports, 0, "{r:?}");
         assert_eq!(r.new_saves, 0, "{r:?}");
     }
@@ -770,9 +828,13 @@ mod tests {
             Some(meas(90000, Unit::Px)),
             VerdictKind::RecorteExclusivoPng,
             Some(Stage::Png),
+            &matrix(),
         );
         assert_eq!(no_bridge.status, OriginStatus::Missing, "{no_bridge:?}");
         assert_eq!(no_bridge.origin, None, "{no_bridge:?}");
+        assert_eq!(no_bridge.internal_presence, "ausente", "{no_bridge:?}");
+        assert_eq!(no_bridge.clipping_scope, "exclusivo", "{no_bridge:?}");
+        assert_eq!(no_bridge.clipped_destinations, vec!["png".to_string()], "{no_bridge:?}");
         assert_eq!(no_bridge.new_exports, 0, "{no_bridge:?}");
         assert_eq!(no_bridge.new_saves, 0, "{no_bridge:?}");
         assert!(
@@ -786,6 +848,7 @@ mod tests {
             Some(meas(90000, Unit::Px)),
             VerdictKind::RecorteExclusivoPng,
             Some(Stage::Png),
+            &matrix(),
         );
         assert_eq!(no_sample.status, OriginStatus::Missing, "{no_sample:?}");
         assert_eq!(no_sample.new_saves, 0, "{no_sample:?}");

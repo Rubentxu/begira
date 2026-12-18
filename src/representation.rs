@@ -23,16 +23,32 @@
 //! exportación desde el documento vivo invalida la comparación y
 //! pide una muestra equivalente sobre la copia (AC#3).
 //!
-//! Veredictos (exactamente uno por comparación): los cuatro que
-//! acotan el origen de un recorte o se niegan a acotarlo —
+//! Veredictos (exactamente uno por comparación): los que acotan
+//! el origen de un recorte o se niegan a acotarlo —
 //! `comparacion-invalida`, `estilo-sin-aplicar`,
-//! `desviacion-de-pantalla`, `recorte-exclusivo-png`— y, solo cuando
-//! no hay origen de recorte que acotar, tres desenlaces sin
-//! divergencia dañina: `equivalente-sin-recorte`,
-//! `equivalente-con-recorte`, `divergencia-sin-recorte`.
-//! Precedencia determinista: inválida > estilo > pantalla > PNG.
+//! `desviacion-de-pantalla`, `recorte-exclusivo-pantalla`,
+//! `recorte-exclusivo-svg`, `recorte-exclusivo-png`,
+//! `recorte-compartido`— y, solo cuando no hay origen de recorte
+//! que acotar en un destino único o compartido, tres desenlaces:
+//! `equivalente-sin-recorte`, `equivalente-con-recorte` (las tres
+//! etapas idénticas y recortadas) y `divergencia-sin-recorte`.
+//! Precedencia determinista: inválida > estilo > pantalla > matriz.
 //! Cada veredicto cita por etapa el estilo declarado y aplicado, la
 //! medida y la caja cotejadas y las equivalencias verificadas.
+//!
+//! BEG-063 — matriz de recorte por destino: junto al veredicto, el
+//! informe declara siempre el alcance (`clipping_scope`) y la
+//! lista de destinos que recortan y que no
+//! (`clipped_destinations`/`clean_destinations`), sobre la misma
+//! selección y revisión exigidas en las tres etapas. Con las tres
+//! banderas afirmables: ninguno recorta es `sin-recorte`, uno solo
+//! es `exclusivo` de ese destino, dos o más es `compartido`.
+//! Si la comparación es inválida (p. ej. escala incompatible) o
+//! falta alguna bandera, el alcance es `no-afirmable` y ambas
+//! listas van vacías: no se afirma recorte en ningún destino.
+//! Antes de BEG-063, «solo SVG» y «SVG+PNG» caían en
+//! `desviacion-de-pantalla` y «pantalla+SVG» en
+//! `divergencia-sin-recorte` en PNG: el alcance no se distinguía.
 
 use crate::clipping::{self, Measurement, Unit};
 use crate::nextdraw::{self, Stamp};
@@ -176,7 +192,12 @@ pub enum VerdictKind {
     ComparacionInvalida,
     EstiloSinAplicar,
     DesviacionDePantalla,
+    RecorteExclusivoPantalla,
+    RecorteExclusivoSvg,
     RecorteExclusivoPng,
+    /// Dos o más destinos recortan sin ser las tres etapas
+    /// idénticas recortadas (`equivalente-con-recorte`).
+    RecorteCompartido,
     EquivalenteSinRecorte,
     EquivalenteConRecorte,
     DivergenciaSinRecorte,
@@ -188,12 +209,65 @@ impl VerdictKind {
             VerdictKind::ComparacionInvalida => "comparacion-invalida",
             VerdictKind::EstiloSinAplicar => "estilo-sin-aplicar",
             VerdictKind::DesviacionDePantalla => "desviacion-de-pantalla",
+            VerdictKind::RecorteExclusivoPantalla => "recorte-exclusivo-pantalla",
+            VerdictKind::RecorteExclusivoSvg => "recorte-exclusivo-svg",
             VerdictKind::RecorteExclusivoPng => "recorte-exclusivo-png",
+            VerdictKind::RecorteCompartido => "recorte-compartido",
             VerdictKind::EquivalenteSinRecorte => "equivalente-sin-recorte",
             VerdictKind::EquivalenteConRecorte => "equivalente-con-recorte",
             VerdictKind::DivergenciaSinRecorte => "divergencia-sin-recorte",
         }
     }
+}
+
+/// Alcance del recorte entre los tres destinos (BEG-063): qué
+/// relación hay entre los destinos que recortan. `NoAfirmable`
+/// cuando la comparación es inválida o falta alguna bandera:
+/// ausencia de afirmación, nunca «sin recorte» inventado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClippingScope {
+    SinRecorte,
+    Exclusivo,
+    Compartido,
+    NoAfirmable,
+}
+
+impl ClippingScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClippingScope::SinRecorte => "sin-recorte",
+            ClippingScope::Exclusivo => "exclusivo",
+            ClippingScope::Compartido => "compartido",
+            ClippingScope::NoAfirmable => "no-afirmable",
+        }
+    }
+}
+
+/// Matriz de recorte por destino de una comparación: alcance y
+/// destinos que recortan / no recortan. Solo se afirma con las
+/// tres banderas presentes y sin razones de invalidez; en caso
+/// contrario es `NoAfirmable` con ambas listas vacías.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClippingMatrix {
+    pub scope: ClippingScope,
+    pub clipped_destinations: Vec<Stage>,
+    pub clean_destinations: Vec<Stage>,
+}
+
+impl ClippingMatrix {
+    /// `NoAfirmable` por defecto: ningún destino se afirma.
+    pub fn not_assertable() -> Self {
+        Self {
+            scope: ClippingScope::NoAfirmable,
+            clipped_destinations: Vec::new(),
+            clean_destinations: Vec::new(),
+        }
+    }
+}
+
+fn stage_list_json(stages: &[Stage]) -> String {
+    let names: Vec<String> = stages.iter().map(|s| json_string(s.as_str())).collect();
+    format!("[{}]", names.join(","))
 }
 
 /// Equivalencias verificadas muestra a muestra contra lo exigido.
@@ -234,6 +308,8 @@ pub struct Report {
     /// Qué muestra equivalente se pide cuando no se puede acotar.
     pub requested_sample: Option<String>,
     pub equivalence: Equivalence,
+    /// Matriz de recorte por destino (BEG-063): alcance y destinos.
+    pub clipping: ClippingMatrix,
     pub stages: Vec<StageReport>,
     /// La comparación nunca exporta: siempre 0 por construcción.
     pub new_exports: usize,
@@ -281,7 +357,7 @@ impl Report {
             })
             .collect();
         format!(
-            "{{\"state\":\"ok\",\"task\":\"BEG-019\",\"revision\":{},\"verdict\":{},\"stage\":{},\"causa_acotada\":{},\"invalid_reasons\":[{}],\"requested_sample\":{},\"equivalence\":{{\"font\":{},\"zoom\":{},\"scale\":{},\"revision\":{},\"destination\":{},\"identity\":{},\"link\":{},\"units\":{}}},\"stages\":[{}],\"new_exports\":{},\"dropped_fields\":[{}]}}",
+            "{{\"state\":\"ok\",\"task\":\"BEG-019\",\"revision\":{},\"verdict\":{},\"stage\":{},\"causa_acotada\":{},\"invalid_reasons\":[{}],\"requested_sample\":{},\"equivalence\":{{\"font\":{},\"zoom\":{},\"scale\":{},\"revision\":{},\"destination\":{},\"identity\":{},\"link\":{},\"units\":{}}},\"clipping_scope\":{},\"clipped_destinations\":{},\"clean_destinations\":{},\"stages\":[{}],\"new_exports\":{},\"dropped_fields\":[{}]}}",
             json_string(COMPARISON_REVISION),
             json_string(self.verdict.as_str()),
             self.stage
@@ -301,6 +377,9 @@ impl Report {
             self.equivalence.identity,
             self.equivalence.link,
             self.equivalence.units,
+            json_string(self.clipping.scope.as_str()),
+            stage_list_json(&self.clipping.clipped_destinations),
+            stage_list_json(&self.clipping.clean_destinations),
             stages.join(","),
             self.new_exports,
             self.dropped_fields
@@ -481,12 +560,6 @@ pub fn compare(request: &ComparisonRequest, samples: &[StageSample]) -> Report {
     stage_reports.sort_by_key(|r| r.stage);
 
     let by_stage = |stage: Stage| stage_reports.iter().find(|r| r.stage == stage);
-    let clip_of = |stage: Stage| {
-        clipped
-            .iter()
-            .find(|(s, _)| *s == stage)
-            .and_then(|(_, c)| *c)
-    };
 
     let requested_sample = if !reasons.is_empty() {
         Some(format!(
@@ -503,6 +576,45 @@ pub fn compare(request: &ComparisonRequest, samples: &[StageSample]) -> Report {
         None
     };
 
+    // Matriz BEG-063: solo se afirma con las tres banderas y sin
+    // invalidez (p. ej. escala incompatible deja todo sin afirmar,
+    // aunque alguna etapa aislada tenga bandera propia).
+    let clipping = if reasons.is_empty()
+        && Stage::ALL.iter().all(|st| {
+            clipped
+                .iter()
+                .find(|(s, _)| s == st)
+                .is_some_and(|(_, c)| c.is_some())
+        }) {
+        let clipped_destinations: Vec<Stage> = Stage::ALL
+            .iter()
+            .copied()
+            .filter(|st| {
+                clipped
+                    .iter()
+                    .find(|(s, _)| s == st)
+                    .is_some_and(|(_, c)| *c == Some(true))
+            })
+            .collect();
+        let clean_destinations: Vec<Stage> = Stage::ALL
+            .iter()
+            .copied()
+            .filter(|st| !clipped_destinations.contains(st))
+            .collect();
+        let scope = match clipped_destinations.len() {
+            0 => ClippingScope::SinRecorte,
+            1 => ClippingScope::Exclusivo,
+            _ => ClippingScope::Compartido,
+        };
+        ClippingMatrix {
+            scope,
+            clipped_destinations,
+            clean_destinations,
+        }
+    } else {
+        ClippingMatrix::not_assertable()
+    };
+
     let finish = |verdict: VerdictKind,
                   stage: Option<Stage>,
                   reasons: Vec<String>,
@@ -514,6 +626,7 @@ pub fn compare(request: &ComparisonRequest, samples: &[StageSample]) -> Report {
             invalid_reasons: reasons,
             requested_sample: requested,
             equivalence: equivalence.clone(),
+            clipping: clipping.clone(),
             stages: stage_reports.clone(),
             new_exports: 0,
             dropped_fields: Vec::new(),
@@ -555,12 +668,12 @@ pub fn compare(request: &ComparisonRequest, samples: &[StageSample]) -> Report {
         }
     };
 
-    // 3) Ya difiere en pantalla frente a la referencia SVG
-    //    (medida, caja o recorte): la etapa es la pantalla.
-    if screen.measured != svg.measured
-        || screen.available != svg.available
-        || clip_of(Stage::Screen) != clip_of(Stage::Svg)
-    {
+    // 3) La medida ya difiere en pantalla frente a la referencia
+    //    SVG: la etapa es la pantalla. Solo la medida manda aquí;
+    //    que la caja (y con ella el recorte) difiera entre destinos
+    //    es justo la matriz del paso 4, no una desviación de
+    //    pantalla (antes «solo SVG» se culpaba a pantalla).
+    if screen.measured != svg.measured {
         return finish(
             VerdictKind::DesviacionDePantalla,
             Some(Stage::Screen),
@@ -569,40 +682,47 @@ pub fn compare(request: &ComparisonRequest, samples: &[StageSample]) -> Report {
         );
     }
 
-    // 4) Pantalla y SVG equivalentes y el PNG corta: la etapa es PNG.
-    if clip_of(Stage::Png) == Some(true) && clip_of(Stage::Svg) == Some(false) {
-        return finish(
-            VerdictKind::RecorteExclusivoPng,
-            Some(Stage::Png),
-            Vec::new(),
-            None,
-        );
-    }
-
-    // Sin origen de recorte que acotar en una sola etapa.
+    // 4) Matriz de recorte por destino (BEG-063): las ocho
+    //    combinaciones se distinguen por destino; el alcance ya
+    //    viene calculado en `clipping` para cualquier veredicto.
     let all_equal = screen.measured == svg.measured
         && svg.measured == png.measured
         && screen.available == svg.available
         && svg.available == png.available;
-    if all_equal {
-        let clipped_any = clip_of(Stage::Screen) == Some(true);
+    let clipped_destinations = &clipping.clipped_destinations;
+    if clipped_destinations.is_empty() {
+        if all_equal {
+            return finish(VerdictKind::EquivalenteSinRecorte, None, Vec::new(), None);
+        }
+        // Sin recorte en ningún destino pero medida/caja distinta:
+        // la etapa es el primer destino que difiere de pantalla.
+        let divergent = [svg, png]
+            .into_iter()
+            .find(|r| r.measured != screen.measured || r.available != screen.available)
+            .map(|r| r.stage)
+            .unwrap_or(Stage::Png);
         return finish(
-            if clipped_any {
-                VerdictKind::EquivalenteConRecorte
-            } else {
-                VerdictKind::EquivalenteSinRecorte
-            },
-            None,
+            VerdictKind::DivergenciaSinRecorte,
+            Some(divergent),
             Vec::new(),
             None,
         );
     }
-    finish(
-        VerdictKind::DivergenciaSinRecorte,
-        Some(Stage::Png),
-        Vec::new(),
-        None,
-    )
+    if clipped_destinations.len() == 1 {
+        let only = clipped_destinations[0];
+        let verdict = match only {
+            Stage::Screen => VerdictKind::RecorteExclusivoPantalla,
+            Stage::Svg => VerdictKind::RecorteExclusivoSvg,
+            Stage::Png => VerdictKind::RecorteExclusivoPng,
+        };
+        return finish(verdict, Some(only), Vec::new(), None);
+    }
+    if all_equal {
+        // Las tres etapas idénticas y recortadas a la vez.
+        return finish(VerdictKind::EquivalenteConRecorte, None, Vec::new(), None);
+    }
+    // Dos o más destinos recortan (compartido): sin etapa única.
+    finish(VerdictKind::RecorteCompartido, None, Vec::new(), None)
 }
 
 // ── Entrada JSON (muestras ya disponibles, nunca una exportación) ──
