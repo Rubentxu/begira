@@ -238,3 +238,180 @@ fn draft_merges_two_views_repeat_is_idempotent_and_delivery_needs_permission() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Hallazgo BEG-059: como [`finding_json`] pero con reproducción
+/// propia por hallazgo y `app_version` declarada (BEG-053), para
+/// distinguir en el borrador persistido qué reproducción aportó
+/// cada invocación.
+fn finding_json_repro(
+    id: &str,
+    build: &str,
+    channel: &str,
+    step_id: &str,
+    created_at_ms: u64,
+    repro_first: &str,
+) -> String {
+    format!(
+        "{{\"schema\":\"begira.finding/1\",\"id\":\"{id}\",\"build\":\"{build}\",\"app_version\":\"app-ensayo-1.0\",\"created_at_ms\":{created_at_ms},\"instance\":\"inst-test\",\"journey\":\"locate-project\",\"step_id\":\"{step_id}\",\"channel\":\"{channel}\",\"silent\":false,\"mark_ids\":[7],\"authorized_fragments\":[\"criterio\",\"hechos\",\"hipotesis\",\"reproduccion\",\"marcas\"],\"omitted_fragments\":[\"pantalla\"],\"pantalla_lineas_no_guardadas\":3,\"criterio\":\"la pantalla muestra la carpeta del proyecto\",\"hechos\":{{\"channel\":\"{channel}\",\"outcome\":\"failure\",\"attribution\":\"autonomous\",\"reason\":\"screen_contradicts_condition\",\"evidence_present\":[\"screen\"],\"evidence_satisfied\":false,\"hints_emitted_before\":0,\"hints_emitted\":0,\"actions_emitted\":0,\"blocked_help_requests\":0,\"minimum_evidence_met\":false}},\"hipotesis\":[\"condition_contradicted_unconfirmed\"],\"reproduccion\":[\"{repro_first}\",\"Recorrer los pasos hasta el paso\"],\"marcas\":[{{\"mark_id\":7,\"frozen_at_ms\":123456,\"fact_count\":3,\"dropped_facts\":0,\"complete\":true}}],\"pantalla\":null,\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}"
+    )
+}
+
+fn read_single_proposal(dir: &Path) -> String {
+    let mut path: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("proposal-") && name.ends_with(".json") {
+            assert!(path.is_none(), "se esperaba un único borrador en {dir:?}");
+            path = Some(entry.path());
+        }
+    }
+    let path = path.expect("un borrador persistido");
+    std::fs::read_to_string(path).unwrap()
+}
+
+// BEG-059: invocaciones sucesivas del binario real —A (teclado),
+// A+B (teclado+terminal), B (terminal)— sobre la misma causa y
+// versión confirmadas conservan UN solo borrador con ambas
+// reproducciones y la prueba de cada canal, sin publicar. Un
+// cambio de versión posterior va aparte y pide revisión en ambos
+// borradores persistidos; una referencia omitida en la última
+// invocación queda fuera del contenido válido.
+#[test]
+fn successive_cli_drafts_keep_one_proposal_with_per_channel_tests() {
+    let base = std::env::temp_dir().join(format!("begira-proposal-beg059-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let findings_dir = base.join("hallazgos");
+    let proposals_dir = base.join("borradores");
+    std::fs::create_dir_all(&findings_dir).unwrap();
+    std::fs::write(
+        findings_dir.join("finding-111-1-0.json"),
+        finding_json_repro(
+            "finding-111-1-0",
+            "0.1.0",
+            "teclado",
+            "exportar",
+            100,
+            "pasos-A-teclado",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        findings_dir.join("finding-222-2-0.json"),
+        finding_json_repro(
+            "finding-222-2-0",
+            "0.1.0",
+            "terminal",
+            "exportar",
+            200,
+            "pasos-B-terminal",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        findings_dir.join("finding-333-3-0.json"),
+        finding_json_repro(
+            "finding-333-3-0",
+            "0.2.0",
+            "teclado",
+            "exportar",
+            300,
+            "pasos-C-otra-version",
+        ),
+    )
+    .unwrap();
+    let fd = findings_dir.to_string_lossy().into_owned();
+    let pd = proposals_dir.to_string_lossy().into_owned();
+    let cause = "regla:inspector:btn|componente:exportar-png|variante:";
+
+    let (ok, t1) = cli(&[
+        "finding", "draft", "--findings-dir", &fd, "--proposals-dir", &pd, "--id",
+        "finding-111-1-0", "--cause-key", cause,
+    ]);
+    assert!(ok, "invocación A: {t1}");
+    assert_eq!(count_proposals(&proposals_dir), 1, "tras A: un borrador");
+
+    let (ok, t2) = cli(&[
+        "finding", "draft", "--findings-dir", &fd, "--proposals-dir", &pd, "--id",
+        "finding-111-1-0", "--id", "finding-222-2-0", "--cause-key", cause,
+    ]);
+    assert!(ok, "invocación A+B: {t2}");
+    assert_eq!(
+        count_proposals(&proposals_dir),
+        1,
+        "tras A+B: sigue un solo borrador, sin fragmentar"
+    );
+
+    let (ok, t3) = cli(&[
+        "finding", "draft", "--findings-dir", &fd, "--proposals-dir", &pd, "--id",
+        "finding-222-2-0", "--cause-key", cause,
+    ]);
+    assert!(ok, "invocación B: {t3}");
+    assert_eq!(count_proposals(&proposals_dir), 1, "tras B: un solo borrador");
+
+    let persisted = read_single_proposal(&proposals_dir);
+    for needle in [
+        "finding-111-1-0",
+        "finding-222-2-0",
+        "pasos-A-teclado",
+        "pasos-B-terminal",
+        "\"canal\":\"teclado\"",
+        "\"canal\":\"terminal\"",
+        "\"publicado\":false",
+        "\"tareas_abiertas\":false",
+    ] {
+        assert!(persisted.contains(needle), "falta {needle}: {persisted}");
+    }
+
+    // Referencia omitida en la última invocación: queda fuera del
+    // contenido válido y consta solo como omitida.
+    let (ok, t4) = cli(&[
+        "finding", "draft", "--findings-dir", &fd, "--proposals-dir", &pd, "--id",
+        "finding-111-1-0", "--id", "finding-222-2-0", "--cause-key", cause,
+        "--code-ref", "src/exportar.rs@vieja99", "--revision", "abc123",
+    ]);
+    assert!(ok, "invocación con referencia omitida: {t4}");
+    assert_eq!(count_proposals(&proposals_dir), 1);
+    let persisted = read_single_proposal(&proposals_dir);
+    assert!(
+        !persisted.contains("\"revision_coincidente\":true"),
+        "ninguna referencia válida arrastrada: {persisted}"
+    );
+    assert!(
+        persisted.contains("\"ruta\":\"src/exportar.rs\",\"revision_observada\":\"vieja99\""),
+        "omitida declarada: {persisted}"
+    );
+
+    // Cambio de versión: borrador aparte; ambos persistidos piden
+    // revisión por otra versión de la misma causa.
+    let (ok, t5) = cli(&[
+        "finding", "draft", "--findings-dir", &fd, "--proposals-dir", &pd, "--id",
+        "finding-333-3-0", "--cause-key", cause,
+    ]);
+    assert!(ok, "invocación otra versión: {t5}");
+    assert_eq!(count_proposals(&proposals_dir), 2, "otra versión: segundo borrador");
+    let mut saw_new_version = false;
+    let mut saw_old_version = false;
+    for entry in std::fs::read_dir(&proposals_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("proposal-") && name.ends_with(".json")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path()).unwrap();
+        assert!(
+            text.contains("otra_version_de_la_misma_causa_sin_fusionar"),
+            "ambos piden revisión: {text}"
+        );
+        assert!(text.contains("\"requiere_revision\":true"), "{text}");
+        if text.contains("finding-333-3-0") {
+            saw_new_version = true;
+        }
+        if text.contains("finding-111-1-0") {
+            saw_old_version = true;
+        }
+    }
+    assert!(saw_new_version && saw_old_version, "ambas versiones persistidas");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -72,6 +72,24 @@
 //! su clave), no una inferencia nueva de este módulo: sin
 //! declaración, toda causa es incierta y nada se fusiona. La
 //! persistencia es local por identidad, como BEG-025.
+//!
+//! Invocaciones sucesivas (BEG-059): la identidad de un borrador
+//! confirmado deriva de la causa y la versión (build de Begira y
+//! versión de la aplicación declarada, BEG-053), no del conjunto
+//! de hallazgos de cada invocación. Guardar en el almacén un
+//! borrador cuya identidad ya existe fusiona las procedencias,
+//! las reproducciones conservadas y las pruebas por canal sin
+//! duplicar: A, A+B y B dejan UN solo borrador. Las referencias
+//! de código son de la invocación que guarda: una referencia
+//! omitida en esa invocación queda fuera del contenido y no se
+//! arrastra de otra. Si el almacén ya guarda otra versión de la
+//! misma causa, ambos borradores piden revisión. Cada canal
+//! presente propone su propia prueba en `pruebas_por_canal`
+//! (terminal→terminal real, teclado→BEG-026, ratón/agente según
+//! su canal fino; canal declarado `operator`→gesto fino
+//! registrado), incluida en el borrador sin publicar nada. Los
+//! ficheros anteriores a BEG-059 conservan su identidad antigua
+//! como huérfanos legibles: regenerar acuña la identidad nueva.
 
 #![allow(dead_code)]
 
@@ -204,36 +222,146 @@ pub struct EvidenceSection {
     pub pantalla_autorizada: Option<Vec<String>>,
 }
 
-/// Prueba de regresión propuesta: cita del escenario aislado de
-/// BEG-026 (rojo/verde por teclado real), con su descripción
-/// ejecutable equivalente. El escenario se ejecuta en su lab; el
-/// borrador no lo duplica.
+/// Prueba de regresión propuesta para un canal: la cita del
+/// escenario aislado de BEG-026 para el teclado, o la propuesta
+/// ejecutable del propio canal (BEG-059) cuando no hay arnés
+/// citado. El escenario se ejecuta en su lab; el borrador no lo
+/// duplica. `canal` nombra el canal fino de la prueba tal como
+/// consta en el borrador.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegressionProposal {
-    pub referencia: &'static str,
-    pub tarea: &'static str,
-    pub descripcion: &'static str,
+    pub canal: String,
+    pub referencia: String,
+    pub tarea: String,
+    pub descripcion: String,
     pub pasos: Vec<String>,
-    pub hallazgo_ensayo: &'static str,
-    pub informe: &'static str,
+    pub hallazgo_ensayo: String,
+    pub informe: String,
 }
 
-/// La prueba de regresión propuesta que lleva todo borrador: el
-/// escenario BEG-026, descrito de forma ejecutable.
+/// La prueba de regresión de teclado (BEG-026) que cita todo
+/// borrador con hallazgos de ese canal: el escenario descrito de
+/// forma ejecutable, sin duplicarlo.
 pub fn regression_proposal_beg026() -> RegressionProposal {
     RegressionProposal {
-        referencia: REGRESSION_REFERENCE,
-        tarea: "BEG-026",
-        descripcion: "Mismo escenario en contexto limpio y aislado (perfil nuevo, sin cookies ni storage heredados) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE), por el mismo canal de teclado real (Tab hasta el control + Enter): la regresión solo cuenta si la corregida alcanza el control y lo activa por teclado (contador de teclado == 1 y estado «vía teclado»). Un atajo por DOM no es sustituto válido del teclado.",
+        canal: "teclado".to_string(),
+        referencia: REGRESSION_REFERENCE.to_string(),
+        tarea: "BEG-026".to_string(),
+        descripcion: "Mismo escenario en contexto limpio y aislado (perfil nuevo, sin cookies ni storage heredados) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE), por el mismo canal de teclado real (Tab hasta el control + Enter): la regresión solo cuenta si la corregida alcanza el control y lo activa por teclado (contador de teclado == 1 y estado «vía teclado»). Un atajo por DOM no es sustituto válido del teclado.".to_string(),
         pasos: vec![
             "Reproducir la variante defectuosa y comprobar ROJO: el control bajo regresión no se alcanza ni se activa por el canal registrado (p. ej. Tab jamás lo enfoca; contador de teclado 0).".to_string(),
             "Aplicar la corrección y repetir el mismo escenario por el mismo canal: comprobar VERDE (el control se alcanza y se activa; contador de teclado 1).".to_string(),
             "Declarar inválido cualquier atajo sin el canal real (p. ej. click programático por DOM): no cuenta como regresión superada.".to_string(),
             format!("Ejecutar el arnés aislado: python3 {REGRESSION_REFERENCE} (informe: {REGRESSION_REPORT})."),
         ],
-        hallazgo_ensayo: REGRESSION_TRIAL_FINDING,
-        informe: REGRESSION_REPORT,
+        hallazgo_ensayo: REGRESSION_TRIAL_FINDING.to_string(),
+        informe: REGRESSION_REPORT.to_string(),
     }
+}
+
+/// La prueba de regresión propuesta para un canal concreto
+/// (BEG-059, AC#3): cada hallazgo propone la prueba de SU canal,
+/// ejercida por ese mismo canal real. El teclado cita el
+/// escenario BEG-026; los demás canales proponen su prueba
+/// ejecutable sin citar un arnés que no existe para ellos. El
+/// canal declarado `operator` (vocabulario de BEG-008/BEG-058)
+/// propone el gesto fino registrado en el hallazgo, porque sin
+/// canal fino no hay un único gesto que probar.
+pub fn regression_proposal_for_channel(canal: &str) -> RegressionProposal {
+    match canal {
+        "teclado" | "keyboard" => {
+            let mut p = regression_proposal_beg026();
+            p.canal = canal.to_string();
+            p
+        }
+        "terminal" => RegressionProposal {
+            canal: canal.to_string(),
+            referencia: String::new(),
+            tarea: String::new(),
+            descripcion: format!(
+                "Prueba del canal terminal por la terminal real, en contexto limpio y aislado (sesión nueva, sin estado heredado) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la misma secuencia escrita en la terminal alcanza el control y surte efecto en ambas. Un atajo que salte la terminal real (p. ej. invocar la API interna sin pasar por ella) no es sustituto válido."
+            ),
+            pasos: vec![
+                "Reproducir la variante defectuosa por terminal real (PTY) y comprobar ROJO: escribir en la terminal la secuencia o comando que ejerce la acción y contrastar la salida/estado con lo observado en el hallazgo (la acción no surte efecto).".to_string(),
+                "Aplicar la corrección y repetir exactamente la misma secuencia por la misma terminal real: comprobar VERDE (la terminal alcanza el control y la acción se completa con la salida esperada).".to_string(),
+                "Declarar inválido cualquier atajo sin la terminal real (p. ej. llamar la función interna directamente): no cuenta como regresión superada.".to_string(),
+            ],
+            hallazgo_ensayo: String::new(),
+            informe: String::new(),
+        },
+        "raton" | "mouse" => RegressionProposal {
+            canal: canal.to_string(),
+            referencia: String::new(),
+            tarea: String::new(),
+            descripcion: format!(
+                "Prueba del canal ratón con puntero real, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si el mismo gesto de puntero alcanza el control y lo activa en ambas. Un atajo por DOM (click programático) no es sustituto válido del puntero."
+            ),
+            pasos: vec![
+                "Reproducir la variante defectuosa con puntero real y comprobar ROJO: mover el puntero hasta el control y hacer clic; contrastar el resultado con lo observado en el hallazgo (el control no se alcanza o no se activa).".to_string(),
+                "Aplicar la corrección y repetir el mismo gesto de puntero real: comprobar VERDE (el control se alcanza y se activa con el mismo clic).".to_string(),
+                "Declarar inválido cualquier atajo sin puntero real (p. ej. click programático por DOM): no cuenta como regresión superada.".to_string(),
+            ],
+            hallazgo_ensayo: String::new(),
+            informe: String::new(),
+        },
+        "agente" | "agent" => RegressionProposal {
+            canal: canal.to_string(),
+            referencia: String::new(),
+            tarea: String::new(),
+            descripcion: format!(
+                "Prueba del canal agente ejecutando de verdad la acción anunciada por su herramienta, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la acción anunciada se ejecuta y alcanza el control en ambas. Anunciar sin ejecutar no cuenta como prueba del canal."
+            ),
+            pasos: vec![
+                "Reproducir la variante defectuosa por el canal agente y comprobar ROJO: que la herramienta anuncie y ejecute la misma acción del hallazgo; contrastar el resultado (el control no se alcanza o la acción no surte efecto).".to_string(),
+                "Aplicar la corrección y repetir la misma acción ejecutada por el agente: comprobar VERDE (la acción alcanza el control y se completa).".to_string(),
+                "Declarar inválido un anuncio sin ejecución: no cuenta como regresión superada.".to_string(),
+            ],
+            hallazgo_ensayo: String::new(),
+            informe: String::new(),
+        },
+        "operator" => RegressionProposal {
+            canal: canal.to_string(),
+            referencia: String::new(),
+            tarea: String::new(),
+            descripcion: format!(
+                "Prueba del canal declarado operator con el gesto fino registrado en el hallazgo (ratón o teclado real, según el canal fino conservado en el borrador), en contexto limpio y aislado sobre la variante defectuosa (ROJO) y la corregida (VERDE): el canal declarado agrupa ratón y teclado, así que la regresión se ejerce con el gesto fino del hallazgo, sin sustituirlo por un atajo."
+            ),
+            pasos: vec![
+                "Identificar el gesto fino del hallazgo (ratón o teclado) en los canales y procedencias de este borrador.".to_string(),
+                "Reproducir la variante defectuosa con ese gesto real y comprobar ROJO; aplicar la corrección, repetir el mismo gesto y comprobar VERDE.".to_string(),
+                "Declarar inválido cualquier atajo sin el gesto fino real: no cuenta como regresión superada.".to_string(),
+            ],
+            hallazgo_ensayo: String::new(),
+            informe: String::new(),
+        },
+        otro => RegressionProposal {
+            canal: otro.to_string(),
+            referencia: String::new(),
+            tarea: String::new(),
+            descripcion: format!(
+                "Prueba del canal {otro} por ese mismo canal real, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la misma acción ejercida por el canal {otro} alcanza el control en ambas variantes. Un atajo que salte el canal real no es sustituto válido."
+            ),
+            pasos: vec![
+                format!("Reproducir la variante defectuosa ejerciendo la acción por el canal {otro} real y comprobar ROJO, contrastando con lo observado en el hallazgo."),
+                format!("Aplicar la corrección y repetir la misma acción por el canal {otro} real: comprobar VERDE."),
+                "Declarar inválido cualquier atajo sin el canal real: no cuenta como regresión superada.".to_string(),
+            ],
+            hallazgo_ensayo: String::new(),
+            informe: String::new(),
+        },
+    }
+}
+
+/// Reproducción conservada de un hallazgo dentro del borrador
+/// (BEG-059): los pasos autorizados de ese hallazgo, con su
+/// identidad y canal. Un hallazgo sin fragmento `reproduccion`
+/// autorizado no aporta sección: nada se inventa desde otra
+/// procedencia.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReproductionSection {
+    pub finding_id: String,
+    pub canal: String,
+    pub pasos: Vec<String>,
 }
 
 /// Un borrador de propuesta para el equipo (AC#1): comportamiento
@@ -249,6 +377,11 @@ pub struct DraftProposal {
     /// Builds de los hallazgos del borrador (uno salvo la causa
     /// incierta, que tampoco mezcla; la otra versión va aparte).
     pub builds: Vec<String>,
+    /// Versiones de la aplicación declaradas por los hallazgos
+    /// (`None` si no se declaró alguna; BEG-053). Distintas de
+    /// `builds`: otra versión de la aplicación también separa el
+    /// borrador y pide revisión (BEG-059).
+    pub versiones_app: Vec<Option<String>>,
     /// Canales distintos observados, en orden de procedencia.
     pub canales: Vec<String>,
     /// Condición esperada (fragmento `criterio` autorizado), si
@@ -265,7 +398,17 @@ pub struct DraftProposal {
     /// procedencia (declarado, nunca silencioso).
     pub pasos_minimos_origen: &'static str,
     pub evidencia_depurada: Vec<EvidenceSection>,
+    /// Reproducción autorizada conservada por hallazgo
+    /// (BEG-059): la unión entre invocaciones sucesivas no pierde
+    /// los pasos de ningún hallazgo del borrador único.
+    pub reproducciones: Vec<ReproductionSection>,
+    /// Prueba principal del borrador: la del primer canal
+    /// presente (compatibilidad con el formato BEG-027, que citaba
+    /// siempre el escenario de teclado).
     pub prueba_regresion: RegressionProposal,
+    /// Una prueba de regresión por cada canal presente
+    /// (`canales`), ejercida por ese canal (BEG-059, AC#3).
+    pub pruebas_por_canal: Vec<RegressionProposal>,
     /// Referencias de código mostradas: solo con revisión
     /// coincidente.
     pub referencias_codigo: Vec<CodeRefShown>,
@@ -420,10 +563,14 @@ fn make_draft(
         }
     };
     let mut builds: Vec<String> = Vec::new();
+    let mut versiones_app: Vec<Option<String>> = Vec::new();
     let mut canales: Vec<String> = Vec::new();
     for f in &ordered {
         if !builds.contains(&f.build) {
             builds.push(f.build.clone());
+        }
+        if !versiones_app.contains(&f.app_version) {
+            versiones_app.push(f.app_version.clone());
         }
         if !canales.contains(&f.channel) {
             canales.push(f.channel.clone());
@@ -457,31 +604,64 @@ fn make_draft(
             pantalla_autorizada: f.pantalla.clone(),
         })
         .collect();
+    // Reproducción conservada por hallazgo (BEG-059): solo los
+    // pasos que cada hallazgo autorizó; lo omitido no aporta
+    // sección y jamás se rellena desde otra procedencia.
+    let reproducciones: Vec<ReproductionSection> = ordered
+        .iter()
+        .filter_map(|f| {
+            f.reproduccion.clone().map(|pasos| ReproductionSection {
+                finding_id: f.id.clone(),
+                canal: f.channel.clone(),
+                pasos,
+            })
+        })
+        .collect();
+    // Una prueba por canal presente (BEG-059, AC#3); la principal
+    // es la del primer canal, como citaba el formato BEG-027.
+    let pruebas_por_canal: Vec<RegressionProposal> = canales
+        .iter()
+        .map(|c| regression_proposal_for_channel(c))
+        .collect();
+    let prueba_regresion = pruebas_por_canal
+        .first()
+        .cloned()
+        .unwrap_or_else(regression_proposal_beg026);
     let (referencias_codigo, referencias_codigo_omitidas) =
         partition_code_refs(code_refs, revision_ref);
     let causa_part = match &causa_clave {
         Some(k) => k.clone(),
         None => format!("causa_incierta:{}", ordered[0].id),
     };
-    let finding_ids: Vec<String> = ordered.iter().map(|f| f.id.clone()).collect();
+    // Identidad por causa y versión (BEG-059): no incluye los
+    // hallazgos de cada invocación, para que A, A+B y B sobre la
+    // misma causa y versión confirmadas apunten al mismo
+    // borrador; al guardar, el almacén fusiona sin duplicar.
+    let app_part: Vec<String> = versiones_app
+        .iter()
+        .map(|v| v.clone().unwrap_or_default())
+        .collect();
     let canonical = format!(
         "{}|{}|{}",
         causa_part,
         builds.join(","),
-        finding_ids.join(",")
+        app_part.join(",")
     );
     let first = &ordered[0];
     DraftProposal {
         id: format!("proposal-{}", fnv1a_hex(&canonical)),
         titulo: format!("{} — paso {}", first.journey, first.step_id),
         builds,
+        versiones_app,
         canales,
         comportamiento_esperado: esperado,
         comportamiento_observado: observado,
         pasos_minimos,
         pasos_minimos_origen,
         evidencia_depurada,
-        prueba_regresion: regression_proposal_beg026(),
+        reproducciones,
+        prueba_regresion,
+        pruebas_por_canal,
         referencias_codigo,
         referencias_codigo_omitidas,
         causa_clase,
@@ -513,31 +693,43 @@ pub fn build_proposals(
             unique.push(input);
         }
     }
-    // Causas confirmadas presentes en más de una build: esas
-    // builds no se fusionan (borradores separados que piden
-    // revisión).
-    let mut builds_by_cause: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Causas confirmadas presentes en más de una versión: esas
+    // versiones no se fusionan (borradores separados que piden
+    // revisión). La versión es la pareja build + versión de la
+    // aplicación declarada (BEG-059, vocabulario BEG-053).
+    let mut versions_by_cause: BTreeMap<String, BTreeSet<(String, Option<String>)>> =
+        BTreeMap::new();
     for input in &unique {
         if let CauseClaim::Confirmed(key) = &input.cause {
-            builds_by_cause
+            versions_by_cause
                 .entry(key.as_str())
                 .or_default()
-                .insert(input.finding.build.clone());
+                .insert((
+                    input.finding.build.clone(),
+                    input.finding.app_version.clone(),
+                ));
         }
     }
-    let multi_build_causes: BTreeSet<String> = builds_by_cause
+    let multi_version_causes: BTreeSet<String> = versions_by_cause
         .iter()
-        .filter(|(_, builds)| builds.len() > 1)
+        .filter(|(_, versions)| versions.len() > 1)
         .map(|(k, _)| k.clone())
         .collect();
 
     let mut drafts: Vec<DraftProposal> = Vec::new();
-    let mut confirmed_order: Vec<(String, String)> = Vec::new();
-    let mut confirmed_groups: BTreeMap<(String, String), Vec<SavedFinding>> = BTreeMap::new();
+    let mut confirmed_order: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut confirmed_groups: BTreeMap<
+        (String, String, Option<String>),
+        Vec<SavedFinding>,
+    > = BTreeMap::new();
     for input in &unique {
         match &input.cause {
             CauseClaim::Confirmed(key) => {
-                let gkey = (key.as_str(), input.finding.build.clone());
+                let gkey = (
+                    key.as_str(),
+                    input.finding.build.clone(),
+                    input.finding.app_version.clone(),
+                );
                 if !confirmed_groups.contains_key(&gkey) {
                     confirmed_order.push(gkey.clone());
                 }
@@ -560,7 +752,7 @@ pub fn build_proposals(
     }
     for gkey in confirmed_order {
         let members = confirmed_groups.remove(&gkey).unwrap_or_default();
-        let extra: &[&str] = if multi_build_causes.contains(&gkey.0) {
+        let extra: &[&str] = if multi_version_causes.contains(&gkey.0) {
             &[MOTIVE_OTHER_VERSION]
         } else {
             &[]
@@ -629,17 +821,45 @@ impl DraftProposal {
                 )
             })
             .collect();
-        let regresion_pasos: Vec<String> =
-            self.prueba_regresion.pasos.iter().map(|p| json_string(p)).collect();
-        let regresion = format!(
-            "{{\"referencia\":{},\"tarea\":{},\"descripcion\":{},\"pasos\":[{}],\"hallazgo_ensayo\":{},\"informe\":{}}}",
-            json_string(self.prueba_regresion.referencia),
-            json_string(self.prueba_regresion.tarea),
-            json_string(self.prueba_regresion.descripcion),
-            regresion_pasos.join(","),
-            json_string(self.prueba_regresion.hallazgo_ensayo),
-            json_string(self.prueba_regresion.informe),
-        );
+        fn regresion_json(p: &RegressionProposal) -> String {
+            let pasos: Vec<String> = p.pasos.iter().map(|s| json_string(s)).collect();
+            format!(
+                "{{\"canal\":{},\"referencia\":{},\"tarea\":{},\"descripcion\":{},\"pasos\":[{}],\"hallazgo_ensayo\":{},\"informe\":{}}}",
+                json_string(&p.canal),
+                json_string(&p.referencia),
+                json_string(&p.tarea),
+                json_string(&p.descripcion),
+                pasos.join(","),
+                json_string(&p.hallazgo_ensayo),
+                json_string(&p.informe),
+            )
+        }
+        let regresion = regresion_json(&self.prueba_regresion);
+        let pruebas: Vec<String> = self
+            .pruebas_por_canal
+            .iter()
+            .map(regresion_json)
+            .collect();
+        let versiones_app: Vec<String> = self
+            .versiones_app
+            .iter()
+            .map(|v| match v {
+                Some(s) => json_string(s),
+                None => "null".to_string(),
+            })
+            .collect();
+        let reproducciones: Vec<String> = self
+            .reproducciones
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"finding_id\":{},\"canal\":{},\"pasos\":{}}}",
+                    json_string(&r.finding_id),
+                    json_string(&r.canal),
+                    strings_json(&r.pasos)
+                )
+            })
+            .collect();
         let mostradas: Vec<String> = self
             .referencias_codigo
             .iter()
@@ -685,18 +905,21 @@ impl DraftProposal {
             })
             .collect();
         format!(
-            "{{\"schema\":{},\"id\":{},\"titulo\":{},\"builds\":{},\"canales\":{},\"comportamiento_esperado\":{},\"comportamiento_observado\":{},\"pasos_minimos\":{},\"pasos_minimos_origen\":{},\"evidencia_depurada\":[{}],\"prueba_regresion\":{},\"referencias_codigo\":[{}],\"referencias_codigo_omitidas\":[{}],\"causa\":{{\"clase\":{},\"clave\":{}}},\"hallazgos\":[{}],\"requiere_revision\":{},\"motivos_revision\":{},\"estado\":{},\"publicado\":false,\"tareas_abiertas\":false,\"entrega\":{{\"permiso_explicito\":false,\"destinos_posibles\":[\"ux-research\",\"backlog\"],\"nota\":{}}}}}",
+            "{{\"schema\":{},\"id\":{},\"titulo\":{},\"builds\":{},\"versiones_app\":[{}],\"canales\":{},\"comportamiento_esperado\":{},\"comportamiento_observado\":{},\"pasos_minimos\":{},\"pasos_minimos_origen\":{},\"evidencia_depurada\":[{}],\"reproducciones\":[{}],\"prueba_regresion\":{},\"pruebas_por_canal\":[{}],\"referencias_codigo\":[{}],\"referencias_codigo_omitidas\":[{}],\"causa\":{{\"clase\":{},\"clave\":{}}},\"hallazgos\":[{}],\"requiere_revision\":{},\"motivos_revision\":{},\"estado\":{},\"publicado\":false,\"tareas_abiertas\":false,\"entrega\":{{\"permiso_explicito\":false,\"destinos_posibles\":[\"ux-research\",\"backlog\"],\"nota\":{}}}}}",
             json_string(SCHEMA),
             json_string(&self.id),
             json_string(&self.titulo),
             strings_json(&self.builds),
+            versiones_app.join(","),
             strings_json(&self.canales),
             esperado,
             observado,
             strings_json(&self.pasos_minimos),
             json_string(self.pasos_minimos_origen),
             evidencia.join(","),
+            reproducciones.join(","),
             regresion,
+            pruebas.join(","),
             mostradas.join(","),
             omitidas.join(","),
             json_string(self.causa_clase),
@@ -758,6 +981,18 @@ impl DraftProposal {
             "\nOrigen de los pasos: {}.\n",
             self.pasos_minimos_origen
         ));
+        out.push_str("\n## Reproducciones conservadas por hallazgo\n\n");
+        if self.reproducciones.is_empty() {
+            out.push_str("Ningún hallazgo autorizó su reproducción: ninguna sección.\n");
+        } else {
+            for r in &self.reproducciones {
+                out.push_str(&format!("### Hallazgo {} (canal {})\n\n", r.finding_id, r.canal));
+                for (i, s) in r.pasos.iter().enumerate() {
+                    out.push_str(&format!("{}. {}\n", i + 1, s));
+                }
+                out.push('\n');
+            }
+        }
         out.push_str("\n## Evidencia depurada\n\n");
         for e in &self.evidencia_depurada {
             let names = |fs: &[crate::findings::Fragment]| {
@@ -814,6 +1049,15 @@ impl DraftProposal {
             "\nHallazgo de ensayo: {}; informe: {}.\n",
             self.prueba_regresion.hallazgo_ensayo, self.prueba_regresion.informe
         ));
+        out.push_str("\n### Pruebas por canal\n\n");
+        for p in &self.pruebas_por_canal {
+            out.push_str(&format!("#### Canal {}\n\n", p.canal));
+            out.push_str(&format!("{}\n\n", p.descripcion));
+            for (i, s) in p.pasos.iter().enumerate() {
+                out.push_str(&format!("{}. {}\n", i + 1, s));
+            }
+            out.push('\n');
+        }
         out.push_str("\n## Referencias de código\n\n");
         if self.referencias_codigo.is_empty() {
             out.push_str("Ninguna referencia mostrada: solo se muestran las de revisión coincidente.\n");
@@ -881,28 +1125,35 @@ impl DraftProposal {
         let regresion_obj = jget(obj, "prueba_regresion")
             .and_then(|v| v.as_object())
             .ok_or_else(corrupt)?;
-        if jstr(regresion_obj, "referencia").as_deref() != Some(REGRESSION_REFERENCE) {
-            return Err(ProposalError::Corrupt);
-        }
-        let prueba_regresion = RegressionProposal {
-            referencia: REGRESSION_REFERENCE,
-            tarea: "BEG-026",
-            descripcion: "Mismo escenario en contexto limpio y aislado (perfil nuevo, sin cookies ni storage heredados) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE), por el mismo canal de teclado real (Tab hasta el control + Enter): la regresión solo cuenta si la corregida alcanza el control y lo activa por teclado (contador de teclado == 1 y estado «vía teclado»). Un atajo por DOM no es sustituto válido del teclado.",
-            pasos: jstrs(regresion_obj, "pasos").ok_or_else(corrupt)?,
-            hallazgo_ensayo: REGRESSION_TRIAL_FINDING,
-            informe: REGRESSION_REPORT,
+        let prueba_regresion = jregresion(regresion_obj)?;
+        // BEG-059 tolerante con ficheros anteriores: sin
+        // `pruebas_por_canal` la principal hace de única; sin
+        // `reproducciones` ni `versiones_app`, listas vacías.
+        let pruebas_por_canal = match jget(obj, "pruebas_por_canal") {
+            Some(Json::Arr(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(jregresion(item.as_object().ok_or_else(corrupt)?)?);
+                }
+                out
+            }
+            Some(_) => return Err(ProposalError::Corrupt),
+            None => vec![prueba_regresion.clone()],
         };
         Ok(DraftProposal {
             id,
             titulo: jstr(obj, "titulo").ok_or_else(corrupt)?,
             builds: jstrs(obj, "builds").ok_or_else(corrupt)?,
+            versiones_app: jversiones_app(obj)?,
             canales: jstrs(obj, "canales").ok_or_else(corrupt)?,
             comportamiento_esperado: jopt_str(obj, "comportamiento_esperado")?,
             comportamiento_observado: jhechos(obj)?,
             pasos_minimos: jstrs(obj, "pasos_minimos").ok_or_else(corrupt)?,
             pasos_minimos_origen: pasos_origen,
             evidencia_depurada: jevidencia(obj)?,
+            reproducciones: jreproducciones(obj)?,
             prueba_regresion,
+            pruebas_por_canal,
             referencias_codigo: jmostradas(obj)?,
             referencias_codigo_omitidas: jomitidas(obj)?,
             causa_clase,
@@ -1105,6 +1356,67 @@ fn jomitidas(obj: &[(String, Json)]) -> Result<Vec<CodeRefOmitted>, ProposalErro
     Ok(out)
 }
 
+/// Parsea una prueba de regresión (principal o por canal). Los
+/// ficheros anteriores a BEG-059 no llevan `canal`: se entiende
+/// teclado, y su referencia debe ser la del escenario BEG-026,
+/// como exigía el formato BEG-027. Un canal sin arnés citado
+/// lleva referencia vacía declarada.
+fn jregresion(obj: &[(String, Json)]) -> Result<RegressionProposal, ProposalError> {
+    let corrupt = || ProposalError::Corrupt;
+    let canal = jstr(obj, "canal").unwrap_or_else(|| "teclado".to_string());
+    let referencia = jstr(obj, "referencia").ok_or_else(corrupt)?;
+    if canal == "teclado" && referencia != REGRESSION_REFERENCE {
+        return Err(ProposalError::Corrupt);
+    }
+    Ok(RegressionProposal {
+        canal,
+        referencia,
+        tarea: jstr(obj, "tarea").ok_or_else(corrupt)?,
+        descripcion: jstr(obj, "descripcion").ok_or_else(corrupt)?,
+        pasos: jstrs(obj, "pasos").ok_or_else(corrupt)?,
+        hallazgo_ensayo: jstr(obj, "hallazgo_ensayo").unwrap_or_default(),
+        informe: jstr(obj, "informe").unwrap_or_default(),
+    })
+}
+
+fn jversiones_app(obj: &[(String, Json)]) -> Result<Vec<Option<String>>, ProposalError> {
+    match jget(obj, "versiones_app") {
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Null => out.push(None),
+                    Json::Str(s) => out.push(Some(s.clone())),
+                    _ => return Err(ProposalError::Corrupt),
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ProposalError::Corrupt),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn jreproducciones(obj: &[(String, Json)]) -> Result<Vec<ReproductionSection>, ProposalError> {
+    let corrupt = || ProposalError::Corrupt;
+    match jget(obj, "reproducciones") {
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let r = item.as_object().ok_or_else(corrupt)?;
+                out.push(ReproductionSection {
+                    finding_id: jstr(r, "finding_id").ok_or_else(corrupt)?,
+                    canal: jstr(r, "canal").unwrap_or_default(),
+                    pasos: jstrs(r, "pasos").ok_or_else(corrupt)?,
+                });
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ProposalError::Corrupt),
+        None => Ok(Vec::new()),
+    }
+}
+
 fn jhallazgos(obj: &[(String, Json)]) -> Result<Vec<FindingProvenance>, ProposalError> {
     let corrupt = || ProposalError::Corrupt;
     let items = match jget(obj, "hallazgos") {
@@ -1159,12 +1471,133 @@ impl ProposalError {
     }
 }
 
+fn add_motive(draft: &mut DraftProposal, motivo: &str) {
+    if !draft.motivos_revision.iter().any(|m| m == motivo) {
+        draft.motivos_revision.push(motivo.to_string());
+    }
+    draft.requiere_revision = !draft.motivos_revision.is_empty();
+}
+
+/// Versión efectiva para comparar dos borradores de la misma
+/// causa: builds y versiones de aplicación declaradas. Un
+/// fichero anterior a BEG-059 sin `versiones_app` cuenta como
+/// sin declarar (`[None]`), nunca como otra versión distinta.
+fn effective_version(draft: &DraftProposal) -> (Vec<String>, Vec<Option<String>>) {
+    let app = if draft.versiones_app.is_empty() {
+        vec![None]
+    } else {
+        draft.versiones_app.clone()
+    };
+    (draft.builds.clone(), app)
+}
+
+/// Fusiona `incoming` en `existing` (misma identidad, luego
+/// misma causa y versión confirmadas; BEG-059): une
+/// procedencias, evidencia, reproducciones y pruebas por canal
+/// sin duplicar por identidad de hallazgo o canal, y completa
+/// esperado/observado si faltaban. Las referencias de código
+/// son de la invocación entrante: una referencia omitida ahí
+/// queda fuera del contenido y no se arrastra de la anterior.
+fn merge_draft_into(existing: &mut DraftProposal, incoming: &DraftProposal) {
+    for h in &incoming.hallazgos {
+        if !existing.hallazgos.iter().any(|e| e.finding_id == h.finding_id) {
+            existing.hallazgos.push(h.clone());
+        }
+    }
+    for e in &incoming.evidencia_depurada {
+        if !existing
+            .evidencia_depurada
+            .iter()
+            .any(|x| x.finding_id == e.finding_id)
+        {
+            existing.evidencia_depurada.push(e.clone());
+        }
+    }
+    for r in &incoming.reproducciones {
+        if !existing
+            .reproducciones
+            .iter()
+            .any(|x| x.finding_id == r.finding_id)
+        {
+            existing.reproducciones.push(r.clone());
+        }
+    }
+    for c in &incoming.canales {
+        if !existing.canales.contains(c) {
+            existing.canales.push(c.clone());
+        }
+    }
+    for b in &incoming.builds {
+        if !existing.builds.contains(b) {
+            existing.builds.push(b.clone());
+        }
+    }
+    for v in &incoming.versiones_app {
+        if !existing.versiones_app.contains(v) {
+            existing.versiones_app.push(v.clone());
+        }
+    }
+    if existing.comportamiento_esperado.is_none() {
+        existing.comportamiento_esperado = incoming.comportamiento_esperado.clone();
+    }
+    if existing.comportamiento_observado.is_none() {
+        existing.comportamiento_observado = incoming.comportamiento_observado.clone();
+    }
+    if existing.pasos_minimos_origen == "procedencia"
+        && incoming.pasos_minimos_origen != "procedencia"
+    {
+        existing.pasos_minimos = incoming.pasos_minimos.clone();
+        existing.pasos_minimos_origen = incoming.pasos_minimos_origen;
+    }
+    for p in &incoming.pruebas_por_canal {
+        if !existing.pruebas_por_canal.iter().any(|x| x.canal == p.canal) {
+            existing.pruebas_por_canal.push(p.clone());
+        }
+    }
+    if let Some(first) = existing.pruebas_por_canal.first() {
+        existing.prueba_regresion = first.clone();
+    }
+    existing.referencias_codigo = incoming.referencias_codigo.clone();
+    existing.referencias_codigo_omitidas = incoming.referencias_codigo_omitidas.clone();
+    for m in &incoming.motivos_revision {
+        if !existing.motivos_revision.contains(m) {
+            existing.motivos_revision.push(m.clone());
+        }
+    }
+    if existing.comportamiento_esperado.is_some() {
+        existing
+            .motivos_revision
+            .retain(|m| m != MOTIVE_MISSING_EXPECTED);
+    }
+    if existing.comportamiento_observado.is_some() {
+        existing
+            .motivos_revision
+            .retain(|m| m != MOTIVE_MISSING_OBSERVED);
+    }
+    existing.requiere_revision = !existing.motivos_revision.is_empty();
+    if let Some(earliest) = existing
+        .hallazgos
+        .iter()
+        .min_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.finding_id.cmp(&b.finding_id))
+        })
+        .cloned()
+    {
+        existing.titulo = format!("{} — paso {}", earliest.journey, earliest.step_id);
+    }
+}
+
 /// Almacén local de borradores: un directorio, un fichero
 /// `<identidad>.json` por borrador (`0600`, escritura por
 /// renombre desde un temporal del mismo directorio), como el
 /// almacén de hallazgos de BEG-025 pero para borradores. Guardar
 /// el mismo borrador (identidad determinista) sobrescribe su
 /// propio fichero: regenerar un caso repetido no lo duplica.
+/// Guardar un borrador de la misma causa y versión ya guardado
+/// lo actualiza en el mismo fichero fusionando sin duplicar
+/// (BEG-059, ver [`merge_draft_into`]).
 pub struct ProposalStore {
     dir: PathBuf,
 }
@@ -1195,7 +1628,7 @@ impl ProposalStore {
     /// Persiste el borrador en su propio fichero (temporal +
     /// renombre, como BEG-025). Es la única escritura de este
     /// módulo fuera de memoria, y queda dentro del almacén local.
-    pub fn save(&self, draft: &DraftProposal) -> Result<(), ProposalError> {
+    fn save_raw(&self, draft: &DraftProposal) -> Result<(), ProposalError> {
         let path = self.path_for(&draft.id)?;
         let tmp = self.dir.join(format!("{}.tmp", draft.id));
         std::fs::write(&tmp, format!("{}\n", draft.to_json()))
@@ -1206,6 +1639,53 @@ impl ProposalStore {
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
         std::fs::rename(&tmp, &path).map_err(|e| ProposalError::Io(e.to_string()))
+    }
+
+    /// Persiste el borrador actualizando el único de su causa y
+    /// versión si ya existe (BEG-059): fusiona sin duplicar en el
+    /// mismo fichero. Si el almacén ya guarda otra versión de la
+    /// misma causa confirmada, este borrador y aquel piden
+    /// revisión por la otra versión, sin mezclarlos jamás. Un
+    /// borrador de causa incierta nunca se fusiona con otro.
+    pub fn save(&self, draft: &DraftProposal) -> Result<(), ProposalError> {
+        let mut merged = match self.get(&draft.id) {
+            Ok(mut existing) => {
+                merge_draft_into(&mut existing, draft);
+                existing
+            }
+            Err(_) => draft.clone(),
+        };
+        let mut siblings: Vec<DraftProposal> = Vec::new();
+        if merged.causa_clase == "confirmada" {
+            if let Some(clave) = merged.causa_clave.clone() {
+                if let Ok((all, _)) = self.load_all() {
+                    for other in all {
+                        if other.id == merged.id || other.causa_clase != "confirmada" {
+                            continue;
+                        }
+                        if other.causa_clave.as_deref() != Some(clave.as_str()) {
+                            continue;
+                        }
+                        if effective_version(&other) == effective_version(&merged) {
+                            continue;
+                        }
+                        add_motive(&mut merged, MOTIVE_OTHER_VERSION);
+                        if !other
+                            .motivos_revision
+                            .contains(&MOTIVE_OTHER_VERSION.to_string())
+                        {
+                            let mut updated = other;
+                            add_motive(&mut updated, MOTIVE_OTHER_VERSION);
+                            siblings.push(updated);
+                        }
+                    }
+                }
+            }
+        }
+        for sibling in &siblings {
+            self.save_raw(sibling)?;
+        }
+        self.save_raw(&merged)
     }
 
     /// Recupera un borrador por identidad.
@@ -1781,6 +2261,344 @@ mod tests {
         assert_eq!(Destino::parse("ux-research"), Some(Destino::UxResearch));
         assert_eq!(Destino::parse("backlog"), Some(Destino::Backlog));
         assert_eq!(Destino::parse("issues"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_store(tag: &str) -> (std::path::PathBuf, ProposalStore) {
+        let dir = std::env::temp_dir()
+            .join(format!("begira-proposal-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ProposalStore::new(&dir);
+        (dir, store)
+    }
+
+    fn one(
+        inputs: &[ProposalInput],
+        refs: &[CodeRefInput],
+        rev: Option<&str>,
+    ) -> DraftProposal {
+        let drafts = build_proposals(inputs, refs, rev);
+        assert_eq!(drafts.len(), 1, "se esperaba un solo borrador: {drafts:?}");
+        drafts.into_iter().next().unwrap()
+    }
+
+    // BEG-059 (AC#1): tres invocaciones sucesivas sobre la misma
+    // causa y versión confirmadas —A, luego A+B, luego B— conservan
+    // UN solo borrador con las reproducciones de ambos hallazgos,
+    // sin fragmentar ni duplicar.
+    #[test]
+    fn successive_invocations_keep_single_draft_with_all_reproductions() {
+        let a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let b = full("finding-222-2-0", "0.1.0", "terminal", "exportar", 200);
+        let (dir, store) = temp_store("beg059-succ");
+        let d_a = one(
+            &[ProposalInput {
+                finding: a.clone(),
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        store.save(&d_a).unwrap();
+        let d_ab = one(
+            &[
+                ProposalInput {
+                    finding: a.clone(),
+                    cause: confirmed(),
+                },
+                ProposalInput {
+                    finding: b.clone(),
+                    cause: confirmed(),
+                },
+            ],
+            &[],
+            None,
+        );
+        store.save(&d_ab).unwrap();
+        let d_b = one(
+            &[ProposalInput {
+                finding: b,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        store.save(&d_b).unwrap();
+        assert_eq!(d_ab.id, d_a.id, "identidad estable A frente a A+B");
+        assert_eq!(d_b.id, d_a.id, "identidad estable A frente a B");
+        let (all, corrupt) = store.load_all().unwrap();
+        assert_eq!(corrupt, 0);
+        assert_eq!(all.len(), 1, "tres invocaciones sucesivas: un solo borrador");
+        let d = &all[0];
+        assert_eq!(d.hallazgos.len(), 2, "ambas procedencias, sin duplicar");
+        let json = d.to_json();
+        for needle in [
+            "finding-111-1-0",
+            "finding-222-2-0",
+            "Iniciar el caso en el canal teclado",
+            "Iniciar el caso en el canal terminal",
+            "\"canales\":[\"teclado\",\"terminal\"]",
+            "\"publicado\":false",
+        ] {
+            assert!(json.contains(needle), "falta {needle}: {json}");
+        }
+        assert!(
+            !d.requiere_revision,
+            "misma causa y versión confirmadas no piden revisión: {:?}",
+            d.motivos_revision
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // BEG-059 (AC#2): un cambio de versión entre invocaciones
+    // sucesivas no mezcla en silencio: borradores separados y
+    // ambos piden revisión.
+    #[test]
+    fn version_change_across_invocations_asks_review_without_merging() {
+        let a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let c = full("finding-333-3-0", "0.2.0", "teclado", "exportar", 300);
+        let (dir, store) = temp_store("beg059-ver");
+        store
+            .save(&one(
+                &[ProposalInput {
+                    finding: a,
+                    cause: confirmed(),
+                }],
+                &[],
+                None,
+            ))
+            .unwrap();
+        store
+            .save(&one(
+                &[ProposalInput {
+                    finding: c,
+                    cause: confirmed(),
+                }],
+                &[],
+                None,
+            ))
+            .unwrap();
+        let (all, _) = store.load_all().unwrap();
+        assert_eq!(all.len(), 2, "versión distinta: borradores separados");
+        for d in &all {
+            assert!(d.requiere_revision, "pide revisión: {}", d.id);
+            assert!(
+                d.motivos_revision
+                    .contains(&MOTIVE_OTHER_VERSION.to_string()),
+                "{}: {:?}",
+                d.id,
+                d.motivos_revision
+            );
+            assert_eq!(d.hallazgos.len(), 1, "sin mezclar versiones");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // BEG-059 (AC#2, vocabulario BEG-053): la versión de la
+    // aplicación declarada también separa; no se fusiona en
+    // silencio una causa vista en dos versiones de la aplicación.
+    #[test]
+    fn app_version_change_separates_and_asks_review() {
+        let mut a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        a.app_version = Some("app-1.0".to_string());
+        let mut b = full("finding-222-2-0", "0.1.0", "teclado", "exportar", 200);
+        b.app_version = Some("app-2.0".to_string());
+        let drafts = build_proposals(
+            &[
+                ProposalInput {
+                    finding: a,
+                    cause: confirmed(),
+                },
+                ProposalInput {
+                    finding: b,
+                    cause: confirmed(),
+                },
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(drafts.len(), 2, "otra versión de la aplicación: separados");
+        assert_ne!(drafts[0].id, drafts[1].id);
+        for d in &drafts {
+            assert!(d.requiere_revision, "pide revisión: {}", d.id);
+            assert!(
+                d.motivos_revision
+                    .contains(&MOTIVE_OTHER_VERSION.to_string()),
+                "{}: {:?}",
+                d.id,
+                d.motivos_revision
+            );
+        }
+    }
+
+    // BEG-059 (AC#2): una referencia omitida en la última
+    // invocación queda fuera del contenido del borrador único:
+    // no se arrastra la referencia válida de otra invocación.
+    #[test]
+    fn omitted_reference_is_not_dragged_into_the_merged_draft() {
+        let a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let b = full("finding-222-2-0", "0.1.0", "terminal", "exportar", 200);
+        let (dir, store) = temp_store("beg059-ref");
+        let ok_refs = vec![CodeRefInput {
+            path: "src/exportar.rs".to_string(),
+            observed_revision: "abc123".to_string(),
+        }];
+        let d1 = one(
+            &[ProposalInput {
+                finding: a.clone(),
+                cause: confirmed(),
+            }],
+            &ok_refs,
+            Some("abc123"),
+        );
+        assert_eq!(d1.referencias_codigo.len(), 1, "coincidente mostrada");
+        store.save(&d1).unwrap();
+        let bad_refs = vec![CodeRefInput {
+            path: "src/exportar.rs".to_string(),
+            observed_revision: "vieja99".to_string(),
+        }];
+        let d2 = one(
+            &[
+                ProposalInput {
+                    finding: a,
+                    cause: confirmed(),
+                },
+                ProposalInput {
+                    finding: b,
+                    cause: confirmed(),
+                },
+            ],
+            &bad_refs,
+            Some("abc123"),
+        );
+        store.save(&d2).unwrap();
+        let (all, _) = store.load_all().unwrap();
+        assert_eq!(all.len(), 1, "un solo borrador para la causa y versión");
+        let d = &all[0];
+        assert!(
+            d.referencias_codigo.is_empty(),
+            "la omitida queda fuera, sin arrastrar la válida anterior: {:?}",
+            d.referencias_codigo
+        );
+        assert_eq!(d.referencias_codigo_omitidas.len(), 1);
+        let json = d.to_json();
+        assert!(
+            !json.contains("\"revision_coincidente\":true"),
+            "ninguna referencia válida arrastrada: {json}"
+        );
+        assert!(
+            json.contains("\"ruta\":\"src/exportar.rs\""),
+            "la omitida consta declarada: {json}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // BEG-059 (AC#3): cada hallazgo propone la prueba de SU canal
+    // —terminal propone una de terminal real, teclado la de
+    // teclado de BEG-026— incluida en el borrador sin publicar.
+    #[test]
+    fn each_channel_proposes_its_own_regression_test_without_publishing() {
+        let term = full("finding-222-2-0", "0.1.0", "terminal", "exportar", 200);
+        let d = one(
+            &[ProposalInput {
+                finding: term,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        let json = d.to_json();
+        assert!(json.contains("\"pruebas_por_canal\":[{"), "lista por canal: {json}");
+        assert!(json.contains("\"canal\":\"terminal\""), "prueba de terminal: {json}");
+        assert!(
+            json.contains("terminal real"),
+            "ejercida por la terminal real: {json}"
+        );
+        assert!(json.contains("\"publicado\":false"), "{json}");
+        assert!(json.contains("\"tareas_abiertas\":false"), "{json}");
+        let md = d.to_markdown();
+        assert!(md.contains("terminal"), "markdown por canal: {md}");
+        assert!(!md.contains(SENTINEL), "centinela ausente: {md}");
+
+        let kb = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let d2 = one(
+            &[ProposalInput {
+                finding: kb,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        let json2 = d2.to_json();
+        assert!(json2.contains("\"canal\":\"teclado\""), "prueba de teclado: {json2}");
+        assert!(
+            json2.contains("lab/026-regresion/run_regression.py"),
+            "{json2}"
+        );
+
+        let a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let b = full("finding-222-2-0", "0.1.0", "terminal", "exportar", 200);
+        let both = build_proposals(
+            &[
+                ProposalInput {
+                    finding: a,
+                    cause: confirmed(),
+                },
+                ProposalInput {
+                    finding: b,
+                    cause: confirmed(),
+                },
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(both.len(), 1, "un solo borrador mixto");
+        let j = both[0].to_json();
+        assert!(
+            j.contains("\"canal\":\"teclado\"") && j.contains("\"canal\":\"terminal\""),
+            "ambas pruebas por canal en el borrador único: {j}"
+        );
+    }
+
+    // BEG-059 (AC#2, control): la causa incierta entre invocaciones
+    // sucesivas tampoco fusiona jamás y siempre pide revisión.
+    #[test]
+    fn uncertain_cause_across_invocations_never_merges() {
+        let a = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let b = full("finding-222-2-0", "0.1.0", "terminal", "exportar", 200);
+        let (dir, store) = temp_store("beg059-unc");
+        store
+            .save(&one(
+                &[ProposalInput {
+                    finding: a,
+                    cause: CauseClaim::Uncertain,
+                }],
+                &[],
+                None,
+            ))
+            .unwrap();
+        store
+            .save(&one(
+                &[ProposalInput {
+                    finding: b,
+                    cause: CauseClaim::Uncertain,
+                }],
+                &[],
+                None,
+            ))
+            .unwrap();
+        let (all, _) = store.load_all().unwrap();
+        assert_eq!(all.len(), 2, "incierta: un borrador por hallazgo");
+        for d in &all {
+            assert!(d.requiere_revision);
+            assert!(
+                d.motivos_revision
+                    .contains(&MOTIVE_UNCERTAIN_CAUSE.to_string()),
+                "{}: {:?}",
+                d.id,
+                d.motivos_revision
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
