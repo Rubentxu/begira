@@ -16,10 +16,19 @@
 //! declara positivamente (`effectsStatus:"declared"` con lista no
 //! vacía). En cualquier otro caso son «desconocidos»: jamás se
 //! infiere que una herramienta es segura por defecto.
+//!
+//! BEG-107: el catálogo lleva una clave aditiva `ontology`
+//! (contrato común de `src/ontology.rs`). La instantánea y los
+//! conteos almacenados son observados; la identidad (huella de
+//! la definición declarada) y la generación (diff contra lo
+//! activo) son deducidos por regla; y que la herramienta
+//! *funcione* —declarar una capacidad no demuestra que funcione—
+//! queda ausente declarado: este módulo jamás ejecuta.
 
 use std::collections::{HashMap, VecDeque};
 
 use crate::jsonwire::{json_string, Json};
+use crate::ontology::{export_json, Classified, ClassifiedEntry};
 
 pub const MAX_TOOLS: usize = 64;
 pub const MAX_PARAMS: usize = 32;
@@ -219,17 +228,80 @@ impl WebMcpCatalog {
         }
     }
 
+    /// Entradas BEG-107 del catálogo (contrato común de
+    /// `src/ontology.rs`): la instantánea validada y los conteos
+    /// almacenados son observados; la identidad y la generación
+    /// son deducidas por sus reglas; los efectos constan tal
+    /// como la página los declara en la instantánea observada
+    /// (declarados, no verificados por el anfitrión); y que la
+    /// herramienta funcione queda ausente declarado.
+    pub fn ontology_entries(&self) -> Vec<ClassifiedEntry> {
+        vec![
+            Classified::observed(
+                self.snapshot_meta.supported,
+                "fuente: instantánea de descubrimiento validada y almacenada (sin instantánea: false)",
+            )
+            .to_entry("snapshot_supported"),
+            Classified::observed(
+                self.snapshot_meta.surface.clone(),
+                "fuente: superficie de la instantánea validada almacenada (sin instantánea: none)",
+            )
+            .to_entry("snapshot_surface"),
+            Classified::observed(
+                self.active.len(),
+                "fuente: conteo almacenado del catálogo activo",
+            )
+            .to_entry("active_count"),
+            Classified::observed(
+                self.invalidated.len(),
+                "fuente: conteo almacenado de entradas invalidadas",
+            )
+            .to_entry("invalidated_count"),
+            Classified::observed(
+                "declared_in_snapshot",
+                "fuente: efectos y metadatos tal como la página los declara en la instantánea observada vía la extensión; declarados, no verificados por el anfitrión",
+            )
+            .to_entry("declared_as_in_snapshot"),
+            Classified::deduced(
+                "fnv1a-64",
+                "regla tool_identity: huella FNV-1a de 64 bits sobre la definición declarada",
+            )
+            .to_entry("tool_identity_rule"),
+            Classified::deduced(
+                "diff_by_name_and_identity",
+                "regla de generación: diff por nombre e identidad contra lo activo previo; sustitución o reaparición abren generación nueva",
+            )
+            .to_entry("tool_generation"),
+            Classified::absent(
+                Option::<u64>::None,
+                "ausente declarado: declarar una capacidad no demuestra que la herramienta funcione; este catálogo no ejecuta ni verifica el efecto",
+            )
+            .to_entry("tool_works"),
+            Classified::absent(
+                Option::<u64>::None,
+                "ausente declarado: sin ejecución verificada en el catálogo; autorizar una ejecución (BEG-024) no es conseguir el resultado",
+            )
+            .to_entry("execution_result"),
+        ]
+    }
+
+    /// Exportación BEG-107 del catálogo.
+    pub fn ontology_json(&self) -> String {
+        export_json("webmcp", &self.ontology_entries())
+    }
+
     /// JSON del catálogo para la respuesta `status` del anfitrión.
     pub fn to_json(&self) -> String {
         let active: Vec<String> = self.active.iter().map(entry_json).collect();
         let invalidated: Vec<String> = self.invalidated.iter().map(entry_json).collect();
         format!(
-            "{{\"supported\":{},\"surface\":{},\"enumerable\":{},\"active\":[{}],\"invalidated\":[{}]}}",
+            "{{\"supported\":{},\"surface\":{},\"enumerable\":{},\"active\":[{}],\"invalidated\":[{}],\"ontology\":{}}}",
             self.snapshot_meta.supported,
             json_string(&self.snapshot_meta.surface),
             self.snapshot_meta.enumerable,
             active.join(","),
-            invalidated.join(",")
+            invalidated.join(","),
+            self.ontology_json()
         )
     }
 }
@@ -663,5 +735,41 @@ mod tests {
         // Sin apoyo pero con superficie: inconsistente.
         let inconsistent = "{\"kind\":\"webmcp\",\"supported\":false,\"surface\":\"document.modelContext\",\"enumerable\":false,\"tools\":[]}";
         assert!(parse_snapshot(&parse_json(inconsistent).unwrap()).is_err());
+    }
+
+    #[test]
+    fn ontology_declared_capability_never_means_works() {
+        // BEG-107: lo declarado en la instantánea es observado
+        // como declaración; identidad/generación son deducidas;
+        // que la herramienta funcione queda ausente declarado.
+        let mut cat = WebMcpCatalog::default();
+        cat.apply(&snap(vec![tool("buscar", "declarative", "Busca")]));
+        let json = cat.ontology_json();
+        assert!(json.contains("\"adapter\":\"webmcp\""), "{json}");
+        assert!(
+            json.contains("\"name\":\"active_count\",\"level\":\"observed\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"name\":\"declared_as_in_snapshot\",\"level\":\"observed\""),
+            "{json}"
+        );
+        assert!(json.contains("no verificados por el anfitrión"), "{json}");
+        for name in ["tool_identity_rule", "tool_generation"] {
+            let needle = format!("\"name\":\"{name}\",\"level\":\"deduced\"");
+            assert!(json.contains(&needle), "{json}");
+        }
+        for name in ["tool_works", "execution_result"] {
+            let needle = format!("\"name\":\"{name}\",\"level\":\"absent\"");
+            assert!(json.contains(&needle), "{json}");
+        }
+        assert!(
+            !json.contains("\"name\":\"tool_works\",\"level\":\"observed\""),
+            "{json}"
+        );
+        // Superficie existente: clave aditiva en to_json.
+        let status = cat.to_json();
+        assert!(status.contains("\"ontology\":{"), "{status}");
+        assert!(status.contains("\"adapter\":\"webmcp\""), "{status}");
     }
 }
