@@ -84,6 +84,11 @@ pub const MAX_TTL_MS: u64 = 86_400_000;
 pub const DEFAULT_TTL_MS: u64 = 3_600_000;
 /// Cabecera HTTP máxima leída por el proxy (igual que el supervisor).
 const MAX_HEAD_BYTES: usize = 8192;
+/// Invitaciones activas máximas del almacén de sesión (BEG-109):
+/// al llenarse, las muertas se descartan y, si aun así no hay
+/// hueco, la creación se rechaza declarada — jamás se expulsa
+/// una activa en silencio (eso revocaría accesos en uso).
+pub const MAX_INVITES: usize = 256;
 
 /// Modo del transporte remoto alcanzado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,8 +316,26 @@ impl InvitationStore {
     }
 
     /// Crea una invitación para `recipient` con la caducidad dada.
-    /// Devuelve el JSON de creación (único momento con el token).
+    /// Devuelve el JSON de creación (único momento con el token)
+    /// o, si el almacén está lleno de activas, el JSON de rechazo
+    /// declarado `too_many_active_invites` (BEG-109).
     pub fn create_json(&mut self, recipient: &str, ttl_ms: u64) -> String {
+        // Acotar el almacén de la sesión: primero se descartan
+        // las invitaciones ya muertas (revocadas/caducadas); si
+        // aun así no hay hueco, se rechaza sin crear nada.
+        if self.invites.len() >= MAX_INVITES {
+            let now = Instant::now();
+            let revoked = self.session_revoked;
+            self.invites
+                .retain(|inv| inv.state_at(now, revoked) == "active");
+        }
+        if self.invites.len() >= MAX_INVITES {
+            return format!(
+                "{{\"error\":\"too_many_active_invites\",\"state\":\"refused\",\"max_active_invites\":{},\"active_invites\":{}}}",
+                MAX_INVITES,
+                self.invites.len()
+            );
+        }
         let token = new_token();
         let expires_at_ms = now_ms() + ttl_ms;
         self.invites.push(Invitation {
@@ -322,14 +345,6 @@ impl InvitationStore {
             deadline: Instant::now() + Duration::from_millis(ttl_ms),
             revoked: false,
         });
-        // Acotar el almacén de la sesión: si crece, se descartan
-        // primero las invitaciones ya muertas (revocadas/caducadas).
-        if self.invites.len() > 256 {
-            let now = Instant::now();
-            let revoked = self.session_revoked;
-            self.invites
-                .retain(|inv| inv.state_at(now, revoked) == "active");
-        }
         format!(
             "{{\"instance\":\"{}\",\"recipient\":\"{}\",\"token\":\"{}\",\
              \"access\":\"read_only\",\"state\":\"active\",\
@@ -1108,6 +1123,28 @@ mod tests {
             s.validate("ana@portatil", &"0".repeat(32)),
             Err(DenyReason::Invalid)
         );
+    }
+
+    #[test]
+    fn invitaciones_activas_acotadas_y_rechazo_declarado() {
+        // BEG-109: MAX_INVITES activas llenan el almacén; la
+        // siguiente creación se rechaza declarada sin expulsar
+        // ninguna activa, y revocar una libera hueco de nuevo.
+        let mut s = store();
+        for i in 0..MAX_INVITES {
+            let body = s.create_json(&format!("user{i}"), MAX_TTL_MS);
+            assert!(body.contains("\"state\":\"active\""), "{body}");
+        }
+        let refused = s.create_json("extra", MAX_TTL_MS);
+        assert!(
+            refused.contains("\"error\":\"too_many_active_invites\""),
+            "{refused}"
+        );
+        assert!(refused.contains("\"active_invites\":256"), "{refused}");
+        assert_eq!(s.invites.len(), MAX_INVITES);
+        assert!(s.revoke_recipient("user0"));
+        let freed = s.create_json("extra", MAX_TTL_MS);
+        assert!(freed.contains("\"state\":\"active\""), "{freed}");
     }
 
     #[test]

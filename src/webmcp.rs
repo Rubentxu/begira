@@ -17,13 +17,17 @@
 //! vacía). En cualquier otro caso son «desconocidos»: jamás se
 //! infiere que una herramienta es segura por defecto.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::jsonwire::{json_string, Json};
 
 pub const MAX_TOOLS: usize = 64;
 pub const MAX_PARAMS: usize = 32;
 pub const MAX_INVALIDATED: usize = 128;
+/// Nombres con generación recordada (BEG-109): acota el mapa de
+/// generaciones, que sin esto retenía un nombre por cada
+/// herramienta distinta jamás vista durante la vida del anfitrión.
+pub const MAX_GENERATIONS: usize = 256;
 const MAX_NAME_LEN: usize = 64;
 const MAX_DESC_LEN: usize = 256;
 const MAX_TOKEN_LEN: usize = 64;
@@ -76,6 +80,13 @@ pub struct WebMcpCatalog {
     active: Vec<ToolEntry>,
     invalidated: Vec<ToolEntry>,
     generations: HashMap<String, u64>,
+    /// Orden de primera aparición en `generations` (BEG-109):
+    /// permite expulsar al más antiguo al llenar `MAX_GENERATIONS`.
+    generation_order: VecDeque<String>,
+    /// Generaciones olvidadas por la cota (BEG-109).
+    dropped_generations: u64,
+    /// Entradas invalidadas drenadas por `MAX_INVALIDATED` (BEG-109).
+    dropped_invalidated: u64,
 }
 
 impl WebMcpCatalog {
@@ -157,10 +168,46 @@ impl WebMcpCatalog {
         &self.invalidated
     }
 
+    /// Generaciones olvidadas al llenar `MAX_GENERATIONS` (BEG-109).
+    #[allow(dead_code)]
+    pub fn dropped_generations(&self) -> u64 {
+        self.dropped_generations
+    }
+
+    /// Invalidadas drenadas al llenar `MAX_INVALIDATED` (BEG-109).
+    #[allow(dead_code)]
+    pub fn dropped_invalidated(&self) -> u64 {
+        self.dropped_invalidated
+    }
+
     fn next_generation(&mut self, name: &str) -> u64 {
-        let gen = self.generations.entry(name.to_string()).or_insert(0);
+        if !self.generations.contains_key(name) {
+            self.generation_order.push_back(name.to_string());
+            self.generations.insert(name.to_string(), 0);
+        }
+        let gen = self.generations.get_mut(name).expect("recién insertada");
         *gen += 1;
-        *gen
+        let current = *gen;
+        // BEG-109: cota del mapa por nombre. Al llenarla se olvida
+        // la generación del nombre más antiguo (nunca la del que
+        // se está acuñando): si ese nombre reaparece, su
+        // generación renace en 1 y toda presentación previa con
+        // otro número (o misma identidad con otro número) queda
+        // rechazada por el delegado, que compara identidad Y
+        // generación. Nunca se cuela una autorización vieja.
+        while self.generations.len() > MAX_GENERATIONS {
+            let Some(oldest) = self.generation_order.pop_front() else {
+                break;
+            };
+            if oldest == name {
+                self.generation_order.push_back(oldest);
+                continue;
+            }
+            if self.generations.remove(&oldest).is_some() {
+                self.dropped_generations += 1;
+            }
+        }
+        current
     }
 
     fn push_invalidated(&mut self, entry: ToolEntry) {
@@ -168,6 +215,7 @@ impl WebMcpCatalog {
         if self.invalidated.len() > MAX_INVALIDATED {
             let excess = self.invalidated.len() - MAX_INVALIDATED;
             self.invalidated.drain(0..excess);
+            self.dropped_invalidated += excess as u64;
         }
     }
 
@@ -533,6 +581,44 @@ mod tests {
         // Vuelve el mismo nombre: generación nueva, no resucita la 1.
         cat.apply(&snap(vec![tool("buscar", "declarative", "Busca otra cosa")]));
         assert_eq!(cat.active()[0].generation, 3);
+    }
+
+    #[test]
+    fn generaciones_acotadas_con_descarte_contado() {
+        // BEG-109: nombres distintos sin fin no retienen un
+        // generador por nombre para siempre; al llenar
+        // MAX_GENERATIONS se olvida el más antiguo (y se cuenta).
+        let mut cat = WebMcpCatalog::default();
+        for i in 0..(MAX_GENERATIONS + 10) {
+            cat.apply(&snap(vec![tool(&format!("t{i}"), "imperative", "X")]));
+        }
+        assert_eq!(cat.generations.len(), MAX_GENERATIONS);
+        assert_eq!(cat.generation_order.len(), MAX_GENERATIONS);
+        assert_eq!(cat.dropped_generations(), 10);
+        // El más antiguo, olvidado, renace en generación 1: una
+        // presentación vieja con otra generación no coincide
+        // nunca con la renacida (el delegado compara ambas).
+        cat.apply(&snap(vec![tool("t0", "imperative", "X")]));
+        assert_eq!(cat.active()[0].generation, 1);
+    }
+
+    #[test]
+    fn invalidadas_acotadas_con_descarte_contado() {
+        // BEG-109: la cola de invalidadas no supera
+        // MAX_INVALIDATED y cada drenaje se cuenta.
+        let mut cat = WebMcpCatalog::default();
+        cat.apply(&snap(vec![tool("buscar", "declarative", "v0")]));
+        for i in 1..=200 {
+            cat.apply(&snap(vec![tool(
+                "buscar",
+                "declarative",
+                &format!("v{i}"),
+            )]));
+        }
+        assert_eq!(cat.invalidated().len(), MAX_INVALIDATED);
+        assert_eq!(cat.dropped_invalidated(), 200 - MAX_INVALIDATED as u64);
+        assert_eq!(cat.active()[0].generation, 201);
+        assert_eq!(cat.dropped_generations(), 0);
     }
 
     #[test]

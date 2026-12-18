@@ -42,7 +42,9 @@
 //! **Límites.** No se interpretan: origen DEC (modo 6), otros
 //! conjuntos de caracteres/shift (SI/SO), C1 como introducibles,
 //! atributos SGR, ni ratio de píxeles. Todo CSI/ESC no reconocido se
-//! consume sin pausa (solo las cadenas opacas pausan). Los clientes
+//! consume sin pausa (solo las cadenas opacas pausan); una CSI que
+//! supera `MAX_CSI_BYTES` de parámetros se descarta entera y se
+//! cuenta (`dropped_csi_sequences`, BEG-109). Los clientes
 //! nunca reciben secuencias de control: el JSON escapa cualquier
 //! control que pudiera colarse en una celda (defensa en profundidad).
 
@@ -66,6 +68,12 @@ impl Default for SavedCursor {
     }
 }
 
+/// Bytes máximos de parámetros+intermedios de una CSI (BEG-109):
+/// una secuencia más larga es basura de un emisor desbocado y se
+/// descarta entera (contada en `dropped_csi_sequences`), sin
+/// aplicación parcial ni crecimiento indefinido del búfer.
+pub const MAX_CSI_BYTES: usize = 64;
+
 /// Estado del analizador de secuencias.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -74,6 +82,9 @@ enum State {
     /// `ESC` + intermedios (0x20-0x2F); guarda el primero (`#`, `%`…).
     EscInter(char),
     Csi,
+    /// CSI que superó `MAX_CSI_BYTES`: se consume sin acumular
+    /// hasta su byte final (BEG-109).
+    CsiDiscard,
     Osc,
     OscEsc,
     /// Cadena opaca (DCS/APC/PM/SOS) en curso; la proyección está pausada.
@@ -105,6 +116,8 @@ pub struct Snapshot {
     /// guía) liga su marca a este contador para no contar lo
     /// restaurado como prueba nueva.
     pub switches: u64,
+    /// CSI descartadas por superar `MAX_CSI_BYTES` (BEG-109).
+    pub dropped_csi_sequences: u64,
     pub cols: usize,
     pub rows: usize,
     pub cursor: CursorPos,
@@ -174,6 +187,8 @@ pub struct Screen {
     resyncs: u64,
     /// Cambios de pantalla efectivos (BEG-087); ver [`Snapshot::switches`].
     switches: u64,
+    /// CSI descartadas por exceso de tamaño (BEG-109).
+    dropped_csi_sequences: u64,
     last_printed: Option<(usize, usize)>,
     last_char: Option<char>,
 }
@@ -220,6 +235,7 @@ impl Screen {
             invalidate_pending: true,
             resyncs: 0,
             switches: 0,
+            dropped_csi_sequences: 0,
             last_printed: None,
             last_char: None,
         }
@@ -385,6 +401,7 @@ impl Screen {
                 self.state = State::Ground;
             }
             State::Csi => self.csi_char(c),
+            State::CsiDiscard => self.csi_discard_char(c),
             State::Osc => match c {
                 '\u{7}' => self.state = State::Ground,
                 '\u{1B}' => self.state = State::OscEsc,
@@ -524,8 +541,46 @@ impl Screen {
                 self.state = State::Ground;
                 self.dispatch_csi(&raw, &inter, fin);
             }
-            '\u{20}'..='\u{2F}' => self.csi_inter.push(c),
-            '\u{30}'..='\u{3F}' => self.csi_raw.push(c),
+            '\u{20}'..='\u{2F}' => {
+                if self.csi_overflow() {
+                    // El byte que rebasa se consume en el descarte.
+                } else {
+                    self.csi_inter.push(c);
+                }
+            }
+            '\u{30}'..='\u{3F}' => {
+                if self.csi_overflow() {
+                    // El byte que rebasa se consume en el descarte.
+                } else {
+                    self.csi_raw.push(c);
+                }
+            }
+            '\u{1B}' => self.state = State::Esc,
+            _ => {}
+        }
+    }
+
+    /// ¿La CSI en curso ya alcanzó `MAX_CSI_BYTES`? Al hacerlo la
+    /// descarta entera (BEG-109): vacía los búferes, cuenta el
+    /// descarte una vez y sigue consumiendo hasta el byte final
+    /// sin aplicar nada. Nunca devuelve el búfer a dispatch.
+    fn csi_overflow(&mut self) -> bool {
+        if self.csi_raw.len() + self.csi_inter.len() < MAX_CSI_BYTES {
+            return false;
+        }
+        self.csi_raw.clear();
+        self.csi_inter.clear();
+        self.dropped_csi_sequences += 1;
+        self.state = State::CsiDiscard;
+        true
+    }
+
+    /// Consumo de una CSI descartada por exceso: ESC aborta como
+    /// en cualquier CSI; el byte final (0x40-0x7E) cierra sin
+    /// aplicar; el resto se ignora sin acumular.
+    fn csi_discard_char(&mut self, c: char) {
+        match c {
+            '\u{40}'..='\u{7E}' => self.state = State::Ground,
             '\u{1B}' => self.state = State::Esc,
             _ => {}
         }
@@ -1050,6 +1105,7 @@ impl Screen {
             gen: self.gen,
             resyncs: self.resyncs,
             switches: self.switches,
+            dropped_csi_sequences: self.dropped_csi_sequences,
             cols: self.cols,
             rows: self.rows,
             cursor: self.cursor(),
@@ -1133,9 +1189,10 @@ fn pause_json(paused: bool, reason: Option<&'static str>) -> String {
 pub fn render_snapshot_json(snap: &Snapshot) -> String {
     let lines: Vec<String> = snap.lines.iter().map(|l| quoted(l)).collect();
     format!(
-        "{{\"gen\":{},\"resyncs\":{},\"cols\":{},\"rows\":{},\"cursor\":{},\"alt\":{},{},\"lines\":[{}]}}",
+        "{{\"gen\":{},\"resyncs\":{},\"dropped_csi_sequences\":{},\"cols\":{},\"rows\":{},\"cursor\":{},\"alt\":{},{},\"lines\":[{}]}}",
         snap.gen,
         snap.resyncs,
+        snap.dropped_csi_sequences,
         snap.cols,
         snap.rows,
         cursor_json(&snap.cursor),
@@ -1504,6 +1561,37 @@ mod tests {
         assert!(!snap.paused);
         assert!(!snap.alt);
         assert_eq!(snap.lines[0], "VOLVIO");
+    }
+
+    #[test]
+    fn csi_enorme_se_descarta_entera_y_se_cuenta() {
+        // BEG-109: una CSI con miles de bytes de parámetros no
+        // crece el búfer: al pasar MAX_CSI_BYTES se descarta la
+        // secuencia completa (nada se aplica) y el texto siguiente
+        // entra con normalidad.
+        let mut s = Screen::new(30, 3);
+        let mut evil = String::from("\u{1b}[");
+        evil.push_str(&"9".repeat(5000));
+        evil.push('m');
+        evil.push_str("ok");
+        s.feed_str(&evil);
+        let snap = s.snapshot();
+        assert_eq!(snap.lines[0], "ok", "el exceso no se aplicó ni tragó lo siguiente");
+        assert_eq!(snap.dropped_csi_sequences, 1);
+        assert!(
+            render_snapshot_json(&snap).contains("\"dropped_csi_sequences\":1"),
+            "el contador se declara en el JSON de la instantánea"
+        );
+        // Una CSI normal sigue funcionando y no cuenta.
+        s.feed_str("\u{1b}[31mRED\u{1b}[0m");
+        assert_eq!(lines(&s)[0], "okRED");
+        assert_eq!(s.snapshot().dropped_csi_sequences, 1);
+        // ESC aborta también el descarte.
+        let mut evil2 = String::from("\u{1b}[");
+        evil2.push_str(&"9".repeat(500));
+        evil2.push_str("\u{1b}[2Kfin");
+        s.feed_str(&evil2);
+        assert_eq!(s.snapshot().dropped_csi_sequences, 2);
     }
 
     #[test]
