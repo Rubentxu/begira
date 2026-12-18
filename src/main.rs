@@ -53,6 +53,7 @@ mod clipping;
 #[cfg(all(test, feature = "wasm-analyzer"))]
 mod clipping_engine_check;
 mod correlation;
+mod decision;
 mod evidence;
 // BEG-119: batería de garantías previas a modelos (solo tests).
 #[cfg(test)]
