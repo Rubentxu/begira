@@ -226,23 +226,32 @@ function verificarDescubrimiento({ nivel, manifiesto, bin, raiz }) {
 let contratosCache = null;
 let contratosCacheRaiz = null;
 
+// BEG-118: devuelve { fallo, duracion_ms, reutilizado } para que la
+// preparación del nivel se mida por fases (la reutilización en la
+// invocación se declara con reutilizado=true y duracion_ms=0).
 function verificarContratos(raiz) {
-  if (contratosCacheRaiz === raiz) return contratosCache;
+  if (contratosCacheRaiz === raiz) {
+    return { fallo: contratosCache, duracion_ms: 0, reutilizado: true };
+  }
+  const t0 = Date.now();
+  const fin = (fallo) => {
+    contratosCache = fallo;
+    contratosCacheRaiz = raiz;
+    return { fallo, duracion_ms: Date.now() - t0, reutilizado: false };
+  };
   try {
     const { texto } = generarContratos(raiz);
     const rutaDoc = join(raiz, DOC_REL);
     if (!existsSync(rutaDoc)) {
-      contratosCache = {
+      return fin({
         nivel: "puro", fichero: DOC_REL, prueba: null,
         tipo: "deriva-contratos",
         detalle: `falta el documento commiteado ${DOC_REL}; `
           + "regenera con «node lab/042-puertas/generar-contratos.mjs» y commitea el resultado.",
-      };
-      contratosCacheRaiz = raiz;
-      return contratosCache;
+      });
     }
     const commiteado = readFileSync(rutaDoc, "utf8");
-    contratosCache = commiteado === texto
+    return fin(commiteado === texto
       ? null
       : {
           nivel: "puro", fichero: DOC_REL, prueba: null,
@@ -252,18 +261,14 @@ function verificarContratos(raiz) {
             + "Si el cambio de contrato es intencionado, regenera con "
             + "«node lab/042-puertas/generar-contratos.mjs» y commitea el documento; "
             + "mientras tanto la corrida no ejecuta el nivel puro.",
-        };
-    contratosCacheRaiz = raiz;
-    return contratosCache;
+        });
   } catch (e) {
-    contratosCache = {
+    return fin({
       nivel: "puro", fichero: DOC_REL, prueba: null,
       tipo: "deriva-contratos",
       detalle: `no se pudieron regenerar los contratos: ${e.message} `
         + "La corrida no puede verificar la deriva y se marca fallida; nunca se aprueba por defecto.",
-    };
-    contratosCacheRaiz = raiz;
-    return contratosCache;
+    });
   }
 }
 
@@ -292,14 +297,24 @@ export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz }) {
   const declarados = nombresDeclaradosPorFichero(manifiesto);
   // BEG-111: la deriva de contratos se comprueba en el nivel puro,
   // antes que nada; si difiere, no se ejecuta ningún caso del nivel.
+  // BEG-118: fases medidas del nivel (preparación antes del proceso;
+  // proceso = muro del proceso `node --test`). Lo reutilizado en la
+  // invocación se declara con su marca y 0 ms aplicados a este nivel.
+  const fases = {
+    contratos_ms: 0, contratos_reutilizado: false,
+    descubrimiento_ms: 0, descubrimiento_reutilizado: false,
+    descubrimiento_crudo_ms: null, proceso_ms: 0,
+  };
   let infoContratos = null;
   if (nivel === "puro") {
-    const falloContratos = verificarContratos(raiz);
-    if (falloContratos) {
+    const chkContratos = verificarContratos(raiz);
+    fases.contratos_ms = chkContratos.duracion_ms;
+    fases.contratos_reutilizado = chkContratos.reutilizado;
+    if (chkContratos.fallo) {
       return {
         tipo: "precondicion-fallida", rama: "contratos",
-        fallo: falloContratos,
-        duracion_ms: Date.now() - t0,
+        fallo: chkContratos.fallo,
+        duracion_ms: Date.now() - t0, fases,
         contratos: { verificado: false, documento: DOC_REL },
         ficherosComprobados: [...declarados.keys()],
       };
@@ -317,11 +332,17 @@ export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz }) {
         + "La corrida no puede verificar el manifiesto y se marca fallida; nunca se aprueba por defecto.",
     };
   }
+  // Fase de descubrimiento aplicada a este nivel: si la caché de la
+  // invocación ya lo había hecho, el coste aplicado es 0 y el crudo
+  // (primera medición) queda declarado aparte.
+  fases.descubrimiento_crudo_ms = descubrimientoCache?.duracion_ms ?? null;
+  fases.descubrimiento_reutilizado = descubrimientoCache?.reutilizado ?? false;
+  fases.descubrimiento_ms = fases.descubrimiento_reutilizado ? 0 : (fases.descubrimiento_crudo_ms ?? 0);
   if (falloDescubrimiento) {
     return {
       tipo: "precondicion-fallida", rama: "descubrimiento",
       fallo: falloDescubrimiento,
-      duracion_ms: Date.now() - t0,
+      duracion_ms: Date.now() - t0, fases,
       descubrimiento: {
         verificado: false,
         ficheros_comprobados: [...declarados.keys()],
@@ -337,7 +358,7 @@ export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz }) {
   if (subset && planificadasNivel === 0) {
     return {
       tipo: "crudo", salida: "", status: 0, error: null,
-      registrosCoste: [], duracion_ms: Date.now() - t0,
+      registrosCoste: [], duracion_ms: Date.now() - t0, fases,
       infoContratos, infoDescubrimiento: infoDescubrimientoOk(declarados),
     };
   }
@@ -349,6 +370,7 @@ export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz }) {
   const dirCostes = mkdtempSync(join(tmpdir(), "beg042-costes-"));
   const capturaCostes = join(dirCostes, "tiempos.jsonl");
   writeFileSync(capturaCostes, "");
+  const tProceso = Date.now();
   const r = spawnSync(process.execPath, [
     "--import", PRELOAD_MIDE,
     "--test", "--test-reporter=tap", `--test-name-pattern=${patron}`,
@@ -376,11 +398,12 @@ export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz }) {
     }
   } catch { /* sin captura legible: ídem, coste cero declarado aguas arriba */ }
   try { rmSync(dirCostes, { recursive: true, force: true }); } catch { /* ya borrado */ }
+  fases.proceso_ms = Date.now() - tProceso;
   const salida = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
   return {
     tipo: "crudo", salida,
     status: r.status ?? null, error: r.error ?? null,
-    registrosCoste, duracion_ms: Date.now() - t0,
+    registrosCoste, duracion_ms: Date.now() - t0, fases,
     infoContratos, infoDescubrimiento: infoDescubrimientoOk(declarados),
   };
 }

@@ -245,6 +245,16 @@ function imprimirResumen(informe) {
     `  coste: suma_puro_ms=${sc.puro.suma_ms} suma_integracion_ms=${sc.integracion.suma_ms} `
     + `suma_conjunto_ms=${sc.conjunto.suma_ms} (suma de duraciones individuales; el muro va en duracion_ms)`,
   );
+  // BEG-118: los tres costes por nivel y su suma frente al objetivo.
+  for (const clave of ["puro", "integracion", "conjunto"]) {
+    const t = sc[clave]?.tres_costes;
+    if (!t) continue;
+    console.log(
+      `  tres_costes ${clave}: preparacion_ms=${t.preparacion_ms} ejecucion_ms=${t.ejecucion_ms} `
+      + `espera_ms=${t.espera_ms} suma_tres_ms=${t.suma_tres_ms} solape_ms=${t.solape_ms} `
+      + `objetivo_ms=${t.objetivo_ms} (${t.nivel_piramide})`,
+    );
+  }
 }
 
 function main() {
