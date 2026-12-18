@@ -54,6 +54,7 @@ mod clipping;
 mod clipping_engine_check;
 mod correlation;
 mod decision;
+mod decision_compare;
 mod evidence;
 // BEG-119: batería de garantías previas a modelos (solo tests).
 #[cfg(test)]
