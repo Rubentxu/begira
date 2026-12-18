@@ -22,9 +22,18 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
 
 function makeStyle(map = {}) {
   const names = Object.keys(map);
+  const clean = {};
+  const priorities = {};
+  names.forEach((n) => {
+    const raw = String(map[n]);
+    const important = raw.match(/^(.*?)\s*!important$/i);
+    clean[n] = important ? important[1].trim() : map[n];
+    priorities[n] = important ? "important" : "";
+  });
   const style = {
     length: names.length,
-    getPropertyValue: (n) => (n in map ? map[n] : ""),
+    getPropertyValue: (n) => (n in clean ? clean[n] : ""),
+    getPropertyPriority: (n) => (n in priorities ? priorities[n] : ""),
   };
   names.forEach((n, i) => { style[i] = n; });
   return style;
@@ -67,7 +76,8 @@ function makeDoc(opts = {}) {
       visualViewport: { scale: opts.visualScale ?? 1 },
       matchMedia: (q) => ({ matches: q.includes("dark") ? !!opts.prefersDark : false }),
       getComputedStyle: (el) => makeStyle(
-        el && rootEl && el === rootEl && opts.rootComputed ? opts.rootComputed : computedMap,
+        el && rootEl && el === rootEl && opts.rootComputed ? opts.rootComputed
+          : (opts.computedFor ? opts.computedFor(el) : computedMap),
       ),
     },
     fonts: {
@@ -339,12 +349,26 @@ test("token: equivalencia px/rem con raíz 16 solo cuando propiedad y contexto p
   const emSinBase = plain(fx.classifyTokenDeviation({
     ...base, property: "font-size", expected: "20px", actual: "1.25em", rootFontSize: 16,
   }));
-  assert.equal(emSinBase.classification, "token-defect", "em depende del padre, no de la raíz: sin base no hay equivalencia");
+  assert.equal(emSinBase.classification, "pending", "em depende del padre, no de la raíz: sin base queda indeterminado, jamás defecto afirmado");
+  assert.equal(emSinBase.isDefect, false);
+  assert.equal(emSinBase.reason, "em-sin-contexto-del-padre");
+  assert.equal(emSinBase.emBasePx, null);
 
   const emConBase = plain(fx.classifyTokenDeviation({
     ...base, property: "font-size", expected: "20px", actual: "1.25em", rootFontSize: 16, emBasePx: 16,
   }));
   assert.equal(emConBase.classification, "conforming", "con base em declarada de 16px sí equivalen");
+  assert.equal(emConBase.emBasePx, 16);
+
+  const emContraPadre = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-size", expected: "1.25em", actual: "25px", rootFontSize: 16, emBasePx: 20,
+  }));
+  assert.equal(emContraPadre.classification, "conforming", "1.25em contra un padre de 20px son 25px");
+
+  const emTextoIdentico = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-size", expected: "1.25em", actual: "1.25EM", rootFontSize: 16,
+  }));
+  assert.equal(emTextoIdentico.classification, "conforming", "el mismo texto em no necesita base para coincidir");
 });
 
 test("token: desigualdad comparable registra regla, variante y dimensión", () => {
@@ -427,6 +451,219 @@ test("zoom: escala e innerWidth distintos en dos temas no crean desviación", ()
     assert.deepEqual(ampliado.token.context, { escala: 2, ancho: 1600, densidad: 2 });
     assert.deepEqual(normal.token.context, { escala: 1, ancho: 800, densidad: 1 });
   }
+});
+
+test("cascada BEG-092 AC1: con .base y #titulo la ganadora es #titulo, no la perdedora", () => {
+  const fx = loadStyle();
+  function inspeccionar(cssRules, matches, computado = "20px", esperado = "20px") {
+    const el = makeEl({
+      id: "titulo",
+      classes: ["base"],
+      attrs: {
+        "data-token-reference": "escala/titulo=20px",
+        "data-expected-font-size": esperado,
+      },
+      matches,
+    });
+    const doc = makeDoc({
+      computed: { "font-size": computado },
+      rootComputed: { "font-size": "16px" },
+      sheets: [{ href: null, cssRules }],
+    });
+    return plain(fx.inspectElement(doc, el));
+  }
+  const reglaBase = { selectorText: ".base", style: makeStyle({ "font-size": "14px" }) };
+  const reglaTitulo = { selectorText: "#titulo", style: makeStyle({ "font-size": "20px" }) };
+
+  // Orden de hoja .base → #titulo: antes se atribuía a .base.
+  const ordenDirecto = inspeccionar([reglaBase, reglaTitulo], [".base", "#titulo"]);
+  assert.equal(ordenDirecto.token.rule, "#titulo");
+  assert.equal(ordenDirecto.token.ruleStatus, "winner");
+  assert.equal(ordenDirecto.token.declaration.selector, "#titulo");
+  assert.deepEqual(ordenDirecto.token.declaration.specificity, [1, 0, 0]);
+  assert.equal(ordenDirecto.declarations["font-size"].status, "winner");
+  assert.equal(ordenDirecto.declarations["font-size"].selector, "#titulo");
+  const candidatas = ordenDirecto.declarations["font-size"].candidates;
+  assert.equal(candidatas.find((c) => c.selector === ".base").isWinner, false);
+  assert.equal(candidatas.find((c) => c.selector === "#titulo").isWinner, true);
+  assert.ok(ordenDirecto.candidateRules.some((r) => r.selector === ".base"));
+  assert.ok(ordenDirecto.candidateRules.some((r) => r.selector === "#titulo"));
+  assert.ok(ordenDirecto.winningRules.some((r) => r.selector === "#titulo" && r.declarations["font-size"] === "20px"));
+  assert.ok(!ordenDirecto.winningRules.some((r) => r.selector === ".base" && r.declarations["font-size"] === "14px"),
+    "la perdedora ya no aparece como ganadora de font-size");
+
+  // Especificidad vence al orden: #titulo primero, .base después.
+  const ordenInverso = inspeccionar([reglaTitulo, reglaBase], [".base", "#titulo"]);
+  assert.equal(ordenInverso.token.rule, "#titulo", "el ID gana aunque la clase vaya después");
+
+  // Misma especificidad: gana la última en orden de hoja.
+  const rA = { selectorText: ".a", style: makeStyle({ "font-size": "14px" }) };
+  const rB = { selectorText: ".b", style: makeStyle({ "font-size": "20px" }) };
+  const porOrden = inspeccionar([rA, rB], [".a", ".b"]);
+  assert.equal(porOrden.token.rule, ".b", "a igual especificidad manda el orden");
+
+  // !important de la clase vence al ID normal.
+  const rBaseImportant = { selectorText: ".base", style: makeStyle({ "font-size": "14px !important" }) };
+  const porImportant = inspeccionar([rBaseImportant, reglaTitulo], [".base", "#titulo"], "14px", "14px");
+  assert.equal(porImportant.token.rule, ".base");
+  assert.equal(porImportant.token.declaration.priority, "important");
+});
+
+test("cascada BEG-092: sin ganadora decidible hay incertidumbre y ninguna atribución", () => {
+  const fx = loadStyle();
+
+  // Regla condicional (@media) con valor var(): no evaluamos la
+  // condición ni resolvemos var(), así que no se atribuye.
+  const elCond = makeEl({
+    id: "titulo",
+    classes: ["base"],
+    attrs: { "data-token-reference": "escala/titulo=20px", "data-expected-font-size": "20px" },
+    matches: [".base", "#titulo"],
+  });
+  const sheetCond = {
+    href: null,
+    cssRules: [
+      {
+        conditionText: "(max-width: 600px)",
+        cssRules: [{ selectorText: "#titulo", style: makeStyle({ "font-size": "var(--tam)" }) }],
+      },
+      { selectorText: ".base", style: makeStyle({ "font-size": "14px" }) },
+    ],
+  };
+  const docCond = makeDoc({
+    computed: { "font-size": "20px" },
+    rootComputed: { "font-size": "16px" },
+    sheets: [sheetCond],
+  });
+  const rCond = plain(fx.inspectElement(docCond, elCond));
+  assert.equal(rCond.declarations["font-size"].status, "uncertain");
+  assert.equal(rCond.declarations["font-size"].reason, "regla-condicional-sin-evaluar");
+  assert.equal(rCond.token.rule, null, "jamás se atribuye a la perdedora .base ni a la condicional");
+  assert.equal(rCond.token.ruleStatus, "uncertain");
+  assert.equal(rCond.token.classification, "conforming", "el valor computado sí conforma; lo incierto es la regla");
+
+  // Sin ninguna declaración casante, el valor se hereda del padre.
+  const padre = makeEl({ id: "padre" });
+  const elHijo = makeEl({ id: "hijo", parent: padre });
+  const docHijo = makeDoc({
+    computedFor: (e) => (e && e.id === "padre" ? { "font-size": "16px" } : { "font-size": "16px" }),
+    rootComputed: { "font-size": "16px" },
+  });
+  const rHijo = plain(fx.inspectElement(docHijo, elHijo, {
+    expectedFontSize: "16px", referenceApplicable: true, reference: "escala/cuerpo=16px",
+  }));
+  assert.equal(rHijo.declarations["font-size"].status, "inherited");
+  assert.equal(rHijo.token.rule, null);
+  assert.equal(rHijo.token.ruleStatus, "inherited");
+
+  // Más candidatas que el tope: lista incompleta, sin ganadora.
+  const muchas = [];
+  const matchesMuchas = [];
+  for (let i = 0; i < 21; i += 1) {
+    muchas.push({ selectorText: `.r${i}`, style: makeStyle({ "font-size": `${10 + i}px` }) });
+    matchesMuchas.push(`.r${i}`);
+  }
+  const elMuchas = makeEl({
+    id: "muchas",
+    attrs: { "data-token-reference": "escala/titulo=30px", "data-expected-font-size": "30px" },
+    matches: matchesMuchas,
+  });
+  const docMuchas = makeDoc({
+    computed: { "font-size": "30px" },
+    rootComputed: { "font-size": "16px" },
+    sheets: [{ href: null, cssRules: muchas }],
+  });
+  const rMuchas = plain(fx.inspectElement(docMuchas, elMuchas));
+  assert.equal(rMuchas.candidatesTruncated, true);
+  assert.equal(rMuchas.declarations["font-size"].status, "uncertain");
+  assert.equal(rMuchas.declarations["font-size"].reason, "candidatas-truncadas");
+  assert.equal(rMuchas.token.rule, null);
+});
+
+test("em BEG-092 AC2: el inspector resuelve el em contra el padre y sin padre no afirma", () => {
+  const fx = loadStyle();
+  function inspeccionarHijo({ conPadre, computadoHijo = "25px" }) {
+    const padre = conPadre ? makeEl({ id: "padre" }) : null;
+    const el = makeEl({
+      id: "hijo",
+      attrs: {
+        "data-token-reference": "escala/hijo=1.25em",
+        "data-expected-font-size": "1.25em",
+      },
+      matches: [".hijo"],
+      parent: padre,
+    });
+    const doc = makeDoc({
+      computedFor: (e) => (e && e.id === "padre" ? { "font-size": "20px" } : { "font-size": computadoHijo }),
+      rootComputed: { "font-size": "16px" },
+      sheets: [{ href: null, cssRules: [{ selectorText: ".hijo", style: makeStyle({ "font-size": "1.25em" }) }] }],
+    });
+    return plain(fx.inspectElement(doc, el));
+  }
+
+  const conPadre = inspeccionarHijo({ conPadre: true });
+  assert.equal(conPadre.token.emBasePx, 20, "la base em es el font-size computado del padre");
+  assert.equal(conPadre.token.classification, "conforming", "1.25em de 20px = 25px computados");
+  assert.equal(conPadre.token.isDefect, false);
+  assert.equal(conPadre.token.rule, ".hijo");
+
+  const sinPadre = inspeccionarHijo({ conPadre: false });
+  assert.equal(sinPadre.token.emBasePx, null);
+  assert.equal(sinPadre.token.classification, "pending", "sin contexto del padre no se afirma equivalencia ni defecto");
+  assert.equal(sinPadre.token.isDefect, false);
+  assert.equal(sinPadre.token.reason, "em-sin-contexto-del-padre");
+});
+
+test("zoom BEG-092 AC3: variar solo el zoom no convierte ni desconierte un token", () => {
+  const fx = loadStyle();
+  // Puro: mismo esperado/actual, contexto de zoom distinto.
+  const basePuro = {
+    property: "font-size", expected: "20px", referenceApplicable: true, reference: "escala/titulo=20px",
+  };
+  const conforme1x = plain(fx.classifyTokenDeviation({ ...basePuro, actual: "20px", context: { escala: 1, ancho: 800, densidad: 1 } }));
+  const conformeZoom = plain(fx.classifyTokenDeviation({ ...basePuro, actual: "20px", context: { escala: 3, ancho: 2400, densidad: 3 } }));
+  assert.equal(conformeZoom.classification, conforme1x.classification);
+  assert.equal(conformeZoom.isDefect, false);
+  const defecto1x = plain(fx.classifyTokenDeviation({ ...basePuro, actual: "13px", context: { escala: 1, ancho: 800, densidad: 1 } }));
+  const defectoZoom = plain(fx.classifyTokenDeviation({ ...basePuro, actual: "13px", context: { escala: 3, ancho: 2400, densidad: 3 } }));
+  assert.equal(defectoZoom.classification, defecto1x.classification, "el defecto real persiste igual con zoom: no es una regresión del zoom");
+  assert.equal(defectoZoom.isDefect, true);
+  assert.deepEqual(defectoZoom.context, { escala: 3, ancho: 2400, densidad: 3 }, "el zoom queda registrado como contexto");
+
+  // Inspección completa con defecto en ambos zooms: misma regla.
+  function inspeccionarConDefecto(zoom) {
+    const el = makeEl({
+      id: "titulo",
+      classes: ["base"],
+      attrs: {
+        "data-component": "tarjeta-titulo",
+        "data-token-reference": "escala/titulo=20px",
+        "data-expected-font-size": "20px",
+      },
+      matches: [".base", "#titulo"],
+    });
+    const doc = makeDoc({
+      computed: { "font-size": "13px" },
+      rootComputed: { "font-size": "16px" },
+      dpr: zoom.dpr, visualScale: zoom.visualScale, innerWidth: zoom.innerWidth,
+      sheets: [{
+        href: null,
+        cssRules: [
+          { selectorText: ".base", style: makeStyle({ "font-size": "14px" }) },
+          { selectorText: "#titulo", style: makeStyle({ "font-size": "13px" }) },
+        ],
+      }],
+    });
+    return plain(fx.inspectElement(doc, el));
+  }
+  const normal = inspeccionarConDefecto({ dpr: 1, visualScale: 1, innerWidth: 800 });
+  const ampliado = inspeccionarConDefecto({ dpr: 2.5, visualScale: 2.5, innerWidth: 2000 });
+  assert.equal(normal.token.classification, "token-defect");
+  assert.equal(ampliado.token.classification, "token-defect");
+  assert.equal(ampliado.token.rule, normal.token.rule);
+  assert.equal(ampliado.token.rule, "#titulo");
+  assert.equal(ampliado.component, normal.component);
+  assert.deepEqual(ampliado.token.context, { escala: 2.5, ancho: 2000, densidad: 2.5 });
 });
 
 test("producción intacta: manifiesto sin debugger ni host_permissions", () => {
