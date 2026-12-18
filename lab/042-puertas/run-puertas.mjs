@@ -12,7 +12,7 @@
 // - Antes de ejecutar nada, DESCUBRE UNA SOLA VEZ por invocación los
 //   nombres reales de los casos que registra cada fichero de la suite
 //   y los compara, por fichero y por nombre, con el manifiesto
-//   extension/tests/puertas.json (53 puros + 16 de integración = 69):
+//   extension/tests/puertas.json (53 puros + 19 de integración = 72):
 //   el conjunto descubierto de un fichero debe ser exactamente la
 //   unión puro+integración declarada para ese fichero, y el disco no
 //   debe tener ficheros *.test.mjs fuera del manifiesto. Cualquier

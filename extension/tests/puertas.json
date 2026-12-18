@@ -1,6 +1,6 @@
 {
   "tarea": "BEG-042",
-  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 69 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
+  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 72 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
   "niveles": {
     "puro": {
       "esperadas": 53,
@@ -78,7 +78,7 @@
       }
     },
     "integracion": {
-      "esperadas": 16,
+      "esperadas": 19,
       "requiere_binario": true,
       "ficheros": {
         "background.test.mjs": [
@@ -88,7 +88,10 @@
           "navegación invalida referencias antiguas (tabs.onUpdated loading)",
           "cambio de origen y cierre de pestaña revocan al instante",
           "dejar de compartir detiene al observador y al anfitrión",
-          "reconexión del anfitrión: la concesión se reenvía solo con gesto vigente"
+          "reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+          "BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+          "BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+          "BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero"
         ],
         "web-delegate.test.mjs": [
           "identidad JS == identidad Rust para la misma instantánea",
