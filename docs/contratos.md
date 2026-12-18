@@ -99,8 +99,8 @@ Fuente: funciones públicas `*_json`/`to_json` de los módulos que construyen lo
 
 | Símbolo | Fuente |
 |---|
-| `ontology_json` | `src/webmcp.rs:289` |
-| `to_json` | `src/webmcp.rs:294` |
+| `ontology_json` | `src/webmcp.rs:292` |
+| `to_json` | `src/webmcp.rs:297` |
 | `to_json` | `src/web_delegate.rs:91` |
 | `to_json` | `src/web_delegate.rs:129` |
 | `to_json` | `src/web_delegate.rs:163` |
