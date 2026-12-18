@@ -56,16 +56,19 @@ function makeEl(opts = {}) {
 
 function makeDoc(opts = {}) {
   const computedMap = opts.computed || {};
+  const rootEl = opts.documentElement || makeEl({ tag: "html" });
   return {
-    documentElement: opts.documentElement || makeEl({ tag: "html" }),
+    documentElement: rootEl,
     body: opts.body || makeEl({ tag: "body" }),
     defaultView: {
       devicePixelRatio: opts.dpr ?? 1,
-      innerWidth: 800,
+      innerWidth: opts.innerWidth ?? 800,
       innerHeight: 600,
-      visualViewport: { scale: 1 },
+      visualViewport: { scale: opts.visualScale ?? 1 },
       matchMedia: (q) => ({ matches: q.includes("dark") ? !!opts.prefersDark : false }),
-      getComputedStyle: () => makeStyle(computedMap),
+      getComputedStyle: (el) => makeStyle(
+        el && rootEl && el === rootEl && opts.rootComputed ? opts.rootComputed : computedMap,
+      ),
     },
     fonts: {
       check: () => opts.fontCheck ?? true,
@@ -256,6 +259,174 @@ test("tema oscuro por clase en la raíz", () => {
   const doc = makeDoc({ documentElement: root, computed: { "font-size": "16px" } });
   const r = plain(fx.inspectElement(doc, el));
   assert.equal(r.theme.name, "oscuro");
+});
+
+test("token: sin referencia identificable solo propuesta y sin medida pendiente", () => {
+  const fx = loadStyle();
+
+  // Referencia aplicable pero sin nombre identificable: jamás defecto.
+  const sinNombre = plain(fx.classifyTokenDeviation({
+    property: "font-size", expected: "20px", actual: "13px",
+    referenceApplicable: true, reference: "",
+  }));
+  assert.equal(sinNombre.classification, "design-proposal");
+  assert.equal(sinNombre.isDefect, false);
+  assert.equal(sinNombre.reason, "sin-referencia-identificable");
+
+  // Sin medida tomada (actual vacío) con referencia identificable: pendiente.
+  const sinMedidaActual = plain(fx.classifyTokenDeviation({
+    property: "font-size", expected: "20px", actual: "",
+    referenceApplicable: true, reference: "escala/titulo=20px",
+  }));
+  assert.equal(sinMedidaActual.classification, "pending");
+  assert.equal(sinMedidaActual.isDefect, false);
+  assert.equal(sinMedidaActual.reason, "sin-medida");
+
+  // Sin valor esperado declarado no hay medida comparable: pendiente.
+  const sinMedidaEsperada = plain(fx.classifyTokenDeviation({
+    property: "font-size", expected: "", actual: "13px",
+    referenceApplicable: true, reference: "escala/titulo=20px",
+  }));
+  assert.equal(sinMedidaEsperada.classification, "pending");
+  assert.equal(sinMedidaEsperada.isDefect, false);
+  assert.equal(sinMedidaEsperada.reason, "sin-medida");
+
+  // Sin medida manda el pendiente aunque tampoco haya referencia.
+  const sinNada = plain(fx.classifyTokenDeviation({
+    property: "font-size", expected: "20px", actual: "",
+    referenceApplicable: false, reference: "",
+  }));
+  assert.equal(sinNada.classification, "pending");
+  assert.equal(sinNada.isDefect, false);
+});
+
+test("token: equivalencia px/rem con raíz 16 solo cuando propiedad y contexto permiten", () => {
+  const fx = loadStyle();
+  const base = { referenceApplicable: true, reference: "escala/titulo=1.25rem" };
+
+  const equivalente = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-size", expected: "1.25rem", actual: "20px", rootFontSize: 16,
+  }));
+  assert.equal(equivalente.classification, "conforming");
+  assert.equal(equivalente.isDefect, false);
+
+  const simetrica = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-size", expected: "20px", actual: "1.25rem", rootFontSize: 16,
+  }));
+  assert.equal(simetrica.classification, "conforming");
+
+  const raizPorDefecto = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-size", expected: "20px", actual: "1.25rem",
+  }));
+  assert.equal(raizPorDefecto.classification, "conforming", "sin raíz declarada manda la inicial de 16px");
+
+  const raizDistinta = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-size", expected: "20px", actual: "1.25rem", rootFontSize: 20,
+  }));
+  assert.equal(raizDistinta.classification, "token-defect", "1.25rem con raíz 20px son 25px, no 20px");
+  assert.equal(raizDistinta.isDefect, true);
+
+  const noEscalable = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-weight", expected: "1.25rem", actual: "20px", rootFontSize: 16,
+  }));
+  assert.equal(noEscalable.classification, "token-defect", "font-weight no admite equivalencia px/rem");
+
+  const sinUnidad = plain(fx.classifyTokenDeviation({
+    ...base, property: "line-height", expected: "1.25", actual: "20px", rootFontSize: 16,
+  }));
+  assert.equal(sinUnidad.classification, "token-defect", "un multiplicador sin unidad no es una longitud");
+
+  const emSinBase = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-size", expected: "20px", actual: "1.25em", rootFontSize: 16,
+  }));
+  assert.equal(emSinBase.classification, "token-defect", "em depende del padre, no de la raíz: sin base no hay equivalencia");
+
+  const emConBase = plain(fx.classifyTokenDeviation({
+    ...base, property: "font-size", expected: "20px", actual: "1.25em", rootFontSize: 16, emBasePx: 16,
+  }));
+  assert.equal(emConBase.classification, "conforming", "con base em declarada de 16px sí equivalen");
+});
+
+test("token: desigualdad comparable registra regla, variante y dimensión", () => {
+  const fx = loadStyle();
+
+  const escala = plain(fx.classifyTokenDeviation({
+    property: "font-size", expected: "20px", actual: "13px",
+    referenceApplicable: true, reference: "escala/titulo=20px",
+    rule: "#truncado-defecto", variant: "compacta",
+  }));
+  assert.equal(escala.classification, "token-defect");
+  assert.equal(escala.rule, "#truncado-defecto");
+  assert.equal(escala.variant, "compacta");
+  assert.equal(escala.dimension, "escala");
+
+  const ancho = plain(fx.classifyTokenDeviation({
+    property: "width", expected: "320px", actual: "280px",
+    referenceApplicable: true, reference: "ancho/tarjeta=320px",
+    rule: ".tarjeta", variant: "amplia",
+  }));
+  assert.equal(ancho.classification, "token-defect");
+  assert.equal(ancho.rule, ".tarjeta");
+  assert.equal(ancho.variant, "amplia");
+  assert.equal(ancho.dimension, "ancho");
+
+  const densidad = plain(fx.classifyTokenDeviation({
+    property: "padding-left", expected: "16px", actual: "8px",
+    referenceApplicable: true, reference: "densidad/tarjeta=16px",
+    rule: ".tarjeta", variant: "compacta",
+  }));
+  assert.equal(densidad.classification, "token-defect");
+  assert.equal(densidad.rule, ".tarjeta");
+  assert.equal(densidad.variant, "compacta");
+  assert.equal(densidad.dimension, "densidad");
+});
+
+test("zoom: escala e innerWidth distintos en dos temas no crean desviación", () => {
+  const fx = loadStyle();
+  function inspeccionar(temaClase, zoom) {
+    const root = makeEl({ tag: "html", classes: [temaClase] });
+    const el = makeEl({
+      id: "zoom",
+      attrs: {
+        "data-variant": "compacta",
+        "data-token-reference": "escala/titulo=1.25rem",
+        "data-expected-font-size": "1.25rem",
+      },
+      matches: ["#zoom"],
+    });
+    const sheet = {
+      href: null,
+      cssRules: [{ selectorText: "#zoom", style: makeStyle({ "font-size": "20px" }) }],
+    };
+    const doc = makeDoc({
+      documentElement: root,
+      rootComputed: { "font-size": "16px" },
+      computed: { "font-size": "20px" },
+      dpr: zoom.dpr,
+      visualScale: zoom.visualScale,
+      innerWidth: zoom.innerWidth,
+      sheets: [sheet],
+    });
+    return plain(fx.inspectElement(doc, el));
+  }
+
+  const sinZoom = { dpr: 1, visualScale: 1, innerWidth: 800 };
+  const conZoom = { dpr: 2, visualScale: 2, innerWidth: 1600 };
+  for (const [temaClase, temaNombre] of [["tema-claro", "claro"], ["tema-oscuro", "oscuro"]]) {
+    const normal = inspeccionar(temaClase, sinZoom);
+    const ampliado = inspeccionar(temaClase, conZoom);
+    assert.equal(normal.theme.name, temaNombre);
+    assert.equal(ampliado.theme.name, temaNombre);
+    assert.equal(normal.token.classification, "conforming", `${temaNombre} sin zoom: 20px equivale a 1.25rem con raíz 16px`);
+    assert.equal(ampliado.token.classification, "conforming", `${temaNombre} con zoom: la escala no se confunde con desviación`);
+    assert.equal(ampliado.token.isDefect, false);
+    assert.equal(ampliado.token.classification, normal.token.classification);
+    assert.equal(ampliado.token.dimension, "escala");
+    assert.equal(ampliado.token.variant, "compacta");
+    assert.equal(ampliado.token.rule, "#zoom");
+    assert.deepEqual(ampliado.token.context, { escala: 2, ancho: 1600, densidad: 2 });
+    assert.deepEqual(normal.token.context, { escala: 1, ancho: 800, densidad: 1 });
+  }
 });
 
 test("producción intacta: manifiesto sin debugger ni host_permissions", () => {
