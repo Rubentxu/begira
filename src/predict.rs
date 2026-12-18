@@ -135,6 +135,7 @@ pub const MAX_HISTORY_FOR_PROVIDER: usize = 128;
 /// Longitud maxima de identificadores (serie, entidad).
 /// Reexportada de `crate::decision` (BEG-153): fuente única;
 /// la ruta pública `predict::MAX_ID_LEN` se conserva.
+#[allow(unused_imports)]
 pub use crate::decision::MAX_ID_LEN;
 
 /// Nombre propio del sobre de prediccion. Sin literal de
