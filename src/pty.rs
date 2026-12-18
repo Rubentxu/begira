@@ -36,7 +36,9 @@
 //!   (cliente `--cols`/`--rows` y ruta `/resize`); el adaptador no
 //!   revalida el rango ni redimensiona modelo alguno por sí mismo.
 //! - `write_input` escribe todos los bytes dados o devuelve el error
-//!   de E/S: no acota por sí mismo (el tope de 512 bytes por efecto y
+//!   de E/S, con la escritura completa serializada por manejador
+//!   (BEG-084: dos escritores concurrentes nunca entrelazan trozos):
+//!   no acota por sí mismo (el tope de 512 bytes por efecto y
 //!   la revalidación de arriendo, destino, acción, revisión,
 //!   secuencia, vencimiento y primer plano son de `turn.rs`/`serve`,
 //!   y el tecleo humano revalida su primer plano en `serve`). Sin
@@ -208,6 +210,10 @@ pub struct PtyHandle {
     pid: i32,
     master: File,
     outcome: Mutex<Option<Outcome>>,
+    /// Serializa cada escritura de entrada completa (BEG-084): dos
+    /// caminos de escritura concurrentes nunca intercalan sus
+    /// bytes en el máster, decida quien decida antes.
+    input_lock: Mutex<()>,
 }
 
 impl PtyHandle {
@@ -256,6 +262,10 @@ impl PtyHandle {
     /// del adaptador lo usan para probar que la entrada tecleada
     /// queda fuera de la salida, el replay y la vista.
     pub(crate) fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
+        // BEG-084: la escritura completa es la unidad: el candado
+        // se mantiene hasta entregar todos los bytes, así dos
+        // escritores concurrentes nunca entrelazan sus trozos.
+        let _input = self.input_lock.lock().unwrap();
         let mut m = self.master.try_clone()?;
         m.write_all(bytes)
     }
@@ -397,6 +407,7 @@ where
         pid,
         master,
         outcome: Mutex::new(None),
+        input_lock: Mutex::new(()),
     })
 }
 

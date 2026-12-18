@@ -87,7 +87,21 @@
 //! reconciliar— en el vocabulario de turnos, y revalida el grupo en
 //! primer plano en el acto de escribir: si el programa al frente
 //! cambió desde que se leyó el trozo, el trozo se cancela y no se
-//! entrega al programa nuevo. Lo tecleado queda fuera de pantalla,
+//! entrega al programa nuevo.
+//!
+//! BEG-084: la intervención humana y la cesión delegada son
+//! transiciones únicas serializadas por un árbitro de entrada con
+//! espera acotada ([`InputArbiter`]): decisión, efecto y registro
+//! ocurren sin soltar el árbitro, así ningún intercalado local/
+//! delegado produce un resultado ambiguo ni una doble decisión. La
+//! entrada local tiene prioridad (mientras la persona espera o
+//! actúa, lo delegado no adquiere el árbitro) y, si la espera vence,
+//! lo delegado no concede ni escribe y el trozo humano se cancela:
+//! el control queda en la persona. Al conceder se reevalúan en ese
+//! acto la identidad del programa en primer plano y la revisión de
+//! pantalla acordada; ante la duda (sin primer plano legible,
+//! revisión obsoleta o sesión terminada) no hay concesión. Lo
+//! tecleado queda fuera de pantalla,
 //! replay y evidencia (solo metadatos: longitud y primer plano); la
 //! persona recibe la salida por el stdout heredado, como hasta
 //! ahora.
@@ -222,6 +236,159 @@ struct Shared {
 /// adjunta una espera, revocar desenlaza al instante, como siempre.
 const STARTUP_ATTACH_GRACE: Duration = Duration::from_secs(1);
 
+/// Espera máxima de una transición de entrada (BEG-084): la
+/// intervención humana y la cesión/efecto delegado aguardan el
+/// árbitro como mucho este plazo; vencido, no se concede, no se
+/// escribe y el resultado es inequívoco (el control queda en la
+/// persona). Los efectos reales son escrituras breves (≤512 bytes
+/// delegados, ≤256 por trozo humano), muy por debajo del plazo.
+const INPUT_WAIT: Duration = Duration::from_secs(2);
+
+/// Árbitro de entrada única (BEG-084): serializa la intervención
+/// humana local y la cesión/efecto delegado como transiciones
+/// completas (decisión + efecto + registro) sin soltarlo entre
+/// medias. La entrada local tiene prioridad: mientras la persona
+/// espera (`human_waiting > 0`) o actúa, lo delegado no adquiere;
+/// quien espera lo hace con plazo ([`INPUT_WAIT`]) y, si vence,
+/// desiste sin efecto alguno. El orden de cerrojos es siempre
+/// árbitro → turno → (pantalla/pty/evidencia), nunca al revés: las
+/// operaciones de turno que no pasan por el árbitro (consultar,
+/// reconciliar, devolver, revocar por el socket, fin de sesión)
+/// solo toman el candado del turno y quedan serializadas por él.
+struct InputArbiter {
+    state: Mutex<ArbiterState>,
+    cond: Condvar,
+}
+
+#[derive(Default)]
+struct ArbiterState {
+    holder: Option<ArbiterHolder>,
+    human_waiting: usize,
+    delegated_waiting: usize,
+    /// Secuencia de intervenciones humanas decididas (BEG-084):
+    /// cada trozo leído produce exactamente un número, el de su
+    /// única decisión registrada (escrito o cancelado).
+    human_seq: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArbiterHolder {
+    Human,
+    Delegated,
+}
+
+/// Guarda del árbitro: al soltarla el turno de entrada queda libre
+/// y los contendientes despiertan en el `Condvar`.
+struct ArbiterGuard<'a> {
+    arbiter: &'a InputArbiter,
+    holder: ArbiterHolder,
+}
+
+impl Drop for ArbiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.arbiter.state.lock().unwrap();
+        if state.holder == Some(self.holder) {
+            state.holder = None;
+        }
+        drop(state);
+        self.arbiter.cond.notify_all();
+    }
+}
+
+impl InputArbiter {
+    fn new() -> InputArbiter {
+        InputArbiter {
+            state: Mutex::new(ArbiterState::default()),
+            cond: Condvar::new(),
+        }
+    }
+
+    /// Adquiere el árbitro para la intervención local, aguardando
+    /// como mucho `wait`. `None` si el plazo venció sin turno: el
+    /// trozo se cancela sin tocar la PTY ni el turno delegado.
+    fn acquire_human(&self, wait: Duration) -> Option<ArbiterGuard<'_>> {
+        let deadline = Instant::now() + wait;
+        let mut state = self.state.lock().unwrap();
+        state.human_waiting += 1;
+        let acquired = loop {
+            if state.holder.is_none() {
+                state.holder = Some(ArbiterHolder::Human);
+                break true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break false;
+            }
+            let (guard, _) = self.cond.wait_timeout(state, deadline - now).unwrap();
+            state = guard;
+        };
+        state.human_waiting -= 1;
+        if acquired {
+            Some(ArbiterGuard {
+                arbiter: self,
+                holder: ArbiterHolder::Human,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Adquiere el árbitro para una transición delegada (conceder o
+    /// efecto), aguardando como mucho `wait` y siempre tras la
+    /// entrada local: si la persona espera o actúa, lo delegado no
+    /// entra. `None` si el plazo venció: no se concede ni se
+    /// escribe nada, y la secuencia del arriendo queda intacta.
+    fn acquire_delegated(&self, wait: Duration) -> Option<ArbiterGuard<'_>> {
+        let deadline = Instant::now() + wait;
+        let mut state = self.state.lock().unwrap();
+        state.delegated_waiting += 1;
+        let acquired = loop {
+            if state.holder.is_none() && state.human_waiting == 0 {
+                state.holder = Some(ArbiterHolder::Delegated);
+                break true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break false;
+            }
+            let (guard, _) = self.cond.wait_timeout(state, deadline - now).unwrap();
+            state = guard;
+        };
+        state.delegated_waiting -= 1;
+        if acquired {
+            Some(ArbiterGuard {
+                arbiter: self,
+                holder: ArbiterHolder::Delegated,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Siguiente secuencia de intervención humana (BEG-084).
+    fn next_human_seq(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.human_seq += 1;
+        state.human_seq
+    }
+
+    /// ¿Hay entrada local actuando o esperando el árbitro?
+    fn human_pending(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.holder == Some(ArbiterHolder::Human) || state.human_waiting > 0
+    }
+
+    #[cfg(test)]
+    fn waiting_humans(&self) -> usize {
+        self.state.lock().unwrap().human_waiting
+    }
+
+    #[cfg(test)]
+    fn waiting_delegated(&self) -> usize {
+        self.state.lock().unwrap().delegated_waiting
+    }
+}
+
 /// Error de `POST /resize`: sesión sin PTY o fallo del ioctl.
 enum ResizeError {
     NotPty,
@@ -338,6 +505,18 @@ struct Inner {
     accept_wakes: AtomicUsize,
     /// Continuidad pantalla/marca tras pérdidas (BEG-047).
     continuity: Mutex<Continuity>,
+    /// Árbitro de entrada única (BEG-084): serializa la
+    /// intervención humana local y la cesión/efecto delegado como
+    /// transiciones completas con espera acotada y prioridad local.
+    input_arbiter: InputArbiter,
+    /// Barrera determinista de prueba (BEG-084, solo en pruebas):
+    /// si hay un gancho, la intervención humana lo ejecuta dentro
+    /// de su transición —con el árbitro y el turno tomados, tras
+    /// revocar lo pendiente y antes de revalidar/escribir—, que es
+    /// exactamente la ventana de intercalado a cubrir. En
+    /// producción nunca se instala.
+    #[cfg(test)]
+    human_transition_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Inner {
@@ -529,6 +708,35 @@ impl Inner {
         (status, reason, body)
     }
 
+    /// Espera del árbitro vencida (BEG-084): la transición delegada
+    /// no se concede ni se escribe, y queda una única decisión
+    /// registrada como metadato. Si la causa es la entrada local,
+    /// el error lo nombra (`human_input_priority`); en caso
+    /// contrario, contención genérica (`input_busy`). En ambos
+    /// casos el control permanece en la persona y el solicitante
+    /// puede reintentar después con la revisión vigente.
+    fn turn_deferred(
+        &self,
+        op: &str,
+        generation: Option<u64>,
+        seq: Option<u64>,
+    ) -> (u16, &'static str, String) {
+        let reason = if self.input_arbiter.human_pending() {
+            "human_input_priority"
+        } else {
+            "input_busy"
+        };
+        let mut detail = format!("op={op} reason={reason}");
+        if let Some(g) = generation {
+            detail.push_str(&format!(" generation={g}"));
+        }
+        if let Some(s) = seq {
+            detail.push_str(&format!(" seq={s}"));
+        }
+        self.record_supervisor("turn_deferred", &detail);
+        (409, "Conflict", format!("{{\"error\":\"{reason}\"}}"))
+    }
+
     /// `POST /turn/grant` (BEG-022).
     fn turn_grant(&self, target: &str) -> (u16, &'static str, String) {
         if self.screen.is_none() {
@@ -553,10 +761,28 @@ impl Inner {
         if !valid_id(holder) || !valid_id(action) {
             return Self::turn_bad_request();
         }
-        // BEG-055: revisión y primer plano se leen con el candado del
-        // turno tomado, en el mismo acto que concede: el acuse de
-        // primer plano nombra al programa vigente al conceder, sin
-        // ventana entre la lectura y la captura.
+        // BEG-084: la concesión es una transición única bajo el
+        // árbitro de entrada, con espera acotada y prioridad local.
+        // Si la persona está interviniendo (o su espera vence tras
+        // ella), no se concede nada: el control queda en la persona
+        // y el solicitante reintenta con la revisión vigente. Todo
+        // lo que sigue ocurre ya con el árbitro tomado, sin que
+        // ninguna intervención local se interponga entre la
+        // reevaluación y el efecto.
+        let Some(_guard) = self.input_arbiter.acquire_delegated(INPUT_WAIT) else {
+            return self.turn_deferred("grant", None, None);
+        };
+        if matches!(self.snapshot(), SessionState::Finished(_)) {
+            return Self::turn_finished();
+        }
+        // BEG-055/BEG-084: revisión e identidad del programa en
+        // primer plano se reevalúan con el árbitro y el candado del
+        // turno tomados, en el mismo acto que concede —nunca antes
+        // de aguardar el árbitro, cuando ya serían historia—: el
+        // acuse nombra al programa vigente al conceder y la acción
+        // acordada queda ligada al arriendo en este acto; ante la
+        // duda (revisión obsoleta o primer plano ilegible) el
+        // gestor rechaza y el control sigue en la persona.
         let mut turn = self.turn.lock().unwrap();
         let (current_rev, fg) = self.turn_context();
         let result = turn.grant(
@@ -623,6 +849,16 @@ impl Inner {
         }
         let Some(handle) = self.pty.lock().unwrap().clone() else {
             return Self::turn_not_pty();
+        };
+        // BEG-084: el efecto delegado es una transición única bajo
+        // el árbitro de entrada (decisión + escritura + registro,
+        // sin soltarlo entre medias), con espera acotada y
+        // prioridad local. Si la espera vence por una intervención
+        // humana en curso, no se escribe una tecla y la secuencia
+        // queda intacta: el titular reintenta tras la intervención
+        // con la revisión vigente, sin resultado ambiguo.
+        let Some(_guard) = self.input_arbiter.acquire_delegated(INPUT_WAIT) else {
+            return self.turn_deferred("effect", Some(generation), Some(seq));
         };
         // El candado del turno se mantiene durante la escritura: es
         // breve (≤512 bytes) y serializa concesión/efecto/revocación
@@ -853,6 +1089,22 @@ impl Inner {
         let _ = evidence.record(Source::Supervisor, Actor::Operator, kind, detail);
     }
 
+    /// Registra la decisión completa de una intervención humana
+    /// (BEG-084): primero los hechos del turno que la componen
+    /// (p. ej. la revocación de lo pendiente) y después el hecho
+    /// humano, bajo una única toma del candado de evidencia. Así
+    /// la ventana conserva solo metadatos y la decisión queda como
+    /// un bloque contiguo, con su secuencia humana, sin que ningún
+    /// hecho ajeno se interponga entre decisión y efecto.
+    fn record_turn_and_human(&self, events: Vec<TurnEvent>, kind: &str, detail: &str) {
+        let mut evidence = self.evidence.lock().unwrap();
+        for event in &events {
+            let (ekind, edetail) = event.to_fact();
+            let _ = evidence.record(Source::Supervisor, Actor::Unknown, ekind, &edetail);
+        }
+        let _ = evidence.record(Source::Supervisor, Actor::Operator, kind, detail);
+    }
+
     /// Escribe un trozo tecleado por la persona en la terminal
     /// local (BEG-055), el único escritor humano designado: ningún
     /// cliente de lectura llega hasta aquí. Orden garantizado:
@@ -866,6 +1118,17 @@ impl Inner {
     ///    del capturado al leer el trozo (o no se puede leer), el
     ///    trozo se cancela y no se entrega al programa nuevo;
     /// 3. solo entonces escribe en el máster.
+    ///
+    /// BEG-084: los tres pasos, la escritura y el registro son UNA
+    /// sola transición bajo el árbitro de entrada y el candado del
+    /// turno —nunca se sueltan entre la decisión y el efecto—: el
+    /// árbitro se adquiere con espera acotada y prioridad local
+    /// antes de revocar, y no se libera hasta haber registrado la
+    /// única decisión del trozo (con su secuencia). Si la espera
+    /// vence, el trozo se cancela sin tocar la PTY ni el turno y
+    /// queda registrado como cancelado. Ninguna concesión ni
+    /// efecto delegado puede interponerse entre la revocación y la
+    /// escritura: el resultado es inequívoco.
     fn human_write(&self, bytes: &[u8], fg_at_read: Option<i32>) -> HumanOutcome {
         if matches!(self.snapshot(), SessionState::Finished(_)) {
             return HumanOutcome::Closed;
@@ -873,52 +1136,75 @@ impl Inner {
         let Some(handle) = self.pty.lock().unwrap().clone() else {
             return HumanOutcome::Closed;
         };
-        // 1. Intervención: lo delegado pendiente muere antes de
-        // escribir (y antes del siguiente efecto delegado, que
-        // encontrará la generación muerta).
-        let revoked_pending = {
-            let mut turn = self.turn.lock().unwrap();
-            let now = Instant::now();
-            let (view, mut events) = turn.status(now, self.turn_context().0);
-            let pending_generation = match &view {
-                StatusView::Active { generation, .. }
-                | StatusView::Uncertain { generation, .. } => Some(*generation),
-                _ => None,
-            };
-            let mut revoked = false;
-            if let Some(generation) = pending_generation {
-                match turn.revoke(now, generation, None) {
-                    Ok((_, revoke_events)) => {
-                        events.extend(revoke_events);
-                        revoked = true;
-                    }
-                    Err(f) => events.extend(f.events),
-                }
-            }
-            drop(turn);
-            self.record_turn_events(events);
-            revoked
-        };
-        // 2. Primer plano exacto en el acto de escribir.
-        let fg_now = handle.foreground_pgrp();
-        if fg_at_read.is_none() || fg_now.is_none() || fg_now != fg_at_read {
+        let Some(_guard) = self.input_arbiter.acquire_human(INPUT_WAIT) else {
+            let seq = self.input_arbiter.next_human_seq();
             self.record_human(
                 "human_input_cancelled",
                 &format!(
-                    "len={} reason=foreground_changed revoked_pending={revoked_pending}",
+                    "seq={seq} len={} reason=wait_timeout revoked_pending=false",
+                    bytes.len()
+                ),
+            );
+            return HumanOutcome::CancelledWaitTimeout;
+        };
+        if matches!(self.snapshot(), SessionState::Finished(_)) {
+            return HumanOutcome::Closed;
+        }
+        let seq = self.input_arbiter.next_human_seq();
+        let mut turn = self.turn.lock().unwrap();
+        // 1. Intervención: lo delegado pendiente muere antes de
+        // escribir (y antes del siguiente efecto delegado, que
+        // encontrará la generación muerta). El candado del turno ya
+        // no se suelta hasta registrar la decisión completa.
+        let now = Instant::now();
+        let (view, mut events) = turn.status(now, self.turn_context().0);
+        let pending_generation = match &view {
+            StatusView::Active { generation, .. }
+            | StatusView::Uncertain { generation, .. } => Some(*generation),
+            _ => None,
+        };
+        let mut revoked_pending = false;
+        if let Some(generation) = pending_generation {
+            match turn.revoke(now, generation, None) {
+                Ok((_, revoke_events)) => {
+                    events.extend(revoke_events);
+                    revoked_pending = true;
+                }
+                Err(f) => events.extend(f.events),
+            }
+        }
+        // Barrera determinista de prueba (BEG-084): en este punto la
+        // decisión ya está tomada y el efecto, pendiente —exacto el
+        // intercalado que el árbitro hace imposible de explotar—.
+        #[cfg(test)]
+        if let Some(hook) = self.human_transition_hook.lock().unwrap().clone() {
+            hook();
+        }
+        // 2. Primer plano exacto en el acto de escribir, todavía
+        // bajo árbitro y candado del turno.
+        let fg_now = handle.foreground_pgrp();
+        if fg_at_read.is_none() || fg_now.is_none() || fg_now != fg_at_read {
+            self.record_turn_and_human(
+                events,
+                "human_input_cancelled",
+                &format!(
+                    "seq={seq} len={} reason=foreground_changed revoked_pending={revoked_pending}",
                     bytes.len()
                 ),
             );
             return HumanOutcome::CancelledForeground;
         }
         let fg = fg_now.expect("comprobado arriba");
-        // 3. Escritura al máster de la sesión elegida.
+        // 3. Escritura al máster de la sesión elegida, aún sin
+        // soltar árbitro ni candado: ningún efecto delegado puede
+        // adelantarse a estas teclas ya decididas.
         match handle.write_input(bytes) {
             Ok(()) => {
-                self.record_human(
+                self.record_turn_and_human(
+                    events,
                     "human_input",
                     &format!(
-                        "len={} fg={fg} revoked_pending={revoked_pending}",
+                        "seq={seq} len={} fg={fg} revoked_pending={revoked_pending}",
                         bytes.len()
                     ),
                 );
@@ -928,7 +1214,17 @@ impl Inner {
                     revoked_pending,
                 }
             }
-            Err(_) => HumanOutcome::WriteFailed,
+            Err(_) => {
+                self.record_turn_and_human(
+                    events,
+                    "human_input_cancelled",
+                    &format!(
+                        "seq={seq} len={} reason=write_failed revoked_pending={revoked_pending}",
+                        bytes.len()
+                    ),
+                );
+                HumanOutcome::WriteFailed
+            }
         }
     }
 
@@ -2145,6 +2441,8 @@ impl Inner {
 /// Resultado de escribir un trozo tecleado por la persona
 /// (BEG-055): escrito tal cual, cancelado por cambio de primer
 /// plano, fallo de escritura al máster o sesión ya cerrada.
+/// BEG-084 añade la cancelación por espera vencida del árbitro:
+/// ni la PTY ni el turno se tocaron.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HumanOutcome {
     Written {
@@ -2153,6 +2451,7 @@ enum HumanOutcome {
         revoked_pending: bool,
     },
     CancelledForeground,
+    CancelledWaitTimeout,
     WriteFailed,
     Closed,
 }
@@ -2313,6 +2612,9 @@ pub fn run(
         flush_timeouts: AtomicUsize::new(0),
         accept_wakes: AtomicUsize::new(0),
         continuity: Mutex::new(Continuity::default()),
+        input_arbiter: InputArbiter::new(),
+        #[cfg(test)]
+        human_transition_hook: Mutex::new(None),
     });
 
     // Antes de lanzar al hijo: `session_started` es siempre el primer
@@ -3050,6 +3352,8 @@ mod tests {
             flush_timeouts: AtomicUsize::new(0),
             accept_wakes: AtomicUsize::new(0),
             continuity: Mutex::new(Continuity::default()),
+            input_arbiter: InputArbiter::new(),
+            human_transition_hook: Mutex::new(None),
         })
     }
 
@@ -3746,5 +4050,300 @@ mod tests {
 
         handle.kill(crate::pty::SIGKILL);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arbitro_entrada_prioridad_local_y_espera_acotada() {
+        // BEG-084 AC1 (sin PTY): el árbitro serializa con espera
+        // acotada y la entrada local tiene prioridad —un delegado
+        // en espera nunca adelanta a la persona aunque se libere
+        // el árbitro, y quien vence su plazo desiste sin efecto—.
+        let arbiter = Arc::new(InputArbiter::new());
+        let delegated = arbiter
+            .acquire_delegated(Duration::from_secs(2))
+            .expect("adquiere el delegado con el árbitro libre");
+
+        let started = Instant::now();
+        assert!(
+            arbiter.acquire_human(Duration::from_millis(30)).is_none(),
+            "la persona desiste al vencer su espera acotada"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "la espera no es indefinida"
+        );
+        assert!(
+            arbiter.acquire_delegated(Duration::from_millis(30)).is_none(),
+            "otro delegado también desiste al vencer"
+        );
+
+        let wait_until = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(Instant::now() < deadline, "timeout esperando {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // La persona espera primero; el delegado, después.
+        let (human_tx, human_rx) = std::sync::mpsc::channel::<()>();
+        let (human_rel_tx, human_rel_rx) = std::sync::mpsc::channel::<()>();
+        let arb_h = Arc::clone(&arbiter);
+        let human_thread = std::thread::spawn(move || {
+            let guard = arb_h
+                .acquire_human(Duration::from_secs(10))
+                .expect("la persona adquiere al liberarse el árbitro");
+            human_tx.send(()).unwrap();
+            let _ = human_rel_rx.recv();
+            drop(guard);
+        });
+        wait_until(&|| arbiter.waiting_humans() == 1, "persona en espera");
+
+        let (del_tx, del_rx) = std::sync::mpsc::channel::<()>();
+        let arb_d = Arc::clone(&arbiter);
+        let delegated_thread = std::thread::spawn(move || {
+            let guard = arb_d
+                .acquire_delegated(Duration::from_secs(10))
+                .expect("el delegado adquiere tras la persona");
+            del_tx.send(()).unwrap();
+            drop(guard);
+        });
+        wait_until(
+            &|| arbiter.waiting_delegated() == 1,
+            "delegado en espera tras la persona",
+        );
+
+        drop(delegated);
+        human_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("la entrada local adquiere primero");
+        assert!(
+            matches!(del_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "el delegado no se adelanta a la persona en espera"
+        );
+        human_rel_tx.send(()).unwrap();
+        del_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("el delegado adquiere cuando la persona libera");
+        human_thread.join().unwrap();
+        delegated_thread.join().unwrap();
+
+        // Secuencia de intervenciones: un número por decisión.
+        assert_eq!(arbiter.next_human_seq(), 1);
+        assert_eq!(arbiter.next_human_seq(), 2);
+    }
+
+    #[test]
+    fn intercalado_humano_delegado_serializado_con_barrera() {
+        // BEG-084 DoD sobre una PTY desechable inocua (lee líneas y
+        // anuncia longitudes): con la intervención humana detenida
+        // por una barrera determinista justo tras revocar lo
+        // delegado y antes de escribir —la ventana de intercalado
+        // del defecto—, una concesión y un efecto delegados
+        // intentados en ese instante no completan ni escriben nada;
+        // al liberarse, las teclas humanas son la primera línea, el
+        // efecto viejo muere revocado, la reevaluación al conceder
+        // decide sin ambigüedad y el registro conserva una única
+        // decisión humana contigua, solo con metadatos.
+        let inner = test_inner("barrera084");
+        let script = "printf 'LISTO\\n'; \
+                      IFS= read -r l1; printf 'len1=%s\\n' \"${#l1}\"; \
+                      IFS= read -r l2; printf 'len2=%s\\n' \"${#l2}\"; \
+                      sleep 2";
+        let handle = spawn_test_pty(
+            &inner,
+            &["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+        );
+        wait_screen(&inner, "LISTO");
+        let (token, generation, destination, fg) = turn_grant_ok(&inner, "delegado");
+        assert_eq!(fg, handle.pid());
+        while apply_next(&inner) {}
+        let rev0 = screen_gen(&inner);
+
+        // Barrera de dos fases: la intervención avisa al entrar en
+        // la ventana (decisión tomada, efecto pendiente) y aguarda
+        // a que la prueba la libere. Sin sleeps como sincronización.
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let fired = Arc::clone(&fired);
+            *inner.human_transition_hook.lock().unwrap() = Some(Arc::new(move || {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    entered.wait();
+                    release.wait();
+                }
+            }));
+        }
+
+        let (mut human_tx, human_rx) = UnixStream::pair().unwrap();
+        let loop_inner = Arc::clone(&inner);
+        let loop_thread = std::thread::spawn(move || {
+            human_input_loop(loop_inner, human_rx);
+        });
+        human_tx.write_all(b"SECRETOHUMANO\n").unwrap();
+        entered.wait(); // la persona está dentro de su transición
+
+        // Intercalado: efecto con el arriendo ya revocado y
+        // concesión nueva con la revisión previa a la intervención.
+        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel::<()>();
+        let attempt_tx_g = attempt_tx.clone();
+        let (effect_tx, effect_rx) = std::sync::mpsc::channel::<(u16, String)>();
+        let inner_e = Arc::clone(&inner);
+        let (token_e, dest_e) = (token.clone(), destination.clone());
+        std::thread::spawn(move || {
+            attempt_tx.send(()).unwrap();
+            // Directo (sin el rodeo de aplicar entregas del ayudante
+            // `turn_effect_call`): el intento debe llegar al árbitro
+            // de inmediato para que la barrera sea determinista.
+            let encoded = crate::guide::percent_encode("DELEGADOX\n");
+            let (status, _, body) = inner_e.turn_effect(&format!(
+                "?token={token_e}&generation={generation}&destination={dest_e}&action=enviar&rev={rev0}&seq=1&data={encoded}"
+            ));
+            let _ = effect_tx.send((status, body));
+        });
+        let (grant_tx, grant_rx) = std::sync::mpsc::channel::<(u16, String)>();
+        let inner_g = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            attempt_tx_g.send(()).unwrap();
+            let (status, _, body) = inner_g.turn_grant(&format!(
+                "?holder=agente-b&action=enviar&rev={rev0}&ttl_ms=30000"
+            ));
+            let _ = grant_tx.send((status, body));
+        });
+        // Ambos intentos están en curso y bloqueados en el árbitro
+        // (condición observable, no un plazo): nada ha completado.
+        attempt_rx.recv().unwrap();
+        attempt_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while inner.input_arbiter.waiting_delegated() != 2 {
+            assert!(
+                Instant::now() < deadline,
+                "los delegados no llegaron a esperar el árbitro"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(effect_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "ningún efecto delegado completa durante la intervención"
+        );
+        assert!(
+            matches!(grant_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "ninguna concesión se cuela durante la intervención"
+        );
+
+        release.wait(); // la persona escribe su línea: primera.
+        wait_screen(&inner, "len1=13");
+
+        let (status, body) = effect_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("el efecto intercalado termina tras la intervención");
+        assert_ne!(status, 200, "efecto viejo: {body}");
+        assert!(
+            body.contains("turn_revoked")
+                || body.contains("stale_generation")
+                || body.contains("human_input_priority"),
+            "rechazo inequívoco del arriendo muerto: {body}"
+        );
+
+        let (gstatus, gbody) = grant_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("la concesión intercalada termina tras la intervención");
+        let (token2, generation2, destination2) = if gstatus == 200 {
+            // La pantalla aún no había aplicado la salida humana al
+            // reevaluar: concesión posterior a la intervención, con
+            // su secuencia probada abajo por el registro.
+            assert!(gbody.contains("\"state\":\"granted\""), "{gbody}");
+            (
+                json_str_field(&gbody, "token"),
+                json_u64_field(&gbody, "generation"),
+                json_str_field(&gbody, "destination"),
+            )
+        } else {
+            // La revisión previa quedó obsoleta por la intervención:
+            // la duda devuelve el control a la persona (sin arriendo).
+            assert_eq!(gstatus, 409, "{gbody}");
+            assert!(gbody.contains("stale_revision"), "{gbody}");
+            let (_, _, status_body) = inner.turn_status();
+            assert!(
+                status_body.contains("\"dead_reason\":\"revoked\""),
+                "sin arriendo tras la duda: {status_body}"
+            );
+            let (t, g, d, fg2) = turn_grant_ok(&inner, "agente-b");
+            assert_eq!(fg2, handle.pid());
+            (t, g, d)
+        };
+        assert!(generation2 > generation, "generación nueva y única");
+
+        // Con el turno ya reevaluado y concedido tras la persona,
+        // su efecto es la segunda línea: el orden es inequívoco.
+        let (status, body) =
+            turn_effect_call(&inner, &token2, generation2, &destination2, 1, "DELIBERADA\n");
+        assert_eq!(status, 200, "efecto tras la intervención: {body}");
+        assert!(body.contains("\"effect\":\"written\""), "{body}");
+        wait_screen(&inner, "len2=10");
+
+        while apply_next(&inner) {}
+        let screen = inner.screen_body(None);
+        for needle in ["len1=13", "len2=10"] {
+            assert!(screen.contains(needle), "falta {needle}: {screen}");
+        }
+        for secret in ["SECRETOHUMANO", "DELEGADOX", "DELIBERADA"] {
+            assert!(!screen.contains(secret), "eco a observadores: {secret}");
+        }
+
+        // AC3: una única decisión humana, contigua a la revocación
+        // que la compone y anterior a toda concesión posterior;
+        // solo metadatos en el registro.
+        let mark = inner.freeze_mark();
+        let facts = &mark.facts;
+        let human: Vec<_> = facts.iter().filter(|f| f.kind == "human_input").collect();
+        assert_eq!(human.len(), 1, "una sola decisión humana: {facts:?}");
+        assert!(
+            !facts.iter().any(|f| f.kind == "human_input_cancelled"),
+            "sin cancelaciones en este intercalado: {facts:?}"
+        );
+        assert!(human[0].detail.contains("seq=1"), "secuencia: {}", human[0].detail);
+        assert!(human[0].detail.contains("len=14"), "longitud: {}", human[0].detail);
+        let human_idx = facts.iter().position(|f| f.kind == "human_input").unwrap();
+        assert!(human_idx > 0, "la decisión humana sigue a su composición");
+        let prev = &facts[human_idx - 1];
+        assert_eq!(prev.kind, "turn_returned", "composición: {prev:?}");
+        assert!(
+            prev.detail.contains(&format!("generation={generation}"))
+                && prev.detail.contains("reason=revoked"),
+            "revocación del arriendo previo: {}",
+            prev.detail
+        );
+        assert_eq!(
+            human[0].seq,
+            prev.seq + 1,
+            "decisión+efecto registrados sin interposición"
+        );
+        let granted2_idx = facts
+            .iter()
+            .position(|f| {
+                f.kind == "turn_granted"
+                    && f.detail.contains(&format!("generation={generation2} "))
+            })
+            .expect("concesión posterior registrada");
+        assert!(
+            human_idx < granted2_idx,
+            "toda concesión posterior sigue a la intervención humana"
+        );
+        for f in facts {
+            for secret in ["SECRETOHUMANO", "DELEGADOX", "DELIBERADA", token.as_str(), token2.as_str()] {
+                assert!(
+                    !f.detail.contains(secret),
+                    "contenido fuera de metadatos: {f:?}"
+                );
+            }
+        }
+
+        drop(human_tx);
+        handle.kill(crate::pty::SIGKILL);
+        let _ = loop_thread.join();
     }
 }
