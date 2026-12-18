@@ -21,6 +21,7 @@ operaciones), **EXPLÍCITA** (disco, un fichero por acto del usuario).
 |---|---|---|
 | `evidence.rs` `EvidenceWindow.facts` | 65 536 B (`DEFAULT_MAX_BYTES`) y ventana 30 s (`MAX_WINDOW_MS`) | `dropped_facts`, `dropped_bytes` |
 | `evidence.rs` `EvidenceWindow.marks` | 32 marcas (`MAX_MARKS`); cada `Mark.facts` ≤ ventana | `dropped_marks` |
+| `situation.rs` `Situation` | 64 fuentes (`MAX_SOURCES`), 1024 entidades (`MAX_ENTITIES`), 1024 relaciones (`MAX_RELATIONS`), ventana de delta 1024 cambios (`MAX_CHANGES`) | rechazo contado `capacidad_*`; `dropped_changes` y horizonte `historia_incompleta` en delta |
 | `correlation.rs` `Correlator.operations` | 1024 (`MAX_OPERATIONS`) | `dropped_operations` |
 | `correlation.rs` hechos por operación | 64 (`MAX_FACTS_PER_OPERATION`) | `dropped_facts` |
 | `correlation.rs` `unattributed` | 1024 (`MAX_UNATTRIBUTED`) | `dropped_unattributed` |

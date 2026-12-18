@@ -261,6 +261,11 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     // webmcp: reglas declaradas.
     reg(BasisKind::Rule, "webmcp.tool_identity", "regla tool_identity: huella FNV-1a de 64 bits sobre la definición declarada"),
     reg(BasisKind::Rule, "webmcp.tool_generation", "regla de generación: diff por nombre e identidad contra lo activo previo; sustitución o reaparición abren generación nueva"),
+    // situation: eventos incrementales de la situación (BEG-121).
+    reg(BasisKind::Source, "situation.feed", "fuente: evento incremental de una fuente declarada de la situación"),
+    reg(BasisKind::Rule, "situation.monotonic_revision", "regla: revisión monótona por identidad (aplicación/ventana/PID/generación); duplicada, tardía o en conflicto no reemplaza"),
+    reg(BasisKind::Rule, "situation.coverage_required", "regla: solo es vigente lo afirmado por una fuente presente; la pérdida de cobertura retira lo afirmado solo por ella"),
+    reg(BasisKind::Evidence, "situation.source_present", "evidencia: fuente declarada presente en el momento del evento"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -694,7 +699,8 @@ impl Coverage {
 }
 
 /// Fila del inventario por módulo de `src/` preexistente a
-/// BEG-107 (39 ficheros; el módulo `ontology` es este contrato).
+/// BEG-107 (39 ficheros, mas `situation` en BEG-121 = 40; el
+/// módulo `ontology` es este contrato).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdapterInventory {
     pub adapter: &'static str,
@@ -744,6 +750,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "representation", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — comparación de representación por etapas con el sello BEG-017; diagnóstico propio, no exportación clasificada" },
     AdapterInventory { adapter: "save_watch", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — escucha del recibo natural de autoguardado de NextDraw con eventos propios; adopción diferida" },
     AdapterInventory { adapter: "screen", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — proyección VT de la salida de la PTY; modelo interno de bytes, no productor" },
+    AdapterInventory { adapter: "situation", coverage: Coverage::AbsentDeclared, note: "decisión BEG-121: absent_declared — situación incremental sobre este contrato (entidades/relaciones con revisión, vigencia y cobertura); no emite observaciones de adaptador, proyecta vistas propias ya validadas contra el registro" },
     AdapterInventory { adapter: "serve", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — servidor de sesión que posee el comando y el socket; infraestructura, no adaptador de observación" },
     AdapterInventory { adapter: "shoulder", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de lectura de una sesión de Shoulder ya compartida; adopción diferida, su salida sigue sin nivel afirmado" },
     AdapterInventory { adapter: "tabhost", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — campos propios sin nivel; el catálogo webmcp embebido sí clasifica con referencias registradas" },
@@ -1004,7 +1011,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 39);
+        assert_eq!(ADAPTER_INVENTORY.len(), 40);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1017,7 +1024,10 @@ mod tests {
         // los clasificados nombran las referencias registradas
         // y los ausentes justifican la ausencia declarada.
         for row in ADAPTER_INVENTORY {
-            assert!(row.note.contains("decisión BEG-112"), "{row:?}");
+            assert!(
+                row.note.contains("decisión BEG-112") || row.note.contains("decisión BEG-121"),
+                "{row:?}"
+            );
             match row.coverage {
                 Coverage::Classified => assert!(
                     row.note.contains("referencias tipadas registradas"),
