@@ -71,6 +71,7 @@ mod notice;
 mod obi;
 mod ontology;
 mod otlp;
+mod perception;
 mod pipelinek;
 mod pressure;
 mod process;
@@ -127,7 +128,7 @@ fn main() {
             if native_messaging_invocation(&args) {
                 tabhost::run_stdio()
             } else {
-                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|help> ... (begira help para detalle)");
+                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|help> ... (begira help para detalle)");
                 2
             }
         }
@@ -168,6 +169,9 @@ fn main() {
         // BEG-130: sonda real del portal Wayland (sin pedir captura);
         // sin portal queda cobertura ausente declarada en el JSON.
         Some("wayland") => cmd_wayland(&args[1..]),
+        // BEG-132: sonda de percepcion especializada (sin llamar
+        // a ningun modelo); lo no corrido se declara NOT_RUN.
+        Some("perception") => cmd_perception(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
         // BEG-016: adaptador de lectura de PipelineK (explicar el
@@ -2422,6 +2426,23 @@ fn cmd_wayland(args: &[String]) -> i32 {
     } else {
         1
     }
+}
+
+/// `begira perception` (BEG-132): sonda de la percepcion
+/// especializada bajo demanda. Declara semantica-primero,
+/// el estado de cada adaptador (OCR con runtime real si esta
+/// presente; OmniParser/Dexter reales NOT_RUN sin modelo) y
+/// el presupuesto compartido por defecto. Sondear nunca
+/// llama a un modelo ni concede permiso: salida 0 siempre
+/// que la sonda misma pudo declararse.
+fn cmd_perception(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
+        eprintln!("uso: begira perception [--probe]  (sonda de percepcion especializada; sin llamar a ningun modelo)");
+        return 2;
+    }
+    let probes = perception::probe_adapters();
+    println!("{}", perception::render_probe_json(&probes));
+    0
 }
 
 fn cmd_screen(args: &[String]) -> i32 {

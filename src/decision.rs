@@ -612,7 +612,7 @@ pub struct EvaluationReport {
 /// invalida el lote ni a las demas preguntas. Fronteras
 /// inclusivas: responder exactamente en el plazo aplica y
 /// aplicar exactamente en la caducidad aplica.
-pub fn evaluate<P: DecisionProvider>(
+pub fn evaluate<P: DecisionProvider + ?Sized>(
     provider: &P,
     batch: &DecisionBatch,
     now_ms: u64,

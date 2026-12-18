@@ -287,6 +287,14 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     reg(BasisKind::Rule, "decision.jev@v1", "regla DecisionProvider: salida probabilistica deducida del adaptador Jev (TypeSafe System One) version 1 tras opt-in explicito y credencial del operador, con distribucion, version, revision, TTL y coste declarados por el sobre; sin opt-in/credencial/endpoint el adaptador declara NOT_RUN y se abstiene; nunca hecho verificado ni permiso de actuacion"),
     // system2: doble ACP etiquetado del escalado (BEG-129); un agente ACP real llevara su propia fila por identidad y version.
     reg(BasisKind::Rule, "decision.system2-acp-double@v1", "regla DecisionProvider: salida probabilistica deducida del doble ACP etiquetado de System 2 version 1 (escalado con contexto minimo de capsula, presupuesto, deduplicacion, cancelacion y caducidad); nunca hecho verificado ni permiso de actuacion"),
+    // perception: dobles etiquetados de percepcion especializada (BEG-132); un runtime/modelo real llevara su propia fila por identidad y version, y hasta entonces su estado es NOT_RUN declarado.
+    reg(BasisKind::Rule, "decision.ocr-double@v1", "regla DecisionProvider: salida probabilistica deducida del doble OCR etiquetado version 1 (eleccion de texto leido repartida entre opciones declaradas, abstencion bajo confianza minima, coste CPU declarado); nunca hecho verificado ni permiso de actuacion"),
+    reg(BasisKind::Rule, "decision.omniparser-double@v1", "regla DecisionProvider: salida probabilistica deducida del doble OmniParser etiquetado version 1 (localizacion del centro de la caja candidata de mayor confianza, abstencion sin caja suficiente, coste GPU/CPU declarado); nunca hecho verificado ni permiso de actuacion"),
+    reg(BasisKind::Rule, "decision.dexter-double@v1", "regla DecisionProvider: salida probabilistica deducida del doble Dexter etiquetado version 1 (veredicto booleano de resultado visible desde senal declarada, abstencion en zona gris, coste GPU/CPU declarado); nunca hecho verificado ni permiso de actuacion"),
+    // perception: reglas que preguntan por percepcion especializada solo cuando la via semantica no cubre (BEG-132).
+    reg(BasisKind::Rule, "perception.ocr_read", "regla de pregunta: leer el texto de una referencia de Canvas o UI sin semantica mediante el adaptador OCR, solo bajo demanda"),
+    reg(BasisKind::Rule, "perception.ui_grounding", "regla de pregunta: localizar un elemento sin semantica mediante grounding visual, solo bajo demanda"),
+    reg(BasisKind::Rule, "perception.outcome_verify", "regla de pregunta: verificar por senal visual si el resultado esperado es el visible, solo bajo demanda"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -765,6 +773,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "notice", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — aviso pasivo de fin de comando en la PTY con registro de eventos propio; no es exportación clasificada" },
     AdapterInventory { adapter: "obi", coverage: Coverage::Classified, note: "decisión BEG-112: classified — status y resumen con clave ontology (BEG-107) y referencias tipadas registradas; veredictos sin cambio" },
     AdapterInventory { adapter: "otlp", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ingesta OTLP con explicación por operación y vocabulario propio de tramos; adopción diferida" },
+    AdapterInventory { adapter: "perception", coverage: Coverage::AbsentDeclared, note: "decisión BEG-132: absent_declared — percepcion especializada bajo demanda tras la via semantica (DOM/AX, AT-SPI, WebMCP primero), con dobles etiquetados OCR/OmniParser/Dexter como DecisionProvider (bases decision.*-double y reglas perception.* registradas), presupuesto GPU/CPU compartido contado y sonda con NOT_RUN declarado sin modelo; no emite observaciones de adaptador, emite candidatos deducidos ya validados contra el registro" },
     AdapterInventory { adapter: "pipelinek", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de lectura cuyo veredicto nace del RunFinished filtrado por runId; adopción diferida, BEG-112 no lo obliga" },
     AdapterInventory { adapter: "pressure", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — gobernanza de presión de cola sobre almacenes ya acotados con contadores propios; no son observaciones de adaptador" },
     AdapterInventory { adapter: "process", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — observación del proceso hijo y su presión PSI con identidad propia (pid, generación, ámbito, uid, cwd, exe: BEG-120); adopción diferida" },
@@ -1039,7 +1048,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 45);
+        assert_eq!(ADAPTER_INVENTORY.len(), 46);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1059,7 +1068,8 @@ mod tests {
                     || row.note.contains("decisión BEG-124")
                     || row.note.contains("decisión BEG-126")
                     || row.note.contains("decisión BEG-127")
-                    || row.note.contains("decisión BEG-129"),
+                    || row.note.contains("decisión BEG-129")
+                    || row.note.contains("decisión BEG-132"),
                 "{row:?}"
             );
             match row.coverage {
