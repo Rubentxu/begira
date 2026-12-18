@@ -374,3 +374,67 @@ fn la_escena_minima_y_las_muestras_equivalentes_son_consumibles() {
         "{text}"
     );
 }
+
+// ── BEG-063: matriz completa de recorte por destino ──
+// Las ocho combinaciones (pantalla, SVG, PNG) variando solo la caja
+// (medida idéntica 90000 en las tres etapas, misma selección y
+// revisión 7 en la copia autorizada copia-beg-019), más la escala
+// incompatible. Cada destino debe distinguirse: qué destinos
+// recortan, cuáles no, y si el recorte es compartido o exclusivo.
+// Antes del arreglo, 010/011/100/101 caían en
+// desviacion-de-pantalla y 110 en divergencia-sin-recorte (PNG).
+
+fn matrix_sample(stage: &str, clipped: bool) -> String {
+    let origin = if stage == "screen" { AVAILABLE } else { COPY };
+    let box_w = if clipped { 60000 } else { 120000 };
+    sample(stage, origin, "Excalifont", 1000, 90000, box_w, false, STAMP)
+}
+
+#[test]
+fn matriz_recorte_ocho_combinaciones_cada_destino_distinguido() {
+    // (screen, svg, png, verdict, stage_json, scope, clipped, clean, exit)
+    let cases: [(bool, bool, bool, &str, &str, &str, &str, &str, i32); 8] = [
+        (false, false, false, "equivalente-sin-recorte", "null", "sin-recorte", "[]", r#"["screen","svg","png"]"#, 0),
+        (false, false, true, "recorte-exclusivo-png", r#""png""#, "exclusivo", r#"["png"]"#, r#"["screen","svg"]"#, 1),
+        (false, true, false, "recorte-exclusivo-svg", r#""svg""#, "exclusivo", r#"["svg"]"#, r#"["screen","png"]"#, 1),
+        (false, true, true, "recorte-compartido", "null", "compartido", r#"["svg","png"]"#, r#"["screen"]"#, 1),
+        (true, false, false, "recorte-exclusivo-pantalla", r#""screen""#, "exclusivo", r#"["screen"]"#, r#"["svg","png"]"#, 1),
+        (true, false, true, "recorte-compartido", "null", "compartido", r#"["screen","png"]"#, r#"["svg"]"#, 1),
+        (true, true, false, "recorte-compartido", "null", "compartido", r#"["screen","svg"]"#, r#"["png"]"#, 1),
+        (true, true, true, "equivalente-con-recorte", "null", "compartido", r#"["screen","svg","png"]"#, "[]", 1),
+    ];
+    for (cs, cv, cp, verdict, stage, scope, clipped, clean, exit) in cases {
+        let samples = vec![
+            matrix_sample("screen", cs),
+            matrix_sample("svg", cv),
+            matrix_sample("png", cp),
+        ];
+        let out = compare(&doc(&samples));
+        let text = stdout(&out);
+        let ctx = format!("combo=({cs},{cv},{cp})");
+        assert_eq!(out.status.code(), Some(exit), "{ctx} {text}");
+        assert!(text.contains(&format!(r#""verdict":"{verdict}""#)), "{ctx} {text}");
+        assert!(text.contains(&format!(r#""stage":{stage}"#)), "{ctx} {text}");
+        assert!(text.contains(&format!(r#""clipping_scope":"{scope}""#)), "{ctx} {text}");
+        assert!(text.contains(&format!(r#""clipped_destinations":{clipped}"#)), "{ctx} {text}");
+        assert!(text.contains(&format!(r#""clean_destinations":{clean}"#)), "{ctx} {text}");
+        assert!(text.contains(r#""new_exports":0"#), "{ctx} {text}");
+    }
+}
+
+#[test]
+fn escala_incompatible_declara_recorte_no_afirmable() {
+    // Escala 2000 en PNG frente a 1000 en el pedido: sin afirmar
+    // recorte en ningún destino (ausencia de afirmación, no
+    // «sin recorte» inventado).
+    let mut s = base();
+    s[2] = sample("png", COPY, "Excalifont", 2000, 90000, 60000, false, STAMP);
+    let out = compare(&doc(&s));
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""verdict":"comparacion-invalida""#), "{text}");
+    assert!(text.contains("scale_incompatible:png"), "{text}");
+    assert!(text.contains(r#""clipping_scope":"no-afirmable""#), "{text}");
+    assert!(text.contains(r#""clipped_destinations":[]"#), "{text}");
+    assert!(text.contains(r#""clean_destinations":[]"#), "{text}");
+}

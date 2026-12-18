@@ -261,3 +261,75 @@ fn la_fixture_versionada_es_consumible_con_file() {
     assert!(text.contains(r#""origin":"caja""#), "{text}");
     assert!(text.contains(r#""provenance":"doble-fiel""#), "{text}");
 }
+
+// ── BEG-063: alcance de recorte conservado con y sin medida interna ──
+// La ausencia de productor interno no inventa un origen ni borra
+// el diagnóstico de representación: veredicto, alcance
+// (compartido/exclusivo) y destinos se conservan, y la falta se
+// declara. Con muestra presente se cita su procedencia.
+
+fn shared_samples() -> Vec<String> {
+    // Recorte compartido pantalla+SVG, PNG limpio (110).
+    vec![
+        sample("screen", AVAILABLE, 90000, 60000),
+        sample("svg", COPY, 90000, 60000),
+        sample("png", COPY, 90000, 120000),
+    ]
+}
+
+#[test]
+fn sin_productor_interno_conserva_recorte_compartido_y_declara_la_ausencia() {
+    let input = doc(&shared_samples(), None, Some("unavailable"));
+    let out = explain(&input);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""representation_verdict":"recorte-compartido""#), "{text}");
+    assert!(text.contains(r#""clipping_scope":"compartido""#), "{text}");
+    assert!(text.contains(r#""clipped_destinations":["screen","svg"]"#), "{text}");
+    assert!(text.contains(r#""clean_destinations":["png"]"#), "{text}");
+    assert!(text.contains(r#""internal_presence":"ausente""#), "{text}");
+    assert!(text.contains(r#""provenance":null"#), "{text}");
+    assert!(text.contains(r#""origin":null"#), "{text}");
+    assert!(text.contains(r#""missing_declared":true"#), "{text}");
+    assert!(text.contains("medida interna de texto ausente"), "{text}");
+    assert!(text.contains(r#""new_exports":0"#), "{text}");
+    assert!(text.contains(r#""new_saves":0"#), "{text}");
+}
+
+#[test]
+fn sin_productor_interno_conserva_recorte_exclusivo_svg() {
+    let samples = vec![
+        sample("screen", AVAILABLE, 90000, 120000),
+        sample("svg", COPY, 90000, 60000),
+        sample("png", COPY, 90000, 120000),
+    ];
+    let input = doc(&samples, None, None);
+    let out = explain(&input);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""representation_verdict":"recorte-exclusivo-svg""#), "{text}");
+    assert!(text.contains(r#""clipping_scope":"exclusivo""#), "{text}");
+    assert!(text.contains(r#""clipped_destinations":["svg"]"#), "{text}");
+    assert!(text.contains(r#""clean_destinations":["screen","png"]"#), "{text}");
+    assert!(text.contains(r#""internal_presence":"ausente""#), "{text}");
+    assert!(text.contains(r#""origin":null"#), "{text}");
+}
+
+#[test]
+fn con_medida_interna_informa_procedencia_y_conserva_el_alcance() {
+    let input = doc(
+        &shared_samples(),
+        Some(&internal(90000, 60000, STAMP, "copia-beg-035", "export-png")),
+        None,
+    );
+    let out = explain(&input);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""representation_verdict":"recorte-compartido""#), "{text}");
+    assert!(text.contains(r#""clipping_scope":"compartido""#), "{text}");
+    assert!(text.contains(r#""clipped_destinations":["screen","svg"]"#), "{text}");
+    assert!(text.contains(r#""internal_presence":"presente""#), "{text}");
+    assert!(text.contains(r#""provenance":"doble-fiel""#), "{text}");
+    assert!(text.contains(r#""origin":"caja""#), "{text}");
+    assert!(text.contains(r#""bound":true"#), "{text}");
+}
