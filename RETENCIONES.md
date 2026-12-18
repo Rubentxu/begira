@@ -21,6 +21,8 @@ operaciones), **EXPLÍCITA** (disco, un fichero por acto del usuario).
 |---|---|---|
 | `evidence.rs` `EvidenceWindow.facts` | 65 536 B (`DEFAULT_MAX_BYTES`) y ventana 30 s (`MAX_WINDOW_MS`) | `dropped_facts`, `dropped_bytes` |
 | `evidence.rs` `EvidenceWindow.marks` | 32 marcas (`MAX_MARKS`); cada `Mark.facts` ≤ ventana | `dropped_marks` |
+| `evidence.rs` `FlightRecorder.scopes` (BEG-123) | 16 ámbitos (`MAX_SCOPES`) × la ventana de cada uno (bytes+edad de `WindowConfig`); el total simultáneo es ≤ 16 × esa ventana | ámbito nuevo sin hueco: rechazo declarado (`TooManyScopes`, `rejected_scopes`); la rotación de cada ventana va en sus `dropped_*`. `scope_order` y los `open_anomalies` por ámbito cuelgan de estas cotas |
+| `evidence.rs` `FlightRecorder.anomalies` (BEG-123) | 32 contextos (`MAX_ANOMALIES`) × ≤ 129 hechos copiados (64 previos + anomalía + 64 posteriores, `MAX_CONTEXT_FACTS`) | `dropped_anomalies` al expulsar el más antiguo |
 | `situation.rs` `Situation` | 64 fuentes (`MAX_SOURCES`), 1024 entidades (`MAX_ENTITIES`), 1024 relaciones (`MAX_RELATIONS`), ventana de delta 1024 cambios (`MAX_CHANGES`) | rechazo contado `capacidad_*`; `dropped_changes` y horizonte `historia_incompleta` en delta |
 | `correlation.rs` `Correlator.operations` | 1024 (`MAX_OPERATIONS`) | `dropped_operations` |
 | `correlation.rs` hechos por operación | 64 (`MAX_FACTS_PER_OPERATION`) | `dropped_facts` |
@@ -86,6 +88,17 @@ inventarían:
 Contadores nuevos de BEG-109 (únicos añadidos): `screen`
 `dropped_csi_sequences`; `webmcp` `dropped_generations`,
 `dropped_invalidated`.
+
+Contadores nuevos de BEG-123 (solo en `evidence.rs`,
+`FlightRecorder`): por ámbito, `sampled_out` (muestreo
+adaptativo de lo rutinario) y `backpressured` (contrapresión),
+con la contabilidad cerrada `offered == recorded + sampled_out
++ backpressured`; agregados, `revoked_offers` (ofertas tras
+revocar: captura detenida), `rejected_scopes` (ámbito nuevo sin
+hueco) e `invalid_offers` (texto o tamaño rechazados antes de
+declarar ámbito). La rotación de cada ventana de ámbito sigue
+siendo `dropped_facts`/`dropped_bytes` de BEG-005, sin cambio de
+semántica.
 
 ## Sin cota: justificación
 
