@@ -242,3 +242,41 @@ Ambos se ejecutaron en la sesión del ensayo: salidas en
 `out/resultados.txt`; original intacto (sha256 idéntico antes/después);
 `cargo test` del crate principal sin cambios (este ensayo no toca
 `src/` ni `Cargo.toml`).
+
+## Adenda BEG-070: paridad visible contra la colección única
+
+Hueco de partida (reproducido antes del cambio): la matriz de la
+regla vivía como literales separados en `src/clipping.rs`,
+`worker.js` y `run-node.mjs`, y ningún chequeo leía la copia del
+Worker — un byte distinto en una copia temporal de `worker.js`
+pasaba sin nombre. Además, la equivalencia de este laboratorio
+comparaba copia contra original y solo anotaba «DIFIEREN» en el log
+sin salir con error.
+
+Mecanismo desde BEG-070 (sin instrumentar el artefacto distribuido):
+
+- Una colección versionada única, `demo/clipping/casos-v1.txt`
+  (23 casos: los 18 base, `falsa_correlacion_a/b`, `invalido_unidad`
+  y los límites de escala `escala_max_exacta` de 4096 entradas y
+  `escala_sobre_max` de 4097), alimenta prueba nativa, oráculo
+  wasmtime, Worker, Node y este laboratorio. Ninguna superficie
+  mantiene literales de casos.
+- La sección 5 del ensayo contrasta cada artefacto (original,
+  copia Wirm, copia Whamm-vacía) de forma independiente contra el
+  `ESPERADO` de la colección — ninguna copia contra la salida de
+  otra — y toda divergencia (o fallo del runner) nombra
+  `caso <nombre> copia <copia>`, se acumula y termina en exit 1.
+- La sección 5b es el control alterado: 1 byte (`px`→`pt`) en una
+  copia temporal del esperado de `justo_sobre` debe detectarse;
+  si no, el ensayo falla nombrando el caso. El mismo control puede
+  forzarse fuera con `ENSAYO_CASOS=<copia temporal de la colección
+  alterada en 1 byte>`.
+- La sección 5c y la 8 registran en `out/huellas.txt` los sha256 de
+  la colección, de cada WIRE/ESPERADO extraído, de los artefactos
+  (original y copias) y de los binarios de laboratorio utilizados
+  en cada corrida.
+
+`cases/` se conserva como fixture histórico de coste/contador
+(secciones 6–7); la fuente de paridad es la colección. La evidencia
+de la corrida de BEG-070 queda en `out/resultados.txt` y
+`out/huellas.txt` de esta rama.
