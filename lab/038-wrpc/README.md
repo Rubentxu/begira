@@ -4,7 +4,10 @@ Ensayo aislado (no es parte del producto Begira ni lo enlaza) para
 decidir si separar el analizador en otro proceso vía wRPC aporta
 aislamiento útil frente a la llamada local de BEG-033/BEG-034.
 La decisión y las mediciones están en [INFORME.md](INFORME.md):
-**no adoptar; conservar la alternativa local**.
+**no adoptar; conservar la alternativa local**. Para BEG-069 el
+laboratorio se declara expresamente no comparable con el contrato
+del analizador (otro lote, otro contrato; ver la sección
+«Comparabilidad para BEG-069» del informe).
 
 Piezas:
 
