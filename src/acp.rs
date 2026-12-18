@@ -100,9 +100,34 @@
 //!   operativo (fuera de alcance).
 //!
 //! Códigos de salida de `begira acp`: 0 turno completado; 3 turno
-//! cancelado a petición (`stopReason:"cancelled"`); 1 degradado o
-//! no disponible (sin sesión ACP; la sesión HTTP sigue intacta);
+//! cancelado a petición (`stopReason:"cancelled"`) o cancelación
+//! solicitada no confirmada (el agente cerró el turno pese a la
+//! petición: así se distingue en `state`/`cancellation`); 1 degradado
+//! o no disponible (sin sesión ACP; la sesión HTTP sigue intacta);
 //! 2 uso incorrecto (lo gestiona `main`).
+//!
+//! Reacción antes del fin del turno (BEG-060): cada línea se emite
+//! por el sumidero en vivo (`run_turn` recibe `live`) en el momento
+//! en que llega, en orden de llegada — la persona ve propuestas,
+//! permisos y resultados a medida que ocurren, no un volcado al
+//! final. La cancelación explícita de la persona puede llegar por
+//! dos vías, ambas con la misma notificación `session/cancel` real
+//! del protocolo: el plazo declarado `--cancel-after-ms` y la señal
+//! del proceso (SIGINT/SIGTERM, p. ej. Ctrl-C) mientras el turno
+//! está abierto; ninguna inicia otro `session/prompt` por sí misma.
+//! Lo que el agente emita tras la petición (respuesta tardía) no se
+//! presenta como propuesta/resultado/permiso vigente: se registra
+//! como aviso `late_update_after_cancel` /
+//! `late_permission_after_cancel` (con su texto marcado `late_*`),
+//! se cuenta y el permiso tardío se responde `cancelled`. La
+//! cancelación se distingue en la presentación: `cancel_requested`
+//! (solicitada, con `cancel_source`), `cancellation:"confirmed"`
+//! (el agente respondió `cancelled`), `"requested_unconfirmed"`
+//! (respondió otra cosa o no respondió: el resumen no lo disfraza
+//! de completado) y `"none"`. La alternativa HTTP se conserva y se
+//! declara en cada resumen (`http_alternative_available` cuando hay
+//! `--socket`): sigue disponible tras cancelar y ante un agente
+//! incompatible, sin afirmar capacidades ACP inexistentes.
 //!
 //! Sin dependencias externas: reutiliza el parser JSON de `tabhost`,
 //! como BEG-020/BEG-021.
@@ -112,6 +137,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -799,6 +825,78 @@ fn send_line(stdin: &mut ChildStdin, line: &str) -> bool {
         && stdin.flush().is_ok()
 }
 
+/// Notificación ACP `session/cancel` (sin `id`): la única señal de
+/// cancelación del protocolo en uso. Enviarla jamás abre un turno.
+fn send_cancel_notification(stdin: &mut ChildStdin, session_id: &str) -> bool {
+    let cancel = render(&Json::Obj(vec![
+        ("jsonrpc".into(), Json::Str("2.0".into())),
+        ("method".into(), Json::Str("session/cancel".into())),
+        (
+            "params".into(),
+            Json::Obj(vec![("sessionId".into(), Json::Str(session_id.into()))]),
+        ),
+    ]));
+    send_line(stdin, &cancel)
+}
+
+// ── Señal de la persona durante el turno (BEG-060) ───────────────
+
+/// SIGINT/SIGTERM observados mientras el turno está abierto: la
+/// persona reacciona (Ctrl-C) y la reacción se traduce a la
+/// notificación `session/cancel`, no a morir de golpe.
+static PERSON_CANCEL: AtomicBool = AtomicBool::new(false);
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+/// Polling del bucle del turno mientras no hay cancelación: acota la
+/// latencia con la que una señal de la persona se traduce a
+/// `session/cancel` (50 ms; sin coste apreciable frente al timeout).
+const SIGNAL_POLL: Duration = Duration::from_millis(50);
+
+extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+extern "C" fn on_person_signal(_signum: i32) {
+    PERSON_CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// Instala el observador de señales de la persona y devuelve los
+/// manejadores anteriores (SIGINT, SIGTERM) para restaurarlos.
+fn install_person_signal_watch() -> (usize, usize) {
+    PERSON_CANCEL.store(false, Ordering::SeqCst);
+    let handler = on_person_signal as *const () as usize;
+    // SAFETY: el manejador solo escribe un AtomicBool (async-signal
+    // safe en la práctica: store atómico sin bloqueo ni asignación).
+    let prev_int = unsafe { signal(SIGINT, handler) };
+    let prev_term = unsafe { signal(SIGTERM, handler) };
+    (prev_int, prev_term)
+}
+
+fn restore_person_signal_watch(prev: (usize, usize)) {
+    // SAFETY: restaura los manejadores previos tal cual los devolvió
+    // `signal` al instalar (0 = SIG_DFL si no había ninguno).
+    unsafe {
+        signal(SIGINT, prev.0);
+        signal(SIGTERM, prev.1);
+    }
+}
+
+/// Estado de la cancelación pedida por la persona (puro): `none`
+/// (no se pidió), `confirmed` (el agente respondió `cancelled`) o
+/// `requested_unconfirmed` (respondió otra cosa, o nada: el turno
+/// terminó en error tras pedirla). Nunca se confunde lo solicitado
+/// con lo confirmado (BEG-060 AC#3).
+pub fn cancellation_state(cancel_sent: bool, stop_reason: Option<&str>) -> &'static str {
+    if !cancel_sent {
+        "none"
+    } else if stop_reason == Some("cancelled") {
+        "confirmed"
+    } else {
+        "requested_unconfirmed"
+    }
+}
+
 /// Mensaje entrante ya clasificado por su forma JSON-RPC.
 enum Incoming {
     /// Respuesta a una petición nuestra (`id` numérico esperado).
@@ -905,16 +1003,23 @@ fn rpc_refusal_reply(id: &Json, method: &str) -> String {
 
 // ── Presentador ──────────────────────────────────────────────────
 
-struct Presenter {
+struct Presenter<'a> {
     seq: u64,
     lines: Vec<String>,
+    /// Sumidero en vivo (BEG-060 AC#1): recibe cada línea en el
+    /// momento de presentarla, en orden de llegada, para que la
+    /// persona pueda reaccionar antes de que termine el turno. Las
+    /// líneas también se acumulan en `lines` (mismo orden) para el
+    /// informe de la ejecución.
+    live: &'a mut dyn FnMut(&str),
 }
 
-impl Presenter {
-    fn new() -> Self {
+impl<'a> Presenter<'a> {
+    fn new(live: &'a mut dyn FnMut(&str)) -> Self {
         Self {
             seq: 0,
             lines: Vec::new(),
+            live,
         }
     }
 
@@ -926,7 +1031,9 @@ impl Presenter {
             ("kind".into(), Json::Str(kind.into())),
         ];
         all.extend(fields);
-        self.lines.push(render(&Json::Obj(all)));
+        let line = render(&Json::Obj(all));
+        self.lines.push(line.clone());
+        (self.live)(&line);
     }
 }
 
@@ -953,6 +1060,9 @@ struct Counters {
     permissions_cancelled: u64,
     refused_client_capabilities: u64,
     malformed_lines: u64,
+    /// Actualizaciones del agente llegadas tras pedir la
+    /// cancelación: registradas como tardías, nunca vigentes.
+    late_updates_after_cancel: u64,
 }
 
 impl Default for Counters {
@@ -964,6 +1074,7 @@ impl Default for Counters {
             permissions_cancelled: 0,
             refused_client_capabilities: 0,
             malformed_lines: 0,
+            late_updates_after_cancel: 0,
         }
     }
 }
@@ -982,6 +1093,8 @@ fn final_entry(
     session_id: Option<&str>,
     stop_reason: Option<&str>,
     cancelled_requested: bool,
+    cancellation: &str,
+    cancel_source: Option<&str>,
     turns_sent: u64,
     counters: &Counters,
     has_socket: bool,
@@ -1029,6 +1142,17 @@ fn final_entry(
             "cancelled_requested".into(),
             Json::Bool(cancelled_requested),
         ),
+        ("cancellation".into(), Json::Str(cancellation.into())),
+        (
+            "cancel_source".into(),
+            cancel_source
+                .map(|s| Json::Str(s.to_string()))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "late_updates_after_cancel".into(),
+            Json::Num(counters.late_updates_after_cancel as f64),
+        ),
         (
             "permission_requests".into(),
             Json::Num(counters.permission_requests as f64),
@@ -1064,6 +1188,11 @@ fn final_entry(
                 .into(),
             ),
         ),
+        // Alternativa HTTP conservada (BEG-060 AC#3): disponible
+        // cuando la persona declaró una sesión Begira (`--socket`);
+        // este cliente jamás la escribe, ni tras cancelar ni ante
+        // un agente incompatible (alcance desconocido, no estricto).
+        ("http_alternative_available".into(), Json::Bool(has_socket)),
     ];
     if let Some(r) = reason {
         fields.push(("reason".into(), Json::Str(r.into())));
@@ -1094,6 +1223,7 @@ fn finish_abort(
     counters: &Counters,
     has_socket: bool,
 ) -> AcpReport {
+    // Sin turno no hubo cancelación que distinguir.
     let (state, reason, evidence) = match abort {
         Abort::Degraded { reason, evidence } => ("degraded", reason, evidence),
         Abort::Unavailable { reason, evidence } => ("unavailable", reason, evidence),
@@ -1108,6 +1238,8 @@ fn finish_abort(
         None,
         None,
         false,
+        "none",
+        None,
         0,
         counters,
         has_socket,
@@ -1213,8 +1345,8 @@ fn flush_early(present: &mut Presenter, early: &mut Vec<(String, String, Vec<(St
 /// negociación → sesión → un único prompt → fin (o cancelación).
 /// Ver el módulo para el contrato de presentación, permisos,
 /// contexto MCP y observador estricto.
-pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
-    let mut present = Presenter::new();
+pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
+    let mut present = Presenter::new(live);
     let mut counters = Counters::default();
     let mut early: Vec<(String, String, Vec<(String, Json)>)> = Vec::new();
     let has_socket = cfg.socket.is_some();
@@ -1470,40 +1602,48 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
     let turns_sent: u64 = 1;
 
     // Bucle del turno: actualizaciones, permisos y la respuesta al
-    // prompt. La cancelación se dispara por plazo entre mensajes:
-    // se envía UNA notificación `session/cancel` y después solo se
-    // espera la respuesta pendiente — jamás otro `session/prompt`.
+    // prompt, presentados a medida que llegan. La cancelación se
+    // dispara por plazo declarado o por señal explícita de la
+    // persona (SIGINT/SIGTERM) con el turno abierto: se envía UNA
+    // notificación `session/cancel` y después solo se espera la
+    // respuesta pendiente — jamás otro `session/prompt`. Lo que el
+    // agente emita tras la petición es tardío: se registra como tal
+    // y no reanuda el turno ni se presenta como vigente (BEG-060).
+    let prev_signals = install_person_signal_watch();
     let cancel_at = cfg.cancel_after.map(|d| Instant::now() + d);
     let mut cancel_sent = false;
+    let mut cancel_source: Option<&'static str> = None;
     let mut last_rx = Instant::now();
     let mut stop_reason: Option<String> = None;
     let mut turn_error: Option<(Json, String)> = None;
     'turn: loop {
         let now = Instant::now();
         if !cancel_sent {
-            if let Some(at) = cancel_at {
-                if now >= at {
-                    let cancel = render(&Json::Obj(vec![
-                        ("jsonrpc".into(), Json::Str("2.0".into())),
-                        ("method".into(), Json::Str("session/cancel".into())),
-                        (
-                            "params".into(),
-                            Json::Obj(vec![("sessionId".into(), Json::Str(session_id.clone()))]),
-                        ),
-                    ]));
-                    if !send_line(&mut stdin, &cancel) {
-                        turn_error = Some((Json::Null, "cancel_write_failed".into()));
-                        break 'turn;
-                    }
-                    cancel_sent = true;
-                    last_rx = Instant::now();
-                    present.push(
-                        "notice",
-                        "cancel_requested",
-                        vec![ev_str("method", "session/cancel")],
-                    );
-                    continue 'turn;
+            let by_signal = PERSON_CANCEL.load(Ordering::SeqCst);
+            let by_deadline = cancel_at.map(|at| now >= at).unwrap_or(false);
+            if by_signal || by_deadline {
+                let source: &'static str = if by_signal {
+                    "person_signal"
+                } else {
+                    "deadline"
+                };
+                if !send_cancel_notification(&mut stdin, &session_id) {
+                    turn_error = Some((Json::Null, "cancel_write_failed".into()));
+                    break 'turn;
                 }
+                cancel_sent = true;
+                cancel_source = Some(source);
+                last_rx = Instant::now();
+                present.push(
+                    "notice",
+                    "cancel_requested",
+                    vec![
+                        ev_str("method", "session/cancel"),
+                        ev_str("cancel_source", source),
+                        ev_str("cancellation", "requested"),
+                    ],
+                );
+                continue 'turn;
             }
         }
         if now.duration_since(last_rx) >= cfg.timeout {
@@ -1511,10 +1651,14 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
             break 'turn;
         }
         let mut wait = cfg.timeout - now.duration_since(last_rx);
-        if let Some(at) = cancel_at {
-            if !cancel_sent && at > now {
-                wait = wait.min(at - now);
+        if !cancel_sent {
+            if let Some(at) = cancel_at {
+                if at > now {
+                    wait = wait.min(at - now);
+                }
             }
+            // Acotar la espera para reaccionar a la señal de la persona.
+            wait = wait.min(SIGNAL_POLL);
         }
         let line = match rx.recv_timeout(wait) {
             Ok(ServerMsg::Line(l)) => l,
@@ -1547,6 +1691,38 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
             }
             Incoming::Response { .. } => {
                 present.push("notice", "unmatched_response", Vec::new());
+            }
+            Incoming::Request { id, method, params }
+                if method == "session/request_permission" && cancel_sent =>
+            {
+                // Permiso tardío (BEG-060): la persona ya canceló; no
+                // se presenta como petición accionable ni se decide
+                // por política: se responde `cancelled` y se registra.
+                counters.permission_requests += 1;
+                counters.permissions_cancelled += 1;
+                let mut fields: Vec<(String, Json)> = vec![
+                    ev_str("after_cancel_requested", "true"),
+                    ev_str("decision", "cancelled_after_cancel_request"),
+                ];
+                if let Some(tc) = obj_get(&params, "toolCall").and_then(|v| v.as_object()) {
+                    for key in ["toolCallId", "title", "kind"] {
+                        if let Some(v) = obj_get_str(tc, key) {
+                            fields.push((key.to_string(), Json::Str(v.to_string())));
+                        }
+                    }
+                }
+                present.push("notice", "late_permission_after_cancel", fields);
+                let reply = rpc_result_reply(
+                    &id,
+                    Json::Obj(vec![(
+                        "outcome".into(),
+                        Json::Obj(vec![("outcome".into(), Json::Str("cancelled".into()))]),
+                    )]),
+                );
+                if !send_line(&mut stdin, &reply) {
+                    turn_error = Some((Json::Null, "permission_write_failed".into()));
+                    break 'turn;
+                }
             }
             Incoming::Request { id, method, params } if method == "session/request_permission" => {
                 counters.permission_requests += 1;
@@ -1673,6 +1849,22 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
                     .unwrap_or_default();
                 if foreign {
                     present.push("notice", "foreign_session_update", Vec::new());
+                } else if cancel_sent {
+                    // Respuesta tardía (BEG-060): llegó tras pedir la
+                    // cancelación; no reanuda el turno ni se presenta
+                    // como propuesta/resultado vigente. Se registra
+                    // marcada como tardía (con su clase/origen) y se cuenta.
+                    counters.late_updates_after_cancel += 1;
+                    let (class, kind, fields) = classify_update(&update);
+                    let mut late_fields: Vec<(String, Json)> = vec![
+                        ev_str("late_class", class),
+                        ev_str("late_kind", &kind),
+                        ("session_id".into(), Json::Str(session_id.clone())),
+                    ];
+                    if let Some((_, text)) = fields.iter().find(|(k, _)| k == "text") {
+                        late_fields.push(("late_text".into(), text.clone()));
+                    }
+                    present.push("notice", "late_update_after_cancel", late_fields);
                 } else {
                     let (class, kind, mut fields) = classify_update(&update);
                     fields.push(("session_id".into(), Json::Str(session_id.clone())));
@@ -1686,6 +1878,7 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
     }
 
     // ── 4. Desenlace del turno (sin iniciar ninguno nuevo). ──
+    restore_person_signal_watch(prev_signals);
     if let Some((code, message)) = turn_error {
         let abort = Abort::Unavailable {
             reason: "turn_failed",
@@ -1716,6 +1909,8 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
             Some(&session_id),
             None,
             cancel_sent,
+            cancellation_state(cancel_sent, None),
+            cancel_source,
             turns_sent,
             &counters,
             has_socket,
@@ -1726,7 +1921,16 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
         };
     }
     let stop = stop_reason.unwrap_or_default();
-    let cancelled = cancel_sent && stop == "cancelled";
+    let cancellation = cancellation_state(cancel_sent, Some(&stop));
+    // Solicitada ≠ confirmada (BEG-060 AC#3): confirmada solo si el
+    // agente respondió `cancelled`; si cerró el turno pese a la
+    // petición, el desenlace lo declara (`cancelled_unconfirmed`)
+    // en vez de disfrazarlo de completado mudo.
+    let (state, exit_code) = match cancellation {
+        "confirmed" => ("cancelled", 3),
+        "requested_unconfirmed" => ("cancelled_unconfirmed", 3),
+        _ => ("completed", 0),
+    };
     // Resultado del turno, distinguible de propuestas y permisos.
     present.push(
         "result",
@@ -1734,12 +1938,23 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
         vec![
             ("stop_reason".into(), Json::Str(stop.clone())),
             ("cancelled_requested".into(), Json::Bool(cancel_sent)),
+            ("cancellation".into(), Json::Str(cancellation.into())),
+            (
+                "cancel_source".into(),
+                cancel_source
+                    .map(|s| Json::Str(s.to_string()))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "late_updates_after_cancel".into(),
+                Json::Num(counters.late_updates_after_cancel as f64),
+            ),
             ("new_turn_started".into(), Json::Bool(false)),
         ],
     );
     final_entry(
         &mut present,
-        if cancelled { "cancelled" } else { "completed" },
+        state,
         None,
         Vec::new(),
         Some(&negotiation),
@@ -1747,13 +1962,15 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
         Some(&session_id),
         Some(&stop),
         cancel_sent,
+        cancellation,
+        cancel_source,
         turns_sent,
         &counters,
         has_socket,
     );
     AcpReport {
         lines: present.lines,
-        exit_code: if cancelled { 3 } else { 0 },
+        exit_code,
     }
 }
 
@@ -2093,5 +2310,55 @@ mod tests {
         );
         let refusal = rpc_refusal_reply(&Json::Num(5.0), "fs/read_text_file");
         assert!(refusal.contains("\"code\":-32601"), "{refusal}");
+    }
+
+    #[test]
+    fn cancellation_states_distinguish_requested_from_confirmed() {
+        // BEG-060 AC#3: solicitada ≠ confirmada, nunca «completed» mudo.
+        assert_eq!(cancellation_state(false, None), "none");
+        assert_eq!(cancellation_state(false, Some("end_turn")), "none");
+        assert_eq!(cancellation_state(false, Some("cancelled")), "none");
+        assert_eq!(cancellation_state(true, Some("cancelled")), "confirmed");
+        assert_eq!(
+            cancellation_state(true, Some("end_turn")),
+            "requested_unconfirmed"
+        );
+        assert_eq!(
+            cancellation_state(true, Some("max_turn_requests")),
+            "requested_unconfirmed"
+        );
+        // Sin respuesta del agente (error/timeout tras pedirla):
+        // sigue solicitada, jamás confirmada.
+        assert_eq!(cancellation_state(true, None), "requested_unconfirmed");
+    }
+
+    #[test]
+    fn presenter_emits_live_in_arrival_order() {
+        // BEG-060 AC#1: el sumidero recibe cada línea al presentarla,
+        // en el mismo orden que el informe acumulado (seq creciente).
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let seen: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink_seen = seen.clone();
+        let mut sink = move |line: &str| {
+            sink_seen.borrow_mut().push(line.to_string());
+        };
+        let mut presenter = Presenter::new(&mut sink);
+        presenter.push(
+            "proposal",
+            "agent_message_chunk",
+            vec![ev_str("text", "uno")],
+        );
+        assert_eq!(seen.borrow().len(), 1, "la primera línea ya salió en vivo");
+        presenter.push("permission_request", "session/request_permission", vec![]);
+        presenter.push("result", "tool_call_update", vec![ev_str("text", "tres")]);
+        assert_eq!(*seen.borrow(), presenter.lines);
+        for (i, line) in presenter.lines.iter().enumerate() {
+            assert!(
+                line.contains(&format!("\"seq\":{}", i + 1)),
+                "orden de llegada (seq {}): {line}",
+                i + 1
+            );
+        }
     }
 }
