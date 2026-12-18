@@ -299,10 +299,13 @@ fn print_help() {
          \x20                                 local desde hallazgos guardados (esperado, observado, canales, pasos\n\
          \x20                                 mínimos, evidencia depurada y regresión BEG-026 citada). Misma causa\n\
          \x20                                 confirmada en otra vista fusiona; otra versión o causa incierta pide\n\
-         \x20                                 revisión, sin fusionar. No duplica al repetirse.\n\
-         begira finding deliver --id PROPUESTA --destino ux-research|backlog --permiso-explicito\n\
-         \x20                                 Entrega el borrador revisado SOLO con permiso explícito; sin él no\n\
-         \x20                                 hay entrega, publicación ni escritura. No abre tareas.\n\
+         \x20                                 revisión, sin fusionar. No duplica al repetirse; lo impreso es el\n\
+         \x20                                 objeto persistido ya fusionado (con digest de la selección final).\n\
+         begira finding deliver --id PROPUESTA --destino ux-research|backlog --permiso-explicito --digest DIGEST\n\
+         \x20                                 Entrega el borrador revisado SOLO con permiso explícito y con el DIGEST\n\
+         \x20                                 aprobado de la selección final mostrada (campo digest del borrador\n\
+         \x20                                 persistido); sin permiso o con otro digest no hay entrega, publicación\n\
+         \x20                                 ni escritura: se requiere revisión nueva. No abre tareas.\n\
          \n\
          begira turn --socket RUTA grant --holder H --action A --rev N [--ttl-ms T]\n\
          \x20                                 ESCRITURA CONSENTIDA (delegada, --pty): cede UN\n\
@@ -2683,20 +2686,28 @@ fn cmd_finding(args: &[String]) -> i32 {
 /// build fusiona en una propuesta; sin clave o con otra build,
 /// separadas y «pide revisión»), lo guarda en el almacén local de
 /// borradores y lo imprime. Regenerar el mismo caso no duplica:
-/// la identidad del borrador es determinista.
+/// la identidad del borrador es determinista. Lo impreso es el
+/// objeto **persistido ya fusionado**, recargado del almacén
+/// tras guardar (BEG-079): tras A, A+B y B, stdout (JSON o
+/// Markdown) es exactamente el fichero guardado, con su digest.
 ///
 /// `deliver --id PROPUESTA --destino ux-research|backlog
-/// --permiso-explicito`: imprime el paquete de entrega para el
-/// destino. Sin `--permiso-explicito` sale 2 y no entrega,
-/// publica ni escribe nada. Con permiso imprime por stdout el
-/// paquete (JSON+Markdown); Begira no publica ni abre tareas.
+/// --permiso-explicito --digest DIGEST`: imprime el paquete de
+/// entrega para el destino, construido desde el borrador
+/// persistido. Sin `--permiso-explicito` o sin `--digest` sale
+/// 2 y no entrega, publica ni escribe nada; con un digest
+/// distinto del de la selección final persistida sale 2 por
+/// `digest_no_coincide_requiere_revision_nueva` (si cambió un
+/// recorte u otro contenido, toca revisar de nuevo). Solo con
+/// permiso y digest coincidente imprime por stdout el paquete
+/// (JSON+Markdown); Begira no publica ni abre tareas.
 /// Sale 0 solo con entrega construida, 1 en error del almacén,
-/// 2 en uso o sin permiso.
+/// 2 en uso, sin permiso o con digest no coincidente.
 fn cmd_finding_proposal(args: &[String], verb: &str) -> i32 {
     let usage = if verb == "draft" {
         "uso: begira finding draft --id ID [--id ID...] [--cause-key CLAVE] [--code-ref RUTA@REV] [--revision REV] [--format json|md] [--findings-dir DIR] [--proposals-dir DIR]"
     } else {
-        "uso: begira finding deliver --id PROPUESTA --destino ux-research|backlog --permiso-explicito [--proposals-dir DIR]"
+        "uso: begira finding deliver --id PROPUESTA --destino ux-research|backlog --permiso-explicito --digest DIGEST [--proposals-dir DIR]"
     };
     fn opt(args: &[String], name: &str) -> Option<String> {
         let mut i = 0;
@@ -2779,17 +2790,36 @@ fn cmd_finding_proposal(args: &[String], verb: &str) -> i32 {
                 return 1;
             }
         }
+        // BEG-079 (AC#1): lo que se imprime es el objeto
+        // persistido ya fusionado, recargado tras guardar el
+        // lote —nunca el entrante—. Así, tras A, A+B y B, el
+        // stdout final (JSON y Markdown) representa el fichero
+        // del almacén, incluidos los hallazgos y recortes que
+        // esta invocación no traía y el motivo de otra versión
+        // que un guardado posterior haya marcado en un hermano.
+        let mut persisted: Vec<proposal::DraftProposal> = Vec::with_capacity(drafts.len());
+        for d in &drafts {
+            match proposal_store.get(&d.id) {
+                Ok(p) => persisted.push(p),
+                Err(e) => {
+                    eprintln!("begira finding draft: {}", e.as_str());
+                    return 1;
+                }
+            }
+        }
         let format = opt(args, "--format").unwrap_or_else(|| "json".to_string());
         match format.as_str() {
             "md" => {
-                let parts: Vec<String> = drafts.iter().map(|d| d.to_markdown()).collect();
+                let parts: Vec<String> =
+                    persisted.iter().map(|d| d.to_markdown()).collect();
                 println!("{}", parts.join("\n"));
             }
             "json" => {
-                if drafts.len() == 1 {
-                    println!("{}", drafts[0].to_json());
+                if persisted.len() == 1 {
+                    println!("{}", persisted[0].to_json());
                 } else {
-                    let parts: Vec<String> = drafts.iter().map(|d| d.to_json()).collect();
+                    let parts: Vec<String> =
+                        persisted.iter().map(|d| d.to_json()).collect();
                     println!("[{}]", parts.join(","));
                 }
             }
@@ -2828,13 +2858,31 @@ fn cmd_finding_proposal(args: &[String], verb: &str) -> i32 {
             }
         };
         let permiso = args.iter().any(|a| a == "--permiso-explicito");
-        match proposal::deliver(&draft, destino, permiso) {
+        // BEG-079 (AC#2): con permiso, la entrega exige el digest
+        // aprobado de la selección final mostrada; sin él no hay
+        // entrega. Sin permiso manda el rechazo de permiso (como
+        // hasta ahora) aunque también falte el digest.
+        let digest_aprobado = opt(args, "--digest");
+        if permiso && digest_aprobado.is_none() {
+            eprintln!("begira finding deliver: falta --digest DIGEST (el digest de la selección final mostrada en el borrador persistido)\n{usage}");
+            return 2;
+        }
+        match proposal::deliver(
+            &draft,
+            destino,
+            permiso,
+            digest_aprobado.as_deref().unwrap_or(""),
+        ) {
             Ok(handoff) => {
                 println!("{}", handoff.to_json());
                 0
             }
             Err(proposal::ProposalError::PermissionRequired) => {
                 eprintln!("begira finding deliver: permiso_explicito_requerido: sin --permiso-explicito no hay entrega, publicación ni escritura\n{usage}");
+                2
+            }
+            Err(proposal::ProposalError::DigestMismatch) => {
+                eprintln!("begira finding deliver: digest_no_coincide_requiere_revision_nueva: el digest aprobado no es el de la selección final persistida; vuelve a generar y revisar el borrador antes de entregar\n{usage}");
                 2
             }
             Err(e) => {

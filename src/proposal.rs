@@ -47,20 +47,27 @@
 //! como válida si su revisión coincide con la revisión de
 //! contraste aportada por quien genera (`revision_ref`, p. ej. el
 //! rev de git de la página o del hallazgo). Si no coincide —o si
-//! no hay revisión de contraste— la referencia se declara en
-//! `referencias_codigo_omitidas` con el motivo, y jamás aparece
-//! como referencia válida. Nada se inventa: sin coincidencia no
-//! hay referencia mostrada. CogniCode queda fuera de alcance
-//! como exigencia: ninguna referencia lo requiere.
+//! no hay revisión de contraste— la referencia es **descartada**
+//! (BEG-079, AC#3): solo aporta recuento y motivo, sin reproducir
+//! su ruta ni su revisión en ningún formato (persistido, JSON,
+//! Markdown ni paquete de entrega), y jamás aparece como válida.
+//! Nada se inventa: sin coincidencia no hay referencia mostrada.
+//! CogniCode queda fuera de alcance como exigencia: ninguna
+//! referencia lo requiere.
 //!
-//! Entrega (AC#3): [`deliver`] permite entregar el borrador
-//! revisado a `ux-research` o al flujo Backlog **solo con permiso
-//! explícito** (`permiso_explicito: true`). Sin permiso devuelve
-//! error y no escribe nada. Con permiso devuelve el paquete de
-//! entrega en memoria (JSON+Markdown del borrador): Begira no
-//! publica ni abre tareas por sí mismo en ningún caso; quien
-//! recibe el paquete decide la publicación fuera. Los destinos
-//! son etiquetas del paquete, no escrituras.
+//! Entrega (AC#3, BEG-079): [`deliver`] permite entregar el
+//! borrador revisado a `ux-research` o al flujo Backlog **solo
+//! con permiso explícito** (`permiso_explicito: true`) **y solo
+//! si el digest aprobado coincide con el digest de la selección
+//! final** ([`DraftProposal::digest`]). Sin permiso devuelve
+//! error y no escribe nada; con un digest distinto —porque la
+//! selección mostrada ya no es la persistida, p. ej. cambió un
+//! recorte de pantalla autorizado— pide revisión nueva y tampoco
+//! entrega nada. Con permiso y digest devuelve el paquete de
+//! entrega en memoria (JSON+Markdown del borrador persistido):
+//! Begira no publica ni abre tareas por sí mismo en ningún caso;
+//! quien recibe el paquete decide la publicación fuera. Los
+//! destinos son etiquetas del paquete, no escrituras.
 //!
 //! Sin red ni procesos externos: este módulo solo lee/escribe el
 //! almacén local de borradores y compone cadenas; no abre
@@ -90,6 +97,16 @@
 //! registrado), incluida en el borrador sin publicar nada. Los
 //! ficheros anteriores a BEG-059 conservan su identidad antigua
 //! como huérfanos legibles: regenerar acuña la identidad nueva.
+//!
+//! Revisión aprobada = objeto persistido (BEG-079): guardar
+//! devuelve el borrador ya fusionado y persistido, y la salida
+//! de quien genera se compone desde ese objeto recargado —nunca
+//! desde el entrante—, de modo que tras A, A+B y B lo impreso en
+//! JSON y en Markdown es exactamente el fichero del almacén. El
+//! digest de la selección final se deriva de ese JSON (sin el
+//! campo digest) y viaja en ambos formatos y en el paquete; tras
+//! reiniciar, recargar y recalcular da el mismo digest, y un
+//! fichero cuyo campo digest no coincide se lee como corrupto.
 
 #![allow(dead_code)]
 
@@ -184,12 +201,14 @@ pub struct CodeRefShown {
     pub revision: String,
 }
 
-/// Referencia de código omitida y declarada (revisión distinta o
-/// sin contraste): nunca se muestra como válida.
+/// Referencia de código descartada (revisión distinta o sin
+/// contraste): nunca se muestra como válida. BEG-079 (AC#3): el
+/// descarte ni siquiera conserva ruta ni revisión observada —
+/// solo aporta su motivo; el recuento es la longitud de la lista
+/// en el borrador. Así ningún formato (persistido, JSON,
+/// Markdown, paquete) puede reproducir lo descartado.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeRefOmitted {
-    pub path: String,
-    pub observed_revision: String,
     pub motivo: &'static str,
 }
 
@@ -369,7 +388,8 @@ pub struct ReproductionSection {
 /// depurada, prueba de regresión propuesta, causa declarada y
 /// procedencia de cada hallazgo. Es un borrador local: declara
 /// `publicado:false` y `tareas_abiertas:false` siempre, y su
-/// entrega exige permiso explícito (ver [`deliver`]).
+/// entrega exige permiso explícito y el digest aprobado de esta
+/// selección final (ver [`deliver`] y [`DraftProposal::digest`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftProposal {
     pub id: String,
@@ -412,8 +432,9 @@ pub struct DraftProposal {
     /// Referencias de código mostradas: solo con revisión
     /// coincidente.
     pub referencias_codigo: Vec<CodeRefShown>,
-    /// Referencias omitidas y declaradas: jamás mostradas como
-    /// válidas.
+    /// Referencias descartadas (BEG-079): una entrada por
+    /// descarte, solo con motivo —el recuento es la longitud—;
+    /// jamás mostradas como válidas ni con ruta o revisión.
     pub referencias_codigo_omitidas: Vec<CodeRefOmitted>,
     /// Clase de causa: `confirmada` o `incierta`.
     pub causa_clase: &'static str,
@@ -513,9 +534,9 @@ fn partition_code_refs(
                 revision: r.observed_revision.clone(),
             });
         } else {
+            // BEG-079 (AC#3): el descarte no conserva ruta ni
+            // revisión; solo cuenta y declara el motivo.
             omitted.push(CodeRefOmitted {
-                path: r.path.clone(),
-                observed_revision: r.observed_revision.clone(),
                 motivo: MOTIVE_REVISION_MISMATCH,
             });
         }
@@ -770,12 +791,30 @@ pub fn build_proposals(
 }
 
 impl DraftProposal {
+    /// Digest de la selección final (BEG-079, AC#2): huella
+    /// determinista de todo el contenido del borrador persistido
+    /// —hallazgos, evidencia autorizada (incluido el recorte de
+    /// pantalla), canales, referencias mostradas y el recuento y
+    /// motivo de las descartadas— calculada sobre el JSON sin el
+    /// campo `digest`. Recargar el fichero tras reiniciar y
+    /// recalcular da el mismo digest; cualquier cambio en la
+    /// selección lo cambia y exige una revisión nueva.
+    pub fn digest(&self) -> String {
+        fnv1a_hex(&self.render_json(""))
+    }
+
     /// JSON único del borrador: es a la vez el formato persistido
     /// y la exportación. Mantiene identidad y procedencia, solo
     /// incluye evidencia autorizada y declara que es un borrador
-    /// local no publicado, sin tareas abiertas. La entrega exige
-    /// permiso explícito y no ocurre en este módulo.
+    /// local no publicado, sin tareas abiertas. Incluye el
+    /// `digest` de la selección final. La entrega exige
+    /// permiso explícito y digest aprobado; no ocurre aquí.
     pub fn to_json(&self) -> String {
+        let digest = self.digest();
+        self.render_json(&format!(",\"digest\":{}", json_string(&digest)))
+    }
+
+    fn render_json(&self, digest_field: &str) -> String {
         let esperado = match &self.comportamiento_esperado {
             Some(c) => json_string(c),
             None => "null".to_string(),
@@ -871,14 +910,14 @@ impl DraftProposal {
                 )
             })
             .collect();
+        // BEG-079 (AC#3): cada descarte aporta solo motivo (y el
+        // total va aparte); jamás su ruta ni su revisión.
         let omitidas: Vec<String> = self
             .referencias_codigo_omitidas
             .iter()
             .map(|r| {
                 format!(
-                    "{{\"ruta\":{},\"revision_observada\":{},\"motivo\":{},\"mostrada_como_valida\":false}}",
-                    json_string(&r.path),
-                    json_string(&r.observed_revision),
+                    "{{\"motivo\":{},\"mostrada_como_valida\":false}}",
                     json_string(r.motivo)
                 )
             })
@@ -905,9 +944,10 @@ impl DraftProposal {
             })
             .collect();
         format!(
-            "{{\"schema\":{},\"id\":{},\"titulo\":{},\"builds\":{},\"versiones_app\":[{}],\"canales\":{},\"comportamiento_esperado\":{},\"comportamiento_observado\":{},\"pasos_minimos\":{},\"pasos_minimos_origen\":{},\"evidencia_depurada\":[{}],\"reproducciones\":[{}],\"prueba_regresion\":{},\"pruebas_por_canal\":[{}],\"referencias_codigo\":[{}],\"referencias_codigo_omitidas\":[{}],\"causa\":{{\"clase\":{},\"clave\":{}}},\"hallazgos\":[{}],\"requiere_revision\":{},\"motivos_revision\":{},\"estado\":{},\"publicado\":false,\"tareas_abiertas\":false,\"entrega\":{{\"permiso_explicito\":false,\"destinos_posibles\":[\"ux-research\",\"backlog\"],\"nota\":{}}}}}",
+            "{{\"schema\":{},\"id\":{}{},\"titulo\":{},\"builds\":{},\"versiones_app\":[{}],\"canales\":{},\"comportamiento_esperado\":{},\"comportamiento_observado\":{},\"pasos_minimos\":{},\"pasos_minimos_origen\":{},\"evidencia_depurada\":[{}],\"reproducciones\":[{}],\"prueba_regresion\":{},\"pruebas_por_canal\":[{}],\"referencias_codigo\":[{}],\"referencias_codigo_omitidas\":[{}],\"referencias_codigo_omitidas_total\":{},\"causa\":{{\"clase\":{},\"clave\":{}}},\"hallazgos\":[{}],\"requiere_revision\":{},\"motivos_revision\":{},\"estado\":{},\"publicado\":false,\"tareas_abiertas\":false,\"entrega\":{{\"permiso_explicito\":false,\"destinos_posibles\":[\"ux-research\",\"backlog\"],\"nota\":{}}}}}",
             json_string(SCHEMA),
             json_string(&self.id),
+            digest_field,
             json_string(&self.titulo),
             strings_json(&self.builds),
             versiones_app.join(","),
@@ -922,6 +962,7 @@ impl DraftProposal {
             pruebas.join(","),
             mostradas.join(","),
             omitidas.join(","),
+            self.referencias_codigo_omitidas.len(),
             json_string(self.causa_clase),
             causa_clave,
             hallazgos.join(","),
@@ -940,6 +981,7 @@ impl DraftProposal {
         let mut out = String::new();
         out.push_str(&format!("# Propuesta {}\n\n", self.id));
         out.push_str(&format!("- Título: {}\n", self.titulo));
+        out.push_str(&format!("- Digest (selección final): {}\n", self.digest()));
         out.push_str(&format!("- Builds: {}\n", self.builds.join(", ")));
         out.push_str(&format!("- Canales: {}\n", self.canales.join(", ")));
         match &self.causa_clave {
@@ -1067,13 +1109,19 @@ impl DraftProposal {
             }
         }
         if !self.referencias_codigo_omitidas.is_empty() {
-            out.push_str("\nReferencias omitidas (no mostradas como válidas):\n\n");
+            // BEG-079 (AC#3): solo recuento y motivo; jamás la
+            // ruta ni la revisión de una referencia descartada.
+            let mut motivos: Vec<&str> = Vec::new();
             for r in &self.referencias_codigo_omitidas {
-                out.push_str(&format!(
-                    "- {} @ {}: omitida ({})\n",
-                    r.path, r.observed_revision, r.motivo
-                ));
+                if !motivos.contains(&r.motivo) {
+                    motivos.push(r.motivo);
+                }
             }
+            out.push_str(&format!(
+                "\nReferencias omitidas (no mostradas como válidas): {} (motivo: {}; sin ruta ni revisión)\n",
+                self.referencias_codigo_omitidas.len(),
+                motivos.join(", ")
+            ));
         }
         out.push_str("\n## Procedencia de los hallazgos\n\n");
         for h in &self.hallazgos {
@@ -1089,7 +1137,7 @@ impl DraftProposal {
                 self.motivos_revision.join(", ")
             ));
         }
-        out.push_str("\n---\nBorrador local generado por Begira desde hallazgos guardados. No se ha publicado ni se ha abierto ninguna tarea; la entrega a ux-research o al flujo Backlog exige permiso explícito.\n");
+        out.push_str("\n---\nBorrador local generado por Begira desde hallazgos guardados. No se ha publicado ni se ha abierto ninguna tarea; la entrega a ux-research o al flujo Backlog exige permiso explícito y el digest de esta selección final.\n");
         out
     }
 
@@ -1097,6 +1145,12 @@ impl DraftProposal {
     /// acepta el esquema propio ([`SCHEMA`]) con identidad válida
     /// y referencia de regresión citada; cualquier otra cosa es
     /// un fichero corrupto, nunca un borrador parcial en silencio.
+    /// BEG-079: si el fichero trae `digest`, debe coincidir con el
+    /// recalculado sobre el contenido —un recorte cambiado en
+    /// disco sin regenerar el digest es corrupto, no una revisión
+    /// nueva silenciosa—; los ficheros anteriores sin digest se
+    /// aceptan y lo acuñan al regrabar. Las referencias omitidas
+    /// antiguas (con ruta y revisión) se leen descartando ambos.
     pub fn from_json(text: &str) -> Result<DraftProposal, ProposalError> {
         let corrupt = || ProposalError::Corrupt;
         let value = parse_json(text).map_err(|_| ProposalError::Corrupt)?;
@@ -1140,7 +1194,7 @@ impl DraftProposal {
             Some(_) => return Err(ProposalError::Corrupt),
             None => vec![prueba_regresion.clone()],
         };
-        Ok(DraftProposal {
+        let draft = DraftProposal {
             id,
             titulo: jstr(obj, "titulo").ok_or_else(corrupt)?,
             builds: jstrs(obj, "builds").ok_or_else(corrupt)?,
@@ -1161,7 +1215,20 @@ impl DraftProposal {
             hallazgos: jhallazgos(obj)?,
             requiere_revision: jbool(obj, "requiere_revision").ok_or_else(corrupt)?,
             motivos_revision: jstrs(obj, "motivos_revision").ok_or_else(corrupt)?,
-        })
+        };
+        // BEG-079: el digest persistido, si lo hay, debe ser el
+        // de esta selección; sin digest (fichero anterior) se
+        // acepta y se acuña al regrabar.
+        match jget(obj, "digest") {
+            Some(Json::Str(grabado)) => {
+                if *grabado != draft.digest() {
+                    return Err(ProposalError::Corrupt);
+                }
+            }
+            Some(_) => return Err(ProposalError::Corrupt),
+            None => {}
+        }
+        Ok(draft)
     }
 }
 
@@ -1344,14 +1411,26 @@ fn jomitidas(obj: &[(String, Json)]) -> Result<Vec<CodeRefOmitted>, ProposalErro
         if jstr(r, "motivo").as_deref() != Some(MOTIVE_REVISION_MISMATCH) {
             return Err(ProposalError::Corrupt);
         }
-        if jbool(r, "mostrada_como_valida") != Some(false) {
-            return Err(ProposalError::Corrupt);
+        // Si la marca está, debe declarar no mostrada; ausente se
+        // tolera (el motivo ya la declara descartada).
+        if let Some(mostrada) = jbool(r, "mostrada_como_valida") {
+            if mostrada {
+                return Err(ProposalError::Corrupt);
+            }
         }
+        // BEG-079 (AC#3): `ruta`/`revision_observada` de ficheros
+        // anteriores se descartan al leer —nunca vuelven a
+        // entrar en ningún formato ni se regraban—; solo queda
+        // el motivo, una vez por referencia descartada.
         out.push(CodeRefOmitted {
-            path: jstr(r, "ruta").ok_or_else(corrupt)?,
-            observed_revision: jstr(r, "revision_observada").ok_or_else(corrupt)?,
             motivo: MOTIVE_REVISION_MISMATCH,
         });
+    }
+    // El total persistido, si lo hay, debe ser el recuento leído.
+    if let Some(total) = ju64(obj, "referencias_codigo_omitidas_total") {
+        if total as usize != out.len() {
+            return Err(ProposalError::Corrupt);
+        }
     }
     Ok(out)
 }
@@ -1454,6 +1533,11 @@ pub enum ProposalError {
     /// Entrega sin permiso explícito: no hay entrega, publicación
     /// ni escritura alguna (AC#3).
     PermissionRequired,
+    /// Entrega con un digest aprobado distinto del de la
+    /// selección final persistida (BEG-079, AC#2): lo aprobado ya
+    /// no es lo que se entregaría —p. ej. cambió un recorte— y
+    /// se requiere una revisión nueva; tampoco hay entrega.
+    DigestMismatch,
     /// Destino de entrega desconocido.
     InvalidDestino,
 }
@@ -1466,6 +1550,7 @@ impl ProposalError {
             ProposalError::Corrupt => "proposal_corrupt",
             ProposalError::Io(_) => "proposal_store_io",
             ProposalError::PermissionRequired => "permiso_explicito_requerido",
+            ProposalError::DigestMismatch => "digest_no_coincide_requiere_revision_nueva",
             ProposalError::InvalidDestino => "invalid_destino",
         }
     }
@@ -1497,7 +1582,8 @@ fn effective_version(draft: &DraftProposal) -> (Vec<String>, Vec<Option<String>>
 /// sin duplicar por identidad de hallazgo o canal, y completa
 /// esperado/observado si faltaban. Las referencias de código
 /// son de la invocación entrante: una referencia omitida ahí
-/// queda fuera del contenido y no se arrastra de la anterior.
+/// queda fuera del contenido y no se arrastra de la anterior
+/// (solo su recuento y motivo, BEG-079).
 fn merge_draft_into(existing: &mut DraftProposal, incoming: &DraftProposal) {
     for h in &incoming.hallazgos {
         if !existing.hallazgos.iter().any(|e| e.finding_id == h.finding_id) {
@@ -1647,7 +1733,15 @@ impl ProposalStore {
     /// misma causa confirmada, este borrador y aquel piden
     /// revisión por la otra versión, sin mezclarlos jamás. Un
     /// borrador de causa incierta nunca se fusiona con otro.
-    pub fn save(&self, draft: &DraftProposal) -> Result<(), ProposalError> {
+    /// Devuelve el objeto **ya fusionado y persistido**
+    /// (BEG-079, AC#1): es la única representación que debe
+    /// mostrarse o entregarse —el entrante puede divergir tras
+    /// fusionar (p. ej. llega solo B y lo persistido sigue
+    /// siendo A+B)—. Quien guarde varios en lote y necesite el
+    /// estado definitivo de todos debe recargar con [`get`]
+    /// tras el lote, porque un guardado posterior puede marcar
+    /// a un hermano ya guardado como «otra versión».
+    pub fn save(&self, draft: &DraftProposal) -> Result<DraftProposal, ProposalError> {
         let mut merged = match self.get(&draft.id) {
             Ok(mut existing) => {
                 merge_draft_into(&mut existing, draft);
@@ -1685,7 +1779,8 @@ impl ProposalStore {
         for sibling in &siblings {
             self.save_raw(sibling)?;
         }
-        self.save_raw(&merged)
+        self.save_raw(&merged)?;
+        Ok(merged)
     }
 
     /// Recupera un borrador por identidad.
@@ -1762,10 +1857,14 @@ impl Destino {
 /// autorizado) lo reciba. Begira no publica ni abre tareas al
 /// construirlo: declara `publicado:false` y
 /// `tareas_abiertas:false` siempre, y no escribe ningún fichero.
+/// `borrador_digest` es el digest de la selección final
+/// entregada, repetido junto al paquete para cotejarlo con el
+/// aprobado sin reabrir el borrador (BEG-079).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
     pub destino: Destino,
     pub propuesta_id: String,
+    pub borrador_digest: String,
     pub borrador_json: String,
     pub borrador_markdown: String,
 }
@@ -1773,32 +1872,47 @@ pub struct Handoff {
 impl Handoff {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"destino\":{},\"propuesta_id\":{},\"permiso_explicito\":true,\"publicado\":false,\"tareas_abiertas\":false,\"borrador\":{},\"borrador_markdown\":{}}}",
+            "{{\"destino\":{},\"propuesta_id\":{},\"borrador_digest\":{},\"digest\":{},\"permiso_explicito\":true,\"publicado\":false,\"tareas_abiertas\":false,\"borrador\":{},\"borrador_markdown\":{}}}",
             json_string(self.destino.as_str()),
             json_string(&self.propuesta_id),
+            json_string(&self.borrador_digest),
+            json_string(&self.borrador_digest),
             self.borrador_json,
             json_string(&self.borrador_markdown),
         )
     }
 }
 
-/// Entrega un borrador revisado a un destino autorizado (AC#3).
-/// Sin permiso explícito: [`ProposalError::PermissionRequired`]
-/// y cero efectos (ni publicación, ni escritura, ni llamada
-/// externa). Con permiso: devuelve el paquete en memoria para
-/// el flujo destino; la publicación, si ocurre, es posterior y
-/// ajena a este módulo.
+/// Entrega un borrador revisado a un destino autorizado (AC#3,
+/// BEG-079). Sin permiso explícito:
+/// [`ProposalError::PermissionRequired`] y cero efectos (ni
+/// publicación, ni escritura, ni llamada externa). Con permiso
+/// pero con un `digest_aprobado` distinto del digest de la
+/// selección final del borrador recibido:
+/// [`ProposalError::DigestMismatch`] —lo aprobado ya no es
+/// esto; si cambió un recorte u otro contenido, toca revisión
+/// nueva— y tampoco entrega nada. Solo con permiso y digest
+/// coincidente devuelve el paquete en memoria para el flujo
+/// destino; la publicación, si ocurre, es posterior y ajena a
+/// este módulo. El borrador recibido debe ser el persistido
+/// (ver [`ProposalStore::save`] y [`ProposalStore::get`]).
 pub fn deliver(
     draft: &DraftProposal,
     destino: Destino,
     permiso_explicito: bool,
+    digest_aprobado: &str,
 ) -> Result<Handoff, ProposalError> {
     if !permiso_explicito {
         return Err(ProposalError::PermissionRequired);
     }
+    let digest = draft.digest();
+    if digest_aprobado != digest {
+        return Err(ProposalError::DigestMismatch);
+    }
     Ok(Handoff {
         destino,
         propuesta_id: draft.id.clone(),
+        borrador_digest: digest,
         borrador_json: draft.to_json(),
         borrador_markdown: draft.to_markdown(),
     })
@@ -1962,9 +2076,21 @@ mod tests {
         assert!(!json.contains(SENTINEL), "centinela en json: {json}");
         assert!(!md.contains(SENTINEL), "centinela en md: {md}");
         assert!(json.contains("\"pantalla\":null"), "omitida declarada: {json}");
+        // BEG-079: el digest de la selección final viaja en ambos
+        // formatos y sobrevive a la recarga (reinicio).
+        assert!(
+            json.contains(&format!("\"digest\":\"{}\"", d.digest())),
+            "digest en json: {json}"
+        );
+        assert!(
+            md.contains(&format!("Digest (selección final): {}", d.digest())),
+            "digest en markdown: {md}"
+        );
         // Ida y vuelta por el almacén (reinicio).
         let loaded = DraftProposal::from_json(&json).unwrap();
         assert_eq!(loaded, *d, "ida y vuelta del borrador");
+        assert_eq!(loaded.digest(), d.digest(), "digest estable tras reiniciar");
+        assert_eq!(loaded.to_json(), json, "json recargado idéntico al persistido");
     }
 
     #[test]
@@ -2119,16 +2245,35 @@ mod tests {
         assert_eq!(d.referencias_codigo.len(), 1, "solo la coincidente se muestra");
         assert_eq!(d.referencias_codigo[0].path, "src/exportar.rs");
         assert_eq!(d.referencias_codigo_omitidas.len(), 1);
-        assert_eq!(d.referencias_codigo_omitidas[0].path, "src/otra.rs");
         assert_eq!(d.referencias_codigo_omitidas[0].motivo, MOTIVE_REVISION_MISMATCH);
         let json = d.to_json();
-        // La omitida jamás aparece como válida: su ruta solo vive
-        // en la lista de omitidas, con mostrada_como_valida:false.
+        // BEG-079 (AC#3): la descartada jamás aparece como
+        // válida y no reproduce ni su ruta ni su revisión en
+        // ningún formato; solo aporta recuento y motivo.
         assert!(json.contains("\"mostrada_como_valida\":false"), "{json}");
         assert!(json.contains("\"revision_coincidente\":true"), "{json}");
+        assert!(
+            json.contains("\"referencias_codigo_omitidas_total\":1"),
+            "recuento de descartadas en json: {json}"
+        );
+        assert!(
+            json.contains("\"motivo\":\"revision_no_coincide\""),
+            "motivo de descartada en json: {json}"
+        );
+        assert!(!json.contains("src/otra.rs"), "ruta descartada en json: {json}");
+        assert!(!json.contains("vieja99"), "revisión descartada en json: {json}");
         let md = d.to_markdown();
         assert!(md.contains("src/exportar.rs @ abc123 (revisión coincidente)"), "{md}");
-        assert!(md.contains("omitida (revision_no_coincide)"), "{md}");
+        assert!(
+            md.contains("Referencias omitidas (no mostradas como válidas): 1 (motivo: revision_no_coincide; sin ruta ni revisión)"),
+            "recuento y motivo en markdown: {md}"
+        );
+        assert!(!md.contains("src/otra.rs"), "ruta descartada en markdown: {md}");
+        assert!(!md.contains("vieja99"), "revisión descartada en markdown: {md}");
+        // Tampoco en el paquete de entrega, que embebe ambos.
+        let h = deliver(d, Destino::UxResearch, true, &d.digest()).unwrap();
+        assert!(!h.to_json().contains("src/otra.rs"), "ruta descartada en paquete: {}", h.to_json());
+        assert!(!h.to_json().contains("vieja99"), "revisión descartada en paquete: {}", h.to_json());
         // Sin revisión de contraste: ninguna se muestra.
         let no_ref = build_proposals(
             &[ProposalInput {
@@ -2140,6 +2285,63 @@ mod tests {
         );
         assert!(no_ref[0].referencias_codigo.is_empty(), "sin contraste no se muestra nada");
         assert_eq!(no_ref[0].referencias_codigo_omitidas.len(), 2);
+        let json2 = no_ref[0].to_json();
+        assert!(
+            json2.contains("\"referencias_codigo_omitidas_total\":2"),
+            "sin contraste: recuento en json: {json2}"
+        );
+        assert!(!json2.contains("src/exportar.rs"), "sin contraste json: {json2}");
+        assert!(!json2.contains("vieja99"), "sin contraste json: {json2}");
+    }
+
+    // BEG-079 (AC#3, reinicio): un fichero anterior que todavía
+    // reproduce ruta y revisión de la descartada se lee sin
+    // ellas —solo recuento y motivo— y al regrabar no vuelven.
+    #[test]
+    fn legacy_omitted_reference_loads_without_path_or_revision() {
+        let f = full("finding-111-1-0", "0.1.0", "teclado", "exportar", 100);
+        let d = one(
+            &[ProposalInput {
+                finding: f,
+                cause: confirmed(),
+            }],
+            &[CodeRefInput {
+                path: "src/legado.rs".to_string(),
+                observed_revision: "vieja-legado".to_string(),
+            }],
+            Some("nueva"),
+        );
+        assert_eq!(d.referencias_codigo_omitidas.len(), 1);
+        let actual = d.to_json();
+        // Forma anterior a BEG-079, sin campo digest ni total.
+        let legado = actual
+            .replace(
+                &format!("\"digest\":\"{}\"", d.digest()),
+                "\"legado_sin_digest\":true")
+            .replace(
+                "{\"motivo\":\"revision_no_coincide\",\"mostrada_como_valida\":false}",
+                "{\"ruta\":\"src/legado.rs\",\"revision_observada\":\"vieja-legado\",\"motivo\":\"revision_no_coincide\",\"mostrada_como_valida\":false}")
+            .replace(",\"referencias_codigo_omitidas_total\":1", "");
+        assert!(legado.contains("src/legado.rs"), "preparación legado: {legado}");
+        let loaded = DraftProposal::from_json(&legado).unwrap();
+        assert_eq!(loaded.referencias_codigo_omitidas.len(), 1, "recuento conservado");
+        assert_eq!(
+            loaded.referencias_codigo_omitidas[0].motivo,
+            MOTIVE_REVISION_MISMATCH,
+            "motivo conservado"
+        );
+        let regrabado = loaded.to_json();
+        assert!(!regrabado.contains("src/legado.rs"), "ruta legado regrabada: {regrabado}");
+        assert!(!regrabado.contains("vieja-legado"), "revisión legado regrabada: {regrabado}");
+        assert!(
+            regrabado.contains("\"referencias_codigo_omitidas_total\":1"),
+            "recuento regrabado: {regrabado}"
+        );
+        assert_eq!(
+            DraftProposal::from_json(&regrabado).unwrap().digest(),
+            loaded.digest(),
+            "digest estable del fichero legado regrabado"
+        );
     }
 
     #[test]
@@ -2237,25 +2439,57 @@ mod tests {
         let store = ProposalStore::new(&dir);
         store.save(&d).unwrap();
         let before = std::fs::read_dir(&dir).unwrap().count();
-        // Sin permiso: error declarado y cero escrituras nuevas.
-        let denied = deliver(&d, Destino::UxResearch, false);
+        // Sin permiso: error declarado y cero escrituras nuevas,
+        // incluso trayendo el digest correcto.
+        let denied = deliver(&d, Destino::UxResearch, false, &d.digest());
         assert_eq!(denied.unwrap_err(), ProposalError::PermissionRequired);
         assert_eq!(
             ProposalError::PermissionRequired.as_str(),
             "permiso_explicito_requerido"
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before, "sin permiso no escribe");
-        // Con permiso: paquete para ux-research y para backlog,
-        // sin publicar ni abrir tareas, sin tocar el almacén.
+        // BEG-079 (AC#2): con permiso pero digest aprobado
+        // distinto, no entrega: se requiere revisión nueva.
+        let stale = deliver(&d, Destino::UxResearch, true, "digest-no-aprobado");
+        assert_eq!(stale.unwrap_err(), ProposalError::DigestMismatch);
+        assert_eq!(
+            ProposalError::DigestMismatch.as_str(),
+            "digest_no_coincide_requiere_revision_nueva"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            before,
+            "con digest no coincidente tampoco escribe"
+        );
+        // Con permiso y digest de la selección final: paquete
+        // para ux-research y para backlog, sin publicar ni abrir
+        // tareas, sin tocar el almacén, cotejable por digest.
         for destino in [Destino::UxResearch, Destino::Backlog] {
-            let h = deliver(&d, destino, true).unwrap();
+            let h = deliver(&d, destino, true, &d.digest()).unwrap();
             assert_eq!(h.propuesta_id, d.id);
+            assert_eq!(h.borrador_digest, d.digest(), "digest del paquete");
             let json = h.to_json();
             assert!(json.contains(&format!("\"destino\":\"{}\"", destino.as_str())), "{json}");
             assert!(json.contains("\"permiso_explicito\":true"), "{json}");
             assert!(json.contains("\"publicado\":false"), "{json}");
             assert!(json.contains("\"tareas_abiertas\":false"), "{json}");
+            assert!(
+                json.contains(&format!("\"borrador_digest\":\"{}\"", d.digest())),
+                "digest de lote en paquete: {json}"
+            );
+            assert!(
+                json.contains(&format!("\"digest\":\"{}\"", d.digest())),
+                "digest del borrador en paquete: {json}"
+            );
             assert!(json.contains("\"borrador\":{"), "{json}");
+            assert_eq!(
+                h.borrador_json, d.to_json(),
+                "el paquete embebe exactamente el borrador aprobado"
+            );
+            assert_eq!(
+                h.borrador_markdown, d.to_markdown(),
+                "el paquete embebe exactamente el Markdown aprobado"
+            );
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before, "entregar tampoco escribe ficheros");
         assert_eq!(Destino::parse("ux-research"), Some(Destino::UxResearch));
@@ -2299,7 +2533,8 @@ mod tests {
             &[],
             None,
         );
-        store.save(&d_a).unwrap();
+        let saved_a = store.save(&d_a).unwrap();
+        assert_eq!(saved_a, d_a, "tras A, lo devuelto al guardar es lo persistido");
         let d_ab = one(
             &[
                 ProposalInput {
@@ -2314,7 +2549,8 @@ mod tests {
             &[],
             None,
         );
-        store.save(&d_ab).unwrap();
+        let saved_ab = store.save(&d_ab).unwrap();
+        assert_eq!(saved_ab, d_ab, "tras A+B, lo devuelto al guardar es lo persistido");
         let d_b = one(
             &[ProposalInput {
                 finding: b,
@@ -2323,7 +2559,17 @@ mod tests {
             &[],
             None,
         );
-        store.save(&d_b).unwrap();
+        // BEG-079 (AC#1): el entrante B solo diverge del
+        // persistido A+B; lo correcto es lo que devuelve
+        // `save` (y lo que hay que mostrar/entregar).
+        assert_ne!(d_b.hallazgos.len(), 2, "el entrante B trae un solo hallazgo");
+        let saved_b = store.save(&d_b).unwrap();
+        assert_eq!(
+            saved_b.hallazgos.len(),
+            2,
+            "tras guardar B, lo devuelto representa A+B persistido, no el entrante"
+        );
+        assert_eq!(saved_b, saved_ab, "guardar B no pierde lo fusionado de A+B");
         assert_eq!(d_ab.id, d_a.id, "identidad estable A frente a A+B");
         assert_eq!(d_b.id, d_a.id, "identidad estable A frente a B");
         let (all, corrupt) = store.load_all().unwrap();
@@ -2347,7 +2593,100 @@ mod tests {
             "misma causa y versión confirmadas no piden revisión: {:?}",
             d.motivos_revision
         );
+        assert_eq!(*d, saved_b, "lo persistido tras A, A+B y B es lo devuelto al guardar B");
+        assert_eq!(d.to_json(), saved_b.to_json(), "json persistido = json devuelto");
+        assert_eq!(
+            d.to_markdown(),
+            saved_b.to_markdown(),
+            "markdown persistido = markdown devuelto"
+        );
+        assert_ne!(saved_b.to_json(), d_b.to_json(), "y no el entrante B solo");
+        // Reinicio: un almacén nuevo sobre el mismo directorio
+        // recarga el mismo objeto, con el mismo digest.
+        let reopened = ProposalStore::new(&dir);
+        let recargado = reopened.get(&saved_b.id).unwrap();
+        assert_eq!(recargado, saved_b, "tras reiniciar, mismo borrador");
+        assert_eq!(recargado.digest(), saved_b.digest(), "tras reiniciar, mismo digest");
+        assert_eq!(recargado.to_json(), saved_b.to_json(), "tras reiniciar, mismo json");
+        assert_eq!(
+            recargado.to_markdown(),
+            saved_b.to_markdown(),
+            "tras reiniciar, mismo markdown"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // BEG-079 (AC#2): si cambia un recorte (pantalla autorizada)
+    // de la selección, el digest cambia y el digest anterior ya
+    // no entrega nada; con el digest nuevo sí. También cambia
+    // si cambia el recuento de descartadas.
+    #[test]
+    fn changed_recorte_changes_digest_and_requires_new_review() {
+        let con_recorte = finding(
+            "finding-111-1-0",
+            "0.1.0",
+            "teclado",
+            "exportar",
+            100,
+            &[Fragment::Criterio, Fragment::Hechos, Fragment::Pantalla],
+        );
+        let base = one(
+            &[ProposalInput {
+                finding: con_recorte,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        let digest_base = base.digest();
+        // Mismo borrador, recorte distinto.
+        let mut otro_recorte = base.clone();
+        otro_recorte.evidencia_depurada[0].pantalla_autorizada = Some(vec![
+            "otra linea de pantalla recortada".to_string()
+        ]);
+        assert_ne!(
+            otro_recorte.digest(),
+            digest_base,
+            "cambiar el recorte cambia el digest"
+        );
+        assert_eq!(
+            deliver(&otro_recorte, Destino::UxResearch, true, &digest_base).unwrap_err(),
+            ProposalError::DigestMismatch,
+            "el digest anterior no entrega el recorte nuevo"
+        );
+        assert!(
+            deliver(&otro_recorte, Destino::UxResearch, true, &otro_recorte.digest()).is_ok(),
+            "con revisión nueva (digest nuevo) sí entrega"
+        );
+        // También sin recorte: quitar la pantalla cambia el digest.
+        let mut sin_recorte = base.clone();
+        sin_recorte.evidencia_depurada[0].pantalla_autorizada = None;
+        assert_ne!(sin_recorte.digest(), digest_base);
+        // Y el recuento de descartadas forma parte de la selección.
+        let mut mas_descartes = base.clone();
+        mas_descartes
+            .referencias_codigo_omitidas
+            .push(CodeRefOmitted {
+                motivo: MOTIVE_REVISION_MISMATCH,
+            });
+        assert_ne!(
+            mas_descartes.digest(),
+            digest_base,
+            "cambiar el recuento de descartadas cambia el digest"
+        );
+        // Un fichero con el recorte cambiado en disco pero el
+        // digest viejo no se lee como borrador válido.
+        let manipulado = otro_recorte
+            .to_json()
+            .replace(
+                &format!("\"digest\":\"{}\"", otro_recorte.digest()),
+                &format!("\"digest\":\"{}\"", digest_base),
+            );
+        assert_eq!(
+            DraftProposal::from_json(&manipulado).unwrap_err(),
+            ProposalError::Corrupt,
+            "digest persistido que no coincide con el contenido es corrupto"
+        );
     }
 
     // BEG-059 (AC#2): un cambio de versión entre invocaciones
@@ -2486,10 +2825,27 @@ mod tests {
             !json.contains("\"revision_coincidente\":true"),
             "ninguna referencia válida arrastrada: {json}"
         );
+        // BEG-079 (AC#3): la descartada consta solo por
+        // recuento y motivo; ni su ruta ni su revisión vuelven.
         assert!(
-            json.contains("\"ruta\":\"src/exportar.rs\""),
-            "la omitida consta declarada: {json}"
+            json.contains("\"referencias_codigo_omitidas_total\":1"),
+            "recuento de la descartada: {json}"
         );
+        assert!(
+            json.contains("\"motivo\":\"revision_no_coincide\""),
+            "motivo de la descartada: {json}"
+        );
+        assert!(
+            !json.contains("src/exportar.rs"),
+            "ruta descartada fuera del persistido: {json}"
+        );
+        assert!(
+            !json.contains("vieja99"),
+            "revisión descartada fuera del persistido: {json}"
+        );
+        let md = d.to_markdown();
+        assert!(!md.contains("src/exportar.rs"), "ruta descartada fuera del markdown: {md}");
+        assert!(!md.contains("vieja99"), "revisión descartada fuera del markdown: {md}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
