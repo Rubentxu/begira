@@ -21,12 +21,23 @@
 //!   identificador del elemento coincida;
 //! - otra revisión marca la referencia como caducada, nunca se
 //!   resuelve en silencio;
-//! - la vista (zoom) no forma parte de la identidad: se conserva
-//!   tal cual en el resultado.
+//! - la vista (zoom) capturada al marcar no decide frente a la
+//!   referencia, pero todas las lecturas de una misma resolución
+//!   deben compartir la misma vista: si cambia durante la
+//!   resolución, las lecturas previas quedan invalidadas y la
+//!   comparación se detiene (BEG-045).
 //!
-//! Sin puente (sin WebMCP en el navegador o sin las herramientas de
-//! lectura registradas) el resultado dice exactamente qué falta y
-//! el recorrido humano sigue disponible; no se extrae nada.
+//! El elemento recibido debe ser el solicitado (contenedor y
+//! texto de `boundText`): un desajuste detiene la comparación
+//! sin atribuir ningún texto. En el escaneo paginado el `total`
+//! debe ser constante entre páginas.
+//!
+//! El diagnóstico distingue el estado del puente vía
+//! `bridge_state`: `absent` (ausente/denegado, sin leer nada),
+//! `unknown` (disponibilidad no declarada: ni se afirma ausencia
+//! ni se finge consulta) y `consulted` (un puente disponible fue
+//! realmente consultado). Sin puente el resultado dice qué falta
+//! y el recorrido humano sigue disponible; no se extrae nada.
 //!
 //! De cada elemento del contrato v1 solo se conservan los campos
 //! cerrados necesarios (`id`, `kind`, `label.{text,source}`,
@@ -116,12 +127,15 @@ pub struct SelectionRef {
 
 /// Disponibilidad del puente de lectura, en el vocabulario del
 /// adaptador de NextDraw: sin soporte del navegador lo que falta es
-/// WebMCP; sin registro, las herramientas de lectura.
+/// WebMCP; sin registro, las herramientas de lectura. `Unknown`
+/// declara que nadie comprobó ni declaró el puente: no es un
+/// puente ausente ni uno consultado (BEG-045).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeStatus {
     Available,
     Unsupported { missing: String },
     Denied { missing: String },
+    Unknown { missing: String },
 }
 
 impl BridgeStatus {
@@ -132,7 +146,21 @@ impl BridgeStatus {
     fn missing(&self) -> &str {
         match self {
             BridgeStatus::Available => "",
-            BridgeStatus::Unsupported { missing } | BridgeStatus::Denied { missing } => missing,
+            BridgeStatus::Unsupported { missing }
+            | BridgeStatus::Denied { missing }
+            | BridgeStatus::Unknown { missing } => missing,
+        }
+    }
+
+    /// Estado que el diagnóstico declara cuando no se lee nada:
+    /// ausente (rechazado por el entorno o la persona) o
+    /// desconocido (nadie lo declaró). `Available` nunca llega
+    /// aquí: sus desenlaces se marcaron `consulted` al leer.
+    fn diagnostic_state(&self) -> &'static str {
+        match self {
+            BridgeStatus::Available => "consulted",
+            BridgeStatus::Unsupported { .. } | BridgeStatus::Denied { .. } => "absent",
+            BridgeStatus::Unknown { .. } => "unknown",
         }
     }
 }
@@ -381,8 +409,12 @@ pub enum Resolution {
     },
     /// Sin puente de lectura: no se lee nada y el recorrido humano
     /// (guía/pestaña compartida) sigue siendo la vía.
+    /// `bridge_state` distingue puente ausente (`absent`) de
+    /// disponibilidad desconocida (`unknown`); todo lo demás
+    /// procede de un puente `consulted` (BEG-045).
     NoBridge {
         missing: String,
+        bridge_state: &'static str,
     },
     ReadFailed {
         reason: String,
@@ -517,13 +549,18 @@ fn check_text_element(
 ///    contenedor; jamás la escena completa ni otros tipos.
 ///
 /// Cada lectura se verifica contra el sello de la referencia
-/// (instancia/documento/fuente y revisión) antes de usarla.
+/// (instancia/documento/fuente y revisión) antes de usarla; el
+/// elemento recibido debe tener el identificador solicitado y
+/// todas las lecturas de la resolución comparten vista y, en el
+/// escaneo, el mismo `total` (BEG-045). Cualquier desajuste
+/// detiene la comparación sin afirmar ningún texto.
 #[allow(unused_assignments)] // el sello avanza por página; solo manda el último
 pub fn resolve(reference: &SelectionRef, source: &mut dyn SceneSource) -> Resolution {
     let status = source.availability();
     if !status.is_available() {
         return Resolution::NoBridge {
             missing: status.missing().to_string(),
+            bridge_state: status.diagnostic_state(),
         };
     }
     let mut reads = 0usize;
@@ -556,6 +593,20 @@ pub fn resolve(reference: &SelectionRef, source: &mut dyn SceneSource) -> Resolu
             }
         }
     };
+    // BEG-045: lo recibido debe ser lo solicitado. Un elemento
+    // homónimo u otro objeto del puente nunca se trata como el
+    // contenedor marcado, aunque su sello cuadre.
+    if container.id != reference.container_id {
+        return Resolution::InconsistentLink {
+            container_id: reference.container_id.clone(),
+            text_id: Some(container.id.clone()),
+            detail: "container_id_mismatch",
+            reads,
+        };
+    }
+    // La vista manda dentro de la resolución: todo lo que se lea
+    // después debe compartir la de esta primera lectura verificada.
+    let expected_view = container_read_stamp.view.clone();
 
     if let Some(text_id) = &container.bound_text {
         let text_read = match source.get_element(text_id) {
@@ -573,6 +624,12 @@ pub fn resolve(reference: &SelectionRef, source: &mut dyn SceneSource) -> Resolu
             StampVerdict::Stale => return stale(reference, &text_read.stamp, reads),
             StampVerdict::Current => {}
         }
+        if text_read.stamp.view != expected_view {
+            return Resolution::ReadFailed {
+                reason: "vista incoherente entre lecturas (cambió durante la resolución)"
+                    .to_string(),
+            };
+        }
         for f in &text_read.dropped_fields {
             note_dropped(&mut dropped, f);
         }
@@ -587,6 +644,17 @@ pub fn resolve(reference: &SelectionRef, source: &mut dyn SceneSource) -> Resolu
                 }
             }
         };
+        // BEG-045: dos textos del mismo contenedor cumplen el
+        // vínculo inverso; solo el identificador solicitado
+        // distingue el texto marcado del otro.
+        if candidate.id != *text_id {
+            return Resolution::InconsistentLink {
+                container_id: reference.container_id.clone(),
+                text_id: Some(text_id.clone()),
+                detail: "text_id_mismatch",
+                reads,
+            };
+        }
         if let Some(bad) = check_text_element(reference, &candidate, reads) {
             return bad;
         }
@@ -604,6 +672,10 @@ pub fn resolve(reference: &SelectionRef, source: &mut dyn SceneSource) -> Resolu
     let mut offset = 0usize;
     let mut scanned = 0usize;
     let mut found: Option<ContractElement> = None;
+    // BEG-045: el `total` de la primera página fija la lista; si
+    // cambia a mitad del escaneo, las páginas ya no describen el
+    // mismo documento y la comparación se detiene.
+    let mut scan_total: Option<usize> = None;
     // Último sello verificado: parte del contenedor y avanza por página.
     let mut last_stamp = container_read_stamp;
     loop {
@@ -630,6 +702,12 @@ pub fn resolve(reference: &SelectionRef, source: &mut dyn SceneSource) -> Resolu
             StampVerdict::Stale => return stale(reference, &page.stamp, reads),
             StampVerdict::Current => {}
         }
+        if page.stamp.view != expected_view {
+            return Resolution::ReadFailed {
+                reason: "vista incoherente entre lecturas (cambió durante la resolución)"
+                    .to_string(),
+            };
+        }
         let expected_next = offset
             .saturating_add(page.elements.len())
             .min(page.total);
@@ -640,6 +718,15 @@ pub fn resolve(reference: &SelectionRef, source: &mut dyn SceneSource) -> Resolu
             return Resolution::ReadFailed {
                 reason: "página incoherente (offset/nextOffset/total)".to_string(),
             };
+        }
+        match scan_total {
+            None => scan_total = Some(page.total),
+            Some(total) if total == page.total => {}
+            Some(_) => {
+                return Resolution::ReadFailed {
+                    reason: "página incoherente (total cambió entre páginas)".to_string(),
+                };
+            }
         }
         for f in &page.dropped_fields {
             note_dropped(&mut dropped, f);
@@ -704,7 +791,7 @@ impl Resolution {
                 let dropped: Vec<String> =
                     dropped_fields.iter().map(|f| json_string(f)).collect();
                 format!(
-                    "{{\"resolved\":true,\"outcome\":\"resolved\",\"container_id\":{},\"text_id\":{},\
+                    "{{\"resolved\":true,\"outcome\":\"resolved\",\"bridge_state\":\"consulted\",\"container_id\":{},\"text_id\":{},\
                      \"text\":{},\"text_truncated\":{},\"via\":{},\"instance\":{},\"document\":{},\
                      \"source\":{},\"revision\":{},\"view\":{},\"reads\":{},\"dropped_fields\":[{}]}}",
                     json_string(container_id),
@@ -731,7 +818,7 @@ impl Resolution {
                 seen_source,
                 reads,
             } => format!(
-                "{{\"resolved\":false,\"outcome\":\"foreign_discarded\",\"container_id\":{},\
+                "{{\"resolved\":false,\"outcome\":\"foreign_discarded\",\"bridge_state\":\"consulted\",\"container_id\":{},\
                  \"expected_instance\":{},\"expected_document\":{},\"expected_source\":{},\
                  \"seen_instance\":{},\"seen_document\":{},\"seen_source\":{},\"reads\":{}}}",
                 json_string(container_id),
@@ -749,7 +836,7 @@ impl Resolution {
                 seen_revision,
                 reads,
             } => format!(
-                "{{\"resolved\":false,\"outcome\":\"stale_reference\",\"container_id\":{},\
+                "{{\"resolved\":false,\"outcome\":\"stale_reference\",\"bridge_state\":\"consulted\",\"container_id\":{},\
                  \"expected_revision\":{},\"seen_revision\":{},\"reads\":{}}}",
                 json_string(container_id),
                 json_string(expected_revision),
@@ -757,7 +844,7 @@ impl Resolution {
                 reads
             ),
             Resolution::UnknownContainer { container_id } => format!(
-                "{{\"resolved\":false,\"outcome\":\"unknown_container\",\"container_id\":{}}}",
+                "{{\"resolved\":false,\"outcome\":\"unknown_container\",\"bridge_state\":\"consulted\",\"container_id\":{}}}",
                 json_string(container_id)
             ),
             Resolution::NoBoundText {
@@ -766,7 +853,7 @@ impl Resolution {
                 capped,
                 reads,
             } => format!(
-                "{{\"resolved\":false,\"outcome\":\"no_bound_text\",\"container_id\":{},\
+                "{{\"resolved\":false,\"outcome\":\"no_bound_text\",\"bridge_state\":\"consulted\",\"container_id\":{},\
                  \"scanned_elements\":{},\"capped\":{},\"reads\":{}}}",
                 json_string(container_id),
                 scanned_elements,
@@ -779,7 +866,7 @@ impl Resolution {
                 detail,
                 reads,
             } => format!(
-                "{{\"resolved\":false,\"outcome\":\"inconsistent_link\",\"container_id\":{},\
+                "{{\"resolved\":false,\"outcome\":\"inconsistent_link\",\"bridge_state\":\"consulted\",\"container_id\":{},\
                  \"text_id\":{},\"detail\":{},\"reads\":{}}}",
                 json_string(container_id),
                 match text_id {
@@ -789,9 +876,13 @@ impl Resolution {
                 json_string(detail),
                 reads
             ),
-            Resolution::NoBridge { missing } => format!(
-                "{{\"resolved\":false,\"outcome\":\"no_bridge\",\"missing\":{},\
+            Resolution::NoBridge {
+                missing,
+                bridge_state,
+            } => format!(
+                "{{\"resolved\":false,\"outcome\":\"no_bridge\",\"bridge_state\":{},\"missing\":{},\
                  \"human_route\":true,\"human_route_note\":{}}}",
+                json_string(bridge_state),
                 json_string(missing),
                 json_string(
                     "sin puente de lectura no se extrae la escena: el recorrido humano \
@@ -799,7 +890,7 @@ impl Resolution {
                 )
             ),
             Resolution::ReadFailed { reason } => format!(
-                "{{\"resolved\":false,\"outcome\":\"read_failed\",\"reason\":{}}}",
+                "{{\"resolved\":false,\"outcome\":\"read_failed\",\"bridge_state\":\"consulted\",\"reason\":{}}}",
                 json_string(reason)
             ),
         }
@@ -816,7 +907,9 @@ impl Resolution {
 /// herramientas WebMCP (BEG-010).
 ///
 /// Formatos por línea:
-/// - `{"op":"availability","status":"available"|"unsupported"|"denied","missing":"…"}`
+/// - `{"op":"availability","status":"available"|"unsupported"|"denied"|"unknown","missing":"…"}`
+///   (sin esta línea la disponibilidad queda `unknown`: nadie
+///   declaró el puente y el diagnóstico no finge consulta)
 /// - `{"op":"getElement","id":"…","stamp":{…},"element":{…}|null}`
 /// - `{"op":"queryTextPage","stamp":{…},"elements":[…],"total":N,"offset":N,"nextOffset":N}`
 ///
@@ -907,6 +1000,7 @@ impl TranscriptSource {
                     "available" => BridgeStatus::Available,
                     "unsupported" => BridgeStatus::Unsupported { missing },
                     "denied" => BridgeStatus::Denied { missing },
+                    "unknown" => BridgeStatus::Unknown { missing },
                     _ => return Err("bad_availability_status"),
                 };
                 self.availability_seen = true;
@@ -973,11 +1067,22 @@ impl TranscriptSource {
 impl SceneSource for TranscriptSource {
     fn availability(&self) -> BridgeStatus {
         if let Some(reason) = self.poisoned {
-            return BridgeStatus::Unsupported {
-                missing: format!("transcripción de lecturas inutilizable: {reason}"),
+            // Transcripción rota: de la disponibilidad del puente
+            // no puede afirmarse nada (BEG-045).
+            return BridgeStatus::Unknown {
+                missing: format!(
+                    "transcripción de lecturas inutilizable ({reason}); \
+                     disponibilidad del puente desconocida"
+                ),
             };
         }
-        let _ = self.availability_seen;
+        if !self.availability_seen {
+            return BridgeStatus::Unknown {
+                missing: "disponibilidad del puente no declarada en la transcripción \
+                          (sin línea availability): ni puente consultado ni ausente"
+                    .to_string(),
+            };
+        }
         self.availability.clone()
     }
 
@@ -1365,6 +1470,214 @@ mod tests {
         let json = out.to_json();
         assert!(json.contains(r#""outcome":"foreign_discarded""#), "{json}");
         assert!(!json.contains("Texto ajeno"), "{json}");
+    }
+
+    // ── BEG-045: el diagnóstico debe corresponder al texto marcado ──
+
+    const TEXT_SEGUNDO: &str = r#"{"id":"txt-2","kind":"text","order":2,
+        "label":{"text":"Segundo texto del mismo contenedor","source":"text"},
+        "meta":{"name":null,"alt":null,"description":null},
+        "bounds":{"x":15.0,"y":40.0,"width":100.0,"height":20.0,"angle":0.0},
+        "frame":null,"groups":[],"locked":false,"container":"box-1","directed":false,
+        "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+        "capabilities":{"readable":true,"editable":true}}"#;
+
+    #[test]
+    fn otro_texto_del_mismo_contenedor_no_se_atribuye_al_marcado() {
+        // El contenedor nombra a txt-1, pero el puente devuelve
+        // txt-2 (también texto de box-1, en regla en todo lo
+        // demás): recibido ≠ solicitado, la comparación se detiene
+        // y ningún texto se atribuye a la marca.
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), CONTAINER);
+        doble.get(DobleFiel::stamp("7", "100%"), TEXT_SEGUNDO);
+        let out = resolve(&reference("box-1"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""outcome":"inconsistent_link""#), "{json}");
+        assert!(json.contains(r#""detail":"text_id_mismatch""#), "{json}");
+        assert!(!json.contains("Segundo texto"), "{json}");
+        assert!(json.contains(r#""bridge_state":"consulted""#), "{json}");
+    }
+
+    #[test]
+    fn contenedor_devuelto_distinto_del_solicitado_detiene_la_comparacion() {
+        const BOX_AJENO: &str = r#"{"id":"box-ajeno","kind":"rectangle","order":0,
+            "label":{"text":null,"source":"none"},
+            "meta":{"name":null,"alt":null,"description":null},
+            "bounds":{"x":0.0,"y":0.0,"width":90.0,"height":40.0,"angle":0.0},
+            "frame":null,"groups":[],"locked":false,"container":null,"directed":false,
+            "bindings":{"start":null,"end":null,"boundText":"txt-1","attached":[]},
+            "capabilities":{"readable":true,"editable":true}}"#;
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), BOX_AJENO);
+        let out = resolve(&reference("box-1"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""detail":"container_id_mismatch""#), "{json}");
+        assert_eq!(doble.get_calls, 1, "no se sigue tras el desajuste: {json}");
+    }
+
+    #[test]
+    fn zoom_que_cambia_entre_lecturas_invalida_la_lectura_previa() {
+        // Contenedor leído al 100% y texto al 150% en la misma
+        // resolución: las lecturas ya no son una sola lectura
+        // coherente; la comparación se detiene sin resolver.
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), CONTAINER);
+        doble.get(DobleFiel::stamp("7", "150%"), TEXT);
+        let out = resolve(&reference("box-1"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""outcome":"read_failed""#), "{json}");
+        assert!(json.contains("vista"), "{json}");
+        assert!(!json.contains("Hola"), "{json}");
+    }
+
+    #[test]
+    fn pagina_con_otra_vista_detiene_el_escaneo() {
+        const BOX: &str = r#"{"id":"box-2","kind":"rectangle","order":0,
+            "label":{"text":null,"source":"none"},
+            "meta":{"name":null,"alt":null,"description":null},
+            "bounds":{"x":0.0,"y":0.0,"width":90.0,"height":40.0,"angle":0.0},
+            "frame":null,"groups":[],"locked":false,"container":null,"directed":false,
+            "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+            "capabilities":{"readable":true,"editable":true}}"#;
+        const TEXT_BOX2: &str = r#"{"id":"txt-9","kind":"text","order":5,
+            "label":{"text":"Texto de box-2 tras cambio de zoom","source":"text"},
+            "meta":{"name":null,"alt":null,"description":null},
+            "bounds":{"x":0.0,"y":0.0,"width":60.0,"height":10.0,"angle":0.0},
+            "frame":null,"groups":[],"locked":false,"container":"box-2","directed":false,
+            "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+            "capabilities":{"readable":true,"editable":true}}"#;
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), BOX);
+        doble.page(DobleFiel::stamp("7", "150%"), &[TEXT_BOX2], 1, 0);
+        let out = resolve(&reference("box-2"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(!json.contains("Texto de box-2 tras cambio"), "{json}");
+    }
+
+    #[test]
+    fn total_que_cambia_entre_paginas_detiene_la_comparacion() {
+        const BOX: &str = r#"{"id":"box-2","kind":"rectangle","order":0,
+            "label":{"text":null,"source":"none"},
+            "meta":{"name":null,"alt":null,"description":null},
+            "bounds":{"x":0.0,"y":0.0,"width":90.0,"height":40.0,"angle":0.0},
+            "frame":null,"groups":[],"locked":false,"container":null,"directed":false,
+            "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+            "capabilities":{"readable":true,"editable":true}}"#;
+        const TEXT_BOX2: &str = r#"{"id":"txt-9","kind":"text","order":5,
+            "label":{"text":"Candidato tras cambio de total","source":"text"},
+            "meta":{"name":null,"alt":null,"description":null},
+            "bounds":{"x":0.0,"y":0.0,"width":60.0,"height":10.0,"angle":0.0},
+            "frame":null,"groups":[],"locked":false,"container":"box-2","directed":false,
+            "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+            "capabilities":{"readable":true,"editable":true}}"#;
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), BOX);
+        // Página 1 declara total 3; la 2 declara total 2: el
+        // documento cambió a mitad del escaneo y las páginas ya
+        // no describen la misma lista.
+        doble.page(DobleFiel::stamp("7", "100%"), &[TEXT_2], 3, 0);
+        doble.page(DobleFiel::stamp("7", "100%"), &[TEXT_BOX2], 2, 1);
+        let out = resolve(&reference("box-2"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""outcome":"read_failed""#), "{json}");
+        assert!(!json.contains("Candidato tras cambio"), "{json}");
+    }
+
+    #[test]
+    fn segundo_texto_del_mismo_contenedor_en_paginas_distintas_es_ambiguo() {
+        const BOX: &str = r#"{"id":"box-2","kind":"rectangle","order":0,
+            "label":{"text":null,"source":"none"},
+            "meta":{"name":null,"alt":null,"description":null},
+            "bounds":{"x":0.0,"y":0.0,"width":90.0,"height":40.0,"angle":0.0},
+            "frame":null,"groups":[],"locked":false,"container":null,"directed":false,
+            "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+            "capabilities":{"readable":true,"editable":true}}"#;
+        const TEXT_A: &str = r#"{"id":"txt-a","kind":"text","order":5,
+            "label":{"text":"Primero de box-2","source":"text"},
+            "meta":{"name":null,"alt":null,"description":null},
+            "bounds":{"x":0.0,"y":0.0,"width":60.0,"height":10.0,"angle":0.0},
+            "frame":null,"groups":[],"locked":false,"container":"box-2","directed":false,
+            "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+            "capabilities":{"readable":true,"editable":true}}"#;
+        const TEXT_B: &str = r#"{"id":"txt-b","kind":"text","order":6,
+            "label":{"text":"Segundo de box-2","source":"text"},
+            "meta":{"name":null,"alt":null,"description":null},
+            "bounds":{"x":0.0,"y":0.0,"width":60.0,"height":10.0,"angle":0.0},
+            "frame":null,"groups":[],"locked":false,"container":"box-2","directed":false,
+            "bindings":{"start":null,"end":null,"boundText":null,"attached":[]},
+            "capabilities":{"readable":true,"editable":true}}"#;
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), BOX);
+        doble.page(DobleFiel::stamp("7", "100%"), &[TEXT_A], 2, 0);
+        doble.page(DobleFiel::stamp("7", "100%"), &[TEXT_B], 2, 1);
+        let out = resolve(&reference("box-2"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""detail":"ambiguous_backref""#), "{json}");
+        assert!(!json.contains("Primero de box-2"), "{json}");
+    }
+
+    #[test]
+    fn homonimo_de_segundo_documento_en_el_texto_se_descarta() {
+        // Dos documentos con los mismos ids: el texto llega con
+        // sello de doc-b y el mismo id txt-1. La identidad
+        // (documento/revisión) manda sobre el identificador.
+        let mut ajena = DobleFiel::stamp("7", "100%");
+        ajena.document = "doc-b".to_string();
+        ajena.source = "webmcp-doc-b".to_string();
+        let mut doble = DobleFiel::new(BridgeStatus::Available);
+        doble.get(DobleFiel::stamp("7", "100%"), CONTAINER);
+        doble.get(ajena, TEXT);
+        let out = resolve(&reference("box-1"), &mut doble);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""outcome":"foreign_discarded""#), "{json}");
+        assert!(!json.contains("Hola"), "{json}");
+    }
+
+    #[test]
+    fn disponibilidad_no_declarada_no_finge_puente_consultado() {
+        // Transcripción sin línea de disponibilidad: nadie declaró
+        // el puente; el diagnóstico lo dice (unknown) y no lee.
+        let lines: Vec<String> = [
+            format!(r#"{{"op":"getElement","id":"box-1","stamp":{{"instance":"inst-a","document":"doc-a","source":"webmcp-doc-a","revision":"7","view":"100%"}},"element":{}}}"#, CONTAINER.split_whitespace().collect::<Vec<_>>().join(" ")),
+        ]
+        .to_vec();
+        let mut source = TranscriptSource::from_lines(&lines);
+        let out = resolve(&reference("box-1"), &mut source);
+        let json = out.to_json();
+        assert!(!out.is_resolved(), "{json}");
+        assert!(json.contains(r#""outcome":"no_bridge""#), "{json}");
+        assert!(json.contains(r#""bridge_state":"unknown""#), "{json}");
+    }
+
+    #[test]
+    fn puente_ausente_y_consultado_se_distinguen_en_el_diagnostico() {
+        let mut doble = DobleFiel::new(BridgeStatus::Unsupported {
+            missing: "WebMCP ausente en el navegador".to_string(),
+        });
+        let out = resolve(&reference("box-1"), &mut doble);
+        let json = out.to_json();
+        assert!(json.contains(r#""bridge_state":"absent""#), "{json}");
+        assert_eq!(doble.get_calls + doble.page_calls, 0);
+    }
+
+    #[test]
+    fn disponibilidad_desconocida_no_se_lee_y_se_declara() {
+        let mut doble = DobleFiel::new(BridgeStatus::Unknown {
+            missing: "nadie comprobó el puente".to_string(),
+        });
+        let out = resolve(&reference("box-1"), &mut doble);
+        let json = out.to_json();
+        assert!(json.contains(r#""outcome":"no_bridge""#), "{json}");
+        assert!(json.contains(r#""bridge_state":"unknown""#), "{json}");
+        assert_eq!(doble.get_calls + doble.page_calls, 0, "sin declaración no hay lecturas: {json}");
     }
 
     #[test]

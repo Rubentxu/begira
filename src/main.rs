@@ -1029,6 +1029,8 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
                       «Agent tools (WebMCP)» en la página y las herramientas getElement \
                       y queryElements registradas"
                 .to_string(),
+            // `diagnose` no consulta nada: declara el puente ausente.
+            bridge_state: "absent",
         };
         println!("{}", outcome.to_json());
         return 1;
