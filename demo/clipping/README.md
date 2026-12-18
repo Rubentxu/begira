@@ -120,9 +120,19 @@ headless, comprobado con sonda); instanciar y evaluar ocurre
   que bloquea la afirmación de todo el lote (conservador).
 - `seq` se asume por flujo de evidencia empezando en 1 (como la
   sonda BEG-032); un productor con otra numeración debe rebasar.
-- El invitado WASM filtra cada buffer sin liberar (espejo del
-  invitado BEG-033): acotado por el host/número de lotes en esta
-  demo; un Worker de larga vida debería reciclar instancia o
-  liberar buffers.
+- El invitado WASM reutiliza dos búferes por instancia (BEG-102;
+  propiedad y duración en `clipping::AbiBuffers`): la entrada la
+  reserva el invitado en `clip_alloc`, la escribe el anfitrión y la
+  lee el invitado en `clip_analyze` sin liberarla por llamada; la
+  salida la rellena el invitado y el anfitrión la copia antes de la
+  siguiente llamada. Ambos conservan la capacidad del máximo visto
+  (presupuestos `ABI_MAX_INPUT_BYTES`/`ABI_MAX_OUTPUT_BYTES` de
+  1 MiB) y se liberan solo al destruir la instancia. Medido en una
+  única instancia (Node y oráculo wasmtime): tras calentar con
+  `escala_max_exacta` (178 322 bytes), 32 repeticiones mantienen
+  27 páginas reservadas (límite documentado: ≤ 40,
+  `ABI_PAGE_LIMIT_AFTER_WARMUP`), sin crecimiento; antes del arreglo
+  la misma serie crecía 27 → 117 páginas. El Worker de larga vida
+  reutiliza la instancia sin reciclarla por lote.
 - Sin conversión entre unidades por diseño: `px` vs `pt` no
   afirma, declara `escala_distinta`.

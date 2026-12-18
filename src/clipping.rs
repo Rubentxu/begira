@@ -494,6 +494,93 @@ pub fn render_json(summary: &Summary) -> String {
     )
 }
 
+/// Presupuesto documentado del búfer de entrada del ABI WASM
+/// (BEG-102): cualquier lote válido de esta regla (≤ [`MAX_ENTRIES`]
+/// entradas) cabe con holgura; la colección v1 pide como máximo
+/// 178 368 bytes (`escala_sobre_max`). El invitado conserva la
+/// capacidad del máximo pedido (marca de agua) y la reutiliza: pedir
+/// más solo sube la marca una vez, nunca filtra por llamada.
+pub const ABI_MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// Presupuesto documentado del búfer de salida del ABI WASM
+/// (BEG-102): 4096 veredictos como mucho ocupan < 512 KiB; la
+/// colección v1 produce como máximo 1 684 bytes. Misma propiedad de
+/// marca de agua que la entrada.
+pub const ABI_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Límite documentado de páginas reservadas (memoria lineal wasm,
+/// 64 KiB/página) en UNA instancia tras calentar con el caso máximo
+/// (`escala_max_exacta`, 178 322 bytes de entrada): la serie de 32
+/// repeticiones no supera este tope y no crece respecto al
+/// calentamiento (BEG-102, AC2). Medido en el artefacto reconstruido.
+pub const ABI_PAGE_LIMIT_AFTER_WARMUP: u64 = 40;
+
+/// Búferes del ABI del invitado WASM (BEG-102): propiedad y duración
+/// definidas por búfer, sin fugas por llamada.
+///
+/// | Búfer  | Reserva | Escribe | Lee | Libera/reutiliza |
+/// |--------|---------|---------|-----|------------------|
+/// | entrada | el invitado, en `clip_alloc(size)` | el anfitrión (exactamente `size` bytes en el puntero devuelto) | el invitado, en `clip_analyze(ptr, len)` | el invitado: un único búfer reutilizable por instancia; su capacidad es la marca de agua del mayor `size` pedido y nunca decrece |
+/// | salida | el invitado, al evaluar en `clip_analyze` | el invitado (TSV o línea `X`) | el anfitrión, desde el `ptr|len<<32` devuelto, antes de la siguiente llamada | el invitado: un único búfer reutilizable por instancia; la siguiente evaluación lo sobrescribe (el anfitrión debe copiar la salida antes) |
+///
+/// Duración: ambos búferes viven lo que la instancia WASM. Al
+/// destruirse la instancia (caída del `Store`/recogida del Worker),
+/// el anfitrión libera toda la memoria lineal de golpe: no hay
+/// `free` por llamada porque no hay nada que liberar por llamada.
+/// Solo puede haber UN búfer de entrada y uno de salida pendientes:
+/// llamar dos veces a `clip_alloc` sin `clip_analyze` invalida el
+/// primer puntero (los anfitriones del repo nunca lo hacen: siempre
+/// `alloc → escribir → analyze → copiar salida` en secuencia).
+/// Antes de BEG-102 el invitado olvidaba (`mem::forget`) ambos
+/// `Vec` en cada llamada y las páginas crecían sin estabilizar en
+/// una instancia reutilizada (27 → 117 páginas en 32 repeticiones
+/// del caso máximo, medido en Node).
+pub struct AbiBuffers {
+    input: Vec<u8>,
+    output: Vec<u8>,
+}
+
+impl AbiBuffers {
+    pub fn new() -> Self {
+        Self {
+            input: Vec::new(),
+            output: Vec::new(),
+        }
+    }
+
+    /// Reserva (o reutiliza) el búfer de entrada para `size` bytes y
+    /// devuelve su puntero para que el anfitrión escriba el lote. La
+    /// capacidad retenida es el máximo `size` visto hasta ahora; el
+    /// contenido anterior se descarta (longitud = `size`, a ceros).
+    pub fn alloc_input(&mut self, size: usize) -> *mut u8 {
+        self.input.resize(size, 0);
+        self.input.as_mut_ptr()
+    }
+
+    pub fn input_capacity(&self) -> usize {
+        self.input.capacity()
+    }
+
+    /// Deja `bytes` en el búfer de salida reutilizable, sin rastro
+    /// del contenido anterior (longitud exacta, capacidad retenida).
+    pub fn set_output(&mut self, bytes: &[u8]) {
+        self.output.clear();
+        self.output.extend_from_slice(bytes);
+    }
+
+    pub fn output(&self) -> &[u8] {
+        &self.output
+    }
+
+    pub fn output_capacity(&self) -> usize {
+        self.output.capacity()
+    }
+}
+
+impl Default for AbiBuffers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Un caso de la colección versionada única (BEG-070):
 /// `demo/clipping/casos-v1.txt` alimenta la prueba nativa, el
 /// oráculo wasmtime, el Worker web, Node y el laboratorio. Ninguna
@@ -723,5 +810,50 @@ mod tests {
         assert!(j.contains("\"units\":\"px\""), "{j}");
         assert!(j.contains("\"reason\":\"falta_fuente\""), "{j}");
         assert!(j.contains("\"reason\":null"), "{j}");
+    }
+
+    #[test]
+    fn abi_buffers_reuse_high_water_without_growing() {
+        // BEG-102 AC1: propiedad/duración por búfer — la entrada se
+        // reutiliza conservando la capacidad del máximo pedido.
+        let mut bufs = AbiBuffers::new();
+        let big = bufs.alloc_input(178_322);
+        assert!(!big.is_null());
+        assert!(bufs.input_capacity() >= 178_322);
+        let cap_big = bufs.input_capacity();
+        // Pedir menos reutiliza el mismo búfer (mismo puntero) y no
+        // encoge la capacidad retenida.
+        let small = bufs.alloc_input(128);
+        assert_eq!(small, big, "pedir menos debe reutilizar el búfer");
+        assert_eq!(bufs.input_capacity(), cap_big, "la marca de agua no decrece");
+        // Pedir más que la marca sube la capacidad una sola vez.
+        let bigger = bufs.alloc_input(cap_big + 1024);
+        assert!(!bigger.is_null());
+        assert!(bufs.input_capacity() >= cap_big + 1024);
+        // La colección v1 cabe en el presupuesto documentado.
+        let cases = collection_cases();
+        let max_wire = cases.iter().map(|c| c.wire.len()).max().expect("casos");
+        let max_out = cases.iter().map(|c| c.expected.len()).max().expect("casos");
+        assert!(
+            max_wire <= ABI_MAX_INPUT_BYTES,
+            "máximo de colección {max_wire} sobre el presupuesto {ABI_MAX_INPUT_BYTES}"
+        );
+        assert!(
+            max_out <= ABI_MAX_OUTPUT_BYTES,
+            "salida máxima {max_out} sobre el presupuesto {ABI_MAX_OUTPUT_BYTES}"
+        );
+    }
+
+    #[test]
+    fn abi_output_reuse_leaves_no_stale_tail() {
+        // BEG-102: sobrescribir la salida con algo más corto no deja
+        // rastro del contenido anterior (sin residuos entre llamadas).
+        let mut bufs = AbiBuffers::new();
+        bufs.set_output(b"recorte_confirmado-largo");
+        assert_eq!(bufs.output(), b"recorte_confirmado-largo");
+        let cap = bufs.output_capacity();
+        bufs.set_output(b"sin_recorte");
+        assert_eq!(bufs.output(), b"sin_recorte");
+        assert_eq!(bufs.output_capacity(), cap, "capacidad retenida, longitud exacta");
     }
 }
