@@ -8,7 +8,7 @@ session/cancel. Argumentos `clave=valor`:
 
   protocol     protocolVersion a responder en initialize (defecto 1)
   name, version  agentInfo a declarar
-  mode         explain|cancel|fs_probe (defecto explain)
+  mode         explain|cancel|late_cancel|ignore_cancel|fs_probe (defecto explain)
   external     lista separada por comas para _meta.begira.externalCapabilities
   external_empty 1 declara _meta.begira.externalCapabilities = [] (explícito vacío)
   strict_guarantee 1 declara _meta."begira.strictObserverGuarantee": true
@@ -165,6 +165,88 @@ def run_cancel(rid):
     prompt_response(rid, "cancelled")
 
 
+def run_late_cancel(rid):
+    # BEG-060: tras recibir session/cancel, el agente sigue emitiendo
+    # actualizaciones (propuesta tardía, resultado tardío y una petición
+    # de permiso tardía) antes de responder cancelled al prompt. El
+    # cliente no debe presentar lo tardío como vigente ni reanudar.
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "msg-1",
+        "content": {"type": "text", "text": "Trabajando antes de cancelar…"},
+    })
+    while True:
+        req = read_req()
+        if req is None:
+            return
+        if req.get("method") == "session/cancel":
+            break
+    log("cancel_seen")
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "msg-late",
+        "content": {"type": "text", "text": "PROPUESTA TARDÍA TRAS CANCELAR"},
+    })
+    update({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_late",
+        "status": "completed",
+        "content": [{"type": "text", "text": "RESULTADO TARDÍO TRAS CANCELAR"}],
+    })
+    send({
+        "jsonrpc": "2.0",
+        "id": 9002,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": SESSION_ID,
+            "toolCall": {
+                "toolCallId": "call_late",
+                "title": "Acción tardía",
+                "kind": "execute",
+                "status": "pending",
+            },
+            "options": [
+                {"optionId": "allow-1", "kind": "allow_once", "name": "Permitir una vez"},
+                {"optionId": "reject-1", "kind": "reject_once", "name": "Rechazar una vez"},
+            ],
+        },
+    })
+    while True:
+        resp = read_req()
+        if resp is None:
+            return
+        if "method" in resp:
+            continue
+        outcome = (resp.get("result") or {}).get("outcome") or {}
+        log("late_permission_outcome=%s" % outcome.get("outcome", "?"))
+        break
+    prompt_response(rid, "cancelled")
+
+
+def run_ignore_cancel(rid):
+    # BEG-060: el agente ignora session/cancel y termina el turno con
+    # normalidad (end_turn): la cancelación queda solicitada, no
+    # confirmada, y así debe distinguirse.
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "msg-1",
+        "content": {"type": "text", "text": "Trabajando antes de cancelar…"},
+    })
+    while True:
+        req = read_req()
+        if req is None:
+            return
+        if req.get("method") == "session/cancel":
+            break
+    log("cancel_seen")
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "msg-2",
+        "content": {"type": "text", "text": "Termino pese a la cancelación."},
+    })
+    prompt_response(rid, "end_turn")
+
+
 def run_fs_probe(rid):
     # Pide un fichero al cliente pese a que este no anunció fs: el
     # cliente Begira debe negarlo (-32601) sin leer nada.
@@ -234,7 +316,11 @@ def main():
             log("session_new_mcpServers=" + json.dumps(servers))
             send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": SESSION_ID}})
         elif method == "session/prompt":
-            if MODE == "cancel":
+            if MODE == "late_cancel":
+                run_late_cancel(rid)
+            elif MODE == "ignore_cancel":
+                run_ignore_cancel(rid)
+            elif MODE == "cancel":
                 run_cancel(rid)
             elif MODE == "fs_probe":
                 run_fs_probe(rid)

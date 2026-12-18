@@ -364,6 +364,21 @@ fn incompatible_agent_degrades_cleanly_and_http_session_survives() {
         fin.contains("\"http_session\":\"unaffected_by_this_client\""),
         "{fin}"
     );
+    // BEG-060 AC#3: ante un incompatible la alternativa HTTP queda
+    // disponible y declarada, sin afirmar capacidades ACP inexistentes
+    // (alcance desconocido, nunca la etiqueta estricta).
+    assert!(
+        fin.contains("\"http_alternative_available\":true"),
+        "alternativa HTTP declarada: {fin}"
+    );
+    assert!(
+        fin.contains("\"observer_scope\":\"unknown\""),
+        "sin declaración verificable: alcance desconocido: {fin}"
+    );
+    assert!(
+        fin.contains("\"cancellation\":\"none\""),
+        "sin turno no hay cancelación que distinguir: {fin}"
+    );
     let log_body = read_log(&log);
     assert_eq!(
         log_body.lines().collect::<Vec<_>>(),
@@ -740,4 +755,307 @@ fn usage_errors_are_exit_2_without_touching_the_agent() {
         .output()
         .unwrap();
     assert_eq!(exit_code(&out), 2, "{}", stdout(&out));
+}
+
+// ── BEG-060: reacción antes del fin del turno ────────────────────
+
+/// Spawna `begira acp` con stdout por tubería y un lector que envía
+/// cada línea JSONL por un canal en cuanto llega: el orden de llegada
+/// al canal ES la señal de presentación en vivo (registro de llegadas).
+fn spawn_acp_live(
+    flags: &[&str],
+    agent_cmd: &[String],
+) -> (Child, std::sync::mpsc::Receiver<String>) {
+    let mut cmd = Command::new(bin());
+    cmd.arg("acp")
+        .args(flags)
+        .arg("--prompt")
+        .arg("explica el fallo")
+        .arg("--timeout-ms")
+        .arg("8000")
+        .arg("--");
+    cmd.args(agent_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(&mut out);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line.trim_end().to_string()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (child, rx)
+}
+
+/// Extrae el `seq` de una línea presentada (orden de presentación).
+fn seq_of(line: &str) -> u64 {
+    let at = line.find("\"seq\":").expect("línea con seq");
+    let rest = &line[at + "\"seq\":".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().expect("seq numérico")
+}
+
+#[test]
+fn events_presented_live_and_person_signal_cancels_mid_turn() {
+    // BEG-060 AC#1+#2 (agente compatible): la propuesta se presenta
+    // EN VIVO, con el turno aún abierto, antes de que la persona
+    // reaccione; la señal explícita de la persona (SIGINT) alcanza
+    // al agente como notificación session/cancel y no abre turno nuevo.
+    let log = log_path("b60-vivo");
+    let (mut child, rx) = spawn_acp_live(
+        &[],
+        &stub_cmd(&["mode=cancel".into(), format!("log={}", log.display())]),
+    );
+    let pid = child.id();
+
+    // Registro de llegadas: leer hasta ver la propuesta, con el
+    // proceso todavía vivo (turno abierto, nada ha terminado).
+    let mut arrived: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut proposal_live = false;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                let is_proposal = line.contains("\"class\":\"proposal\"")
+                    && line.contains("Trabajando en la explicación");
+                arrived.push(line);
+                if is_proposal {
+                    proposal_live = child.try_wait().unwrap().is_none();
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(
+        proposal_live,
+        "la propuesta debió presentarse en vivo con el turno abierto; llegado: {arrived:?}"
+    );
+
+    // La persona reacciona AHORA (señal real al proceso cliente).
+    let st = Command::new("kill")
+        .arg("-INT")
+        .arg(pid.to_string())
+        .status()
+        .unwrap();
+    assert!(st.success(), "kill -INT {pid} falló");
+
+    // Drenar hasta el fin del proceso.
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => arrived.push(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if child.try_wait().unwrap().is_some() || Instant::now() >= drain_deadline {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child.wait().unwrap();
+    let body = arrived.join("\n");
+    assert_eq!(status.code(), Some(3), "{body}");
+    assert!(body.contains("\"kind\":\"cancel_requested\""), "{body}");
+    assert!(
+        body.contains("\"cancel_source\":\"person_signal\""),
+        "la cancelación por señal queda atribuida: {body}"
+    );
+    assert!(body.contains("\"stop_reason\":\"cancelled\""), "{body}");
+    let fin = line_with(&body, "final");
+    assert!(fin.contains("\"state\":\"cancelled\""), "{fin}");
+    assert!(
+        fin.contains("\"cancellation\":\"confirmed\""),
+        "solicitada y confirmada se distinguen: {fin}"
+    );
+    assert!(fin.contains("\"cancelled_requested\":true"), "{fin}");
+    assert!(fin.contains("\"turns_sent\":1"), "{fin}");
+    assert!(fin.contains("\"new_turn_started\":false"), "{fin}");
+
+    // Orden por señales: el registro de llegadas respeta seq creciente
+    // y la propuesta precede a la cancelación y al resumen final.
+    let seqs: Vec<u64> = arrived.iter().map(|l| seq_of(l)).collect();
+    let mut sorted = seqs.clone();
+    sorted.sort_unstable();
+    assert_eq!(seqs, sorted, "llegadas fuera de orden: {seqs:?}");
+    let pos = |needle: &str| {
+        arrived
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("sin {needle} en {body}"))
+    };
+    assert!(pos("Trabajando en la explicación") < pos("cancel_requested"));
+    assert!(pos("cancel_requested") < pos("\"kind\":\"final\""));
+
+    // En el alambre: la notificación session/cancel alcanzó al agente
+    // y no se envió ningún segundo session/prompt.
+    let log_body = read_log(&log);
+    assert_eq!(
+        log_body.lines().filter(|l| *l == "session/cancel").count(),
+        1,
+        "{log_body}"
+    );
+    assert_eq!(
+        log_body.lines().filter(|l| *l == "session/prompt").count(),
+        1,
+        "{log_body}"
+    );
+}
+
+#[test]
+fn late_response_after_cancel_neither_resumes_nor_presents_as_current() {
+    // BEG-060 (respuesta que llega tarde): tras session/cancel el
+    // agente emite propuesta, resultado y permiso tardíos; nada de
+    // eso se presenta como vigente ni reanuda el turno.
+    let log = log_path("b60-tarde");
+    let out = run_acp(
+        &["--cancel-after-ms", "400"],
+        &stub_cmd(&["mode=late_cancel".into(), format!("log={}", log.display())]),
+    );
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 3, "{body}");
+    // La propuesta previa a cancelar sí fue vigente y visible.
+    assert!(body.contains("Trabajando antes de cancelar"), "{body}");
+
+    let sin_clase_vigente = |marca: &str| {
+        !body.lines().any(|l| {
+            (l.contains("\"class\":\"proposal\"")
+                || l.contains("\"class\":\"result\"")
+                || l.contains("\"class\":\"permission_request\""))
+                && l.contains(marca)
+        })
+    };
+    assert!(
+        sin_clase_vigente("PROPUESTA TARDÍA"),
+        "tardía no vigente: {body}"
+    );
+    assert!(
+        sin_clase_vigente("RESULTADO TARDÍO"),
+        "tardía no vigente: {body}"
+    );
+    assert!(
+        sin_clase_vigente("call_late"),
+        "permiso tardío no presentado como petición: {body}"
+    );
+    assert!(
+        body.contains("\"kind\":\"late_update_after_cancel\""),
+        "lo tardío se registra como tal: {body}"
+    );
+    assert!(
+        body.contains("\"kind\":\"late_permission_after_cancel\""),
+        "{body}"
+    );
+    assert!(!body.contains("\"class\":\"permission_request\""), "{body}");
+
+    let fin = line_with(&body, "final");
+    assert!(fin.contains("\"state\":\"cancelled\""), "{fin}");
+    assert!(fin.contains("\"cancellation\":\"confirmed\""), "{fin}");
+    assert!(
+        fin.contains("\"late_updates_after_cancel\":2"),
+        "propuesta y resultado tardíos contados: {fin}"
+    );
+    assert!(fin.contains("\"turns_sent\":1"), "{fin}");
+    assert!(fin.contains("\"new_turn_started\":false"), "{fin}");
+
+    let log_body = read_log(&log);
+    assert!(log_body.contains("cancel_seen"), "{log_body}");
+    assert!(
+        log_body.contains("late_permission_outcome=cancelled"),
+        "al permiso tardío se responde cancelled, nunca se concede: {log_body}"
+    );
+    assert_eq!(
+        log_body.lines().filter(|l| *l == "session/prompt").count(),
+        1,
+        "{log_body}"
+    );
+    assert_eq!(
+        log_body.lines().filter(|l| *l == "session/cancel").count(),
+        1,
+        "{log_body}"
+    );
+}
+
+#[test]
+fn ignored_cancel_is_requested_unconfirmed_and_http_alternative_remains() {
+    // BEG-060 AC#3: el agente ignora la cancelación y cierra con
+    // end_turn; la presentación distingue solicitada de confirmada
+    // (no es un «completed» mudo) y la alternativa HTTP sigue viva.
+    let socket = test_socket("b60-ignora");
+    let mut serve = spawn_serve(&socket);
+    wait_socket(&socket);
+    session_alive(&socket);
+
+    let log = log_path("b60-ignora");
+    let out = run_acp(
+        &[
+            "--socket",
+            socket.to_string_lossy().as_ref(),
+            "--cancel-after-ms",
+            "400",
+        ],
+        &stub_cmd(&[
+            "mode=ignore_cancel".into(),
+            format!("log={}", log.display()),
+        ]),
+    );
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 3, "{body}");
+    let outcome = line_with(&body, "turn_outcome");
+    assert!(
+        outcome.contains("\"stop_reason\":\"end_turn\""),
+        "{outcome}"
+    );
+    assert!(
+        outcome.contains("\"cancelled_requested\":true"),
+        "{outcome}"
+    );
+    assert!(
+        outcome.contains("\"cancellation\":\"requested_unconfirmed\""),
+        "{outcome}"
+    );
+    let fin = line_with(&body, "final");
+    assert!(fin.contains("\"state\":\"cancelled_unconfirmed\""), "{fin}");
+    assert!(
+        fin.contains("\"cancellation\":\"requested_unconfirmed\""),
+        "{fin}"
+    );
+    assert!(fin.contains("\"cancelled_requested\":true"), "{fin}");
+    assert!(fin.contains("\"stop_reason\":\"end_turn\""), "{fin}");
+    assert!(
+        fin.contains("\"http_alternative_available\":true"),
+        "la alternativa HTTP se conserva declarada: {fin}"
+    );
+    assert!(
+        fin.contains("\"http_session\":\"unaffected_by_this_client\""),
+        "{fin}"
+    );
+    assert!(fin.contains("\"turns_sent\":1"), "{fin}");
+    assert!(fin.contains("\"new_turn_started\":false"), "{fin}");
+
+    let log_body = read_log(&log);
+    assert!(
+        log_body.contains("cancel_seen"),
+        "la cancelación alcanzó al agente: {log_body}"
+    );
+    assert_eq!(
+        log_body.lines().filter(|l| *l == "session/prompt").count(),
+        1,
+        "{log_body}"
+    );
+    session_alive(&socket);
+    cleanup_serve(&socket, &mut serve);
 }

@@ -1221,10 +1221,14 @@ fn cmd_mcp_query(args: &[String]) -> i32 {
 /// `begira acp` (BEG-023): cliente ACP v1 de **un** turno frente al
 /// agente configurado explícitamente tras `--` (nada se descubre).
 /// Imprime JSONL por clases (`proposal`, `permission_request`,
-/// `result`, negociación y resumen final). Sin MCP context salvo
-/// petición de la persona con `--socket --with-mcp-context` y
+/// `result`, negociación y resumen final) **a medida que llega**
+/// (BEG-060: en vivo y vaciado por línea, para poder reaccionar —
+/// p. ej. Ctrl-C — antes de que termine el turno). Sin MCP context
+/// salvo petición de la persona con `--socket --with-mcp-context` y
 /// declaración compatible del agente. Salida: 0 turno completado,
-/// 3 cancelado, 1 degradado/no disponible (HTTP intacta), 2 uso.
+/// 3 cancelado (confirmado o solicitado sin confirmar, distinguido
+/// en la presentación), 1 degradado/no disponible (HTTP intacta),
+/// 2 uso.
 fn cmd_acp(args: &[String]) -> i32 {
     let usage = "uso: begira acp --prompt TEXTO [--cwd DIR] [--socket RUTA] \
                  [--with-mcp-context] [--permission deny|allow-once] \
@@ -1320,10 +1324,15 @@ fn cmd_acp(args: &[String]) -> i32 {
         cancel_after: cancel_after_ms.map(Duration::from_millis),
         timeout: Duration::from_millis(timeout_ms.unwrap_or(acp::DEFAULT_TIMEOUT_MS)),
     };
-    let report = acp::run_turn(&cfg);
-    for line in &report.lines {
-        println!("{line}");
-    }
+    // Presentación en vivo (BEG-060): cada línea se imprime y vacía
+    // al llegar, en orden de llegada; la persona puede reaccionar
+    // (p. ej. Ctrl-C → SIGINT → session/cancel) antes del fin.
+    let mut stdout = std::io::stdout().lock();
+    let report = acp::run_turn(&cfg, &mut |line: &str| {
+        use std::io::Write as _;
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    });
     report.exit_code
 }
 
