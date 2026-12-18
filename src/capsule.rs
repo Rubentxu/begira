@@ -37,11 +37,45 @@
 //! exportados con el fragmento `marcas` aprobado; sin esa
 //! aprobación la cápsula declara el elemento `absent`
 //! (`fragment_not_approved`), nunca un resumen sin aprobar.
+//!
+//! Proyección semántica para inferencia (BEG-141): una
+//! pregunta de `crate::decision` referencia hoy un item por
+//! su referencia opaca, y un modelo no puede comprender un
+//! error desde esa referencia. `Capsule::project_semantics`
+//! construye, por pregunta y solo para el item referenciado,
+//! la proyección mínima relevante —categoría cerrada, estado
+//! cerrado de la operación y, para errores, descripción
+//! redactada con tokens de un vocabulario cerrado y la
+//! duración medida— sin enviar el detalle completo ni el
+//! resto de la cápsula. Ampliar la referencia exige la
+//! autorización específica de ESTA sesión
+//! (`SessionExpansionAuthorization`): sin ella, con otra
+//! sesión, con otro nivel/base que el declarado, desde otra
+//! revisión (lo impone el constructor del payload) o para
+//! un item de otro sujeto, solo viajan la referencia y su
+//! etiqueta nivel/base ya declaradas (`expanded:false` con
+//! motivo cerrado), como hasta ahora. Ningún texto libre
+//! del origen (nombre de la operación, servicio, enlaces de
+//! dominio, ids de entidad, campos de factor ni el detalle)
+//! entra en la proyección: lo que no casa con el vocabulario
+//! o las etiquetas seguras cerradas se degrada a genérico
+//! declarado (`error.generic`, `entity.other`, …), nunca se
+//! copia. El nivel y la base se conservan tal cual del item
+//! (BEG-107/BEG-112): proyectar jamás promociona a
+//! `verified` —solo lo es lo que ya lo era por evidencia
+//! aprobada (BEG-123)— y, con la identidad no verificable,
+//! la afirmación de atribución de un error se suprime
+//! (`unknown`). Contrato público nuevo y aditivo:
+//! `SessionExpansionAuthorization`, `SemanticProjection`,
+//! `Capsule::project_semantics` y `MAX_PROJECTION_BYTES`;
+//! `build`/`page`/`item`/`to_json` no cambian. El consumo
+//! en el transporte real es BEG-142.
 
 #![allow(dead_code)]
 
 use crate::evidence::{json_string, AnomalySummary};
 use crate::health::HealthExplanation;
+use crate::jsonwire::{obj_get_int, obj_get_str, parse_json, Json};
 use crate::ontology::{BasisRef, ObservationLevel};
 use crate::situation::{SituationSnapshot, SourceStatus, SubjectKey};
 
@@ -58,6 +92,10 @@ pub const MAX_CAPSULE_ITEMS: usize = 4096;
 /// Bytes máximos del documento de cápsula que la superficie
 /// MCP acepta cachear; por encima se declara `capsule_too_large`.
 pub const MAX_CAPSULE_BYTES: usize = 2_000_000;
+/// Bytes máximos de la proyección semántica de UN item
+/// (BEG-141); por encima la proyección se degrada a solo
+/// referencia opaca (`proyeccion_excedida`).
+pub const MAX_PROJECTION_BYTES: usize = 1024;
 
 fn fnv1a(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -515,6 +553,219 @@ impl PageError {
     }
 }
 
+/// Vocabulario cerrado de tokens de error reconocibles en
+/// el nombre conservado de la operación (BEG-141): solo estos
+/// segmentos exactos (en minúsculas, separados por no
+/// alfanuméricos) pueden viajar como tokens; cualquier otro
+/// segmento —incluido cualquier secreto— se descarta.
+const ERROR_TOKEN_VOCABULARY: &[&str] = &[
+    "timeout",
+    "refused",
+    "unavailable",
+    "cancelled",
+    "canceled",
+    "invalid",
+    "unauthorized",
+    "forbidden",
+    "conflict",
+    "overloaded",
+    "throttled",
+    "reset",
+    "unreachable",
+    "denied",
+    "permission",
+    "decode",
+    "overflow",
+    "shutdown",
+];
+
+fn error_tokens(span_name: &str) -> Vec<&'static str> {
+    let segments: Vec<String> = span_name
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.to_string())
+        .collect();
+    let mut tokens: Vec<&'static str> = Vec::new();
+    for token in ERROR_TOKEN_VOCABULARY {
+        if segments.iter().any(|segment| segment == token) && !tokens.contains(token) {
+            tokens.push(token);
+        }
+    }
+    tokens.truncate(4);
+    tokens
+}
+
+/// Etiqueta segura para viajar en una categoría: 1..=64
+/// bytes, inicial alfanumérico y solo `[a-z0-9._-]` en
+/// minúsculas. Todo lo demás degrada al genérico; ningún
+/// valor con espacios, mayúsculas o símbolos viaja jamás.
+fn safe_tag(value: &str) -> Option<&str> {
+    if value.is_empty() || value.len() > 64 {
+        return None;
+    }
+    if !value
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    if value
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' || c == '-')
+    {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn tag_category(prefix: &str, value: Option<&str>, fallback: &str) -> String {
+    match value.and_then(safe_tag) {
+        Some(tag) => format!("{prefix}.{tag}"),
+        None => fallback.to_string(),
+    }
+}
+
+fn fragment_object(fragment: &str) -> Option<Vec<(String, Json)>> {
+    parse_json(&format!("{{{fragment}}}"))
+        .ok()?
+        .as_object()
+        .map(|obj| obj.to_vec())
+}
+
+fn fragment_str<'a>(fragment: &'a Option<Vec<(String, Json)>>, key: &str) -> Option<&'a str> {
+    fragment.as_ref().and_then(|obj| obj_get_str(obj, key))
+}
+
+/// Autorización específica de sesión para ampliar una
+/// referencia opaca a su proyección semántica (BEG-141;
+/// garantía de exportación solo aprobada de BEG-119): solo
+/// vale para la instancia de sesión declarada al construirla;
+/// cualquier otra sesión se trata como sin autorización.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionExpansionAuthorization {
+    session_instance: String,
+}
+
+impl SessionExpansionAuthorization {
+    /// Autorización para `session_instance`; `None` si el
+    /// identificador es vacío, excede 128 bytes o lleva
+    /// controles, comillas o barras invertidas.
+    pub fn for_session(session_instance: &str) -> Option<Self> {
+        if session_instance.is_empty()
+            || session_instance.len() > 128
+            || session_instance
+                .chars()
+                .any(|c| c < ' ' || c == '\u{7f}' || c == '"' || c == '\\')
+        {
+            None
+        } else {
+            Some(Self {
+                session_instance: session_instance.to_string(),
+            })
+        }
+    }
+
+    pub fn session_instance(&self) -> &str {
+        &self.session_instance
+    }
+}
+
+/// Proyección semántica mínima de UN item para una pregunta
+/// (BEG-141). Sin ampliar (`expanded:false`) solo viajan la
+/// referencia y la etiqueta nivel/base declaradas, con el
+/// motivo cerrado en `expand_denied_reason`. Ampliada,
+/// `kind`/`category`/`state` son vocabulario cerrado y, en
+/// errores, `error_description` es una plantilla fija con
+/// tokens del vocabulario cerrado: ningún texto libre del
+/// origen viaja en la proyección. `level`/`basis` se
+/// conservan del item tal cual (proyectar no verifica).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SemanticProjection {
+    pub reference: String,
+    pub level: Option<ObservationLevel>,
+    pub basis: BasisRef,
+    pub expanded: bool,
+    pub expand_denied_reason: Option<&'static str>,
+    pub kind: Option<&'static str>,
+    pub category: Option<String>,
+    pub state: Option<&'static str>,
+    /// Tokens cerrados del nombre de la operación (errores).
+    pub error_tokens: Vec<&'static str>,
+    /// Descripción redactada del error (plantilla fija).
+    pub error_description: Option<String>,
+    /// Duración medida conservada del tramo, si la hay.
+    pub duration_ns: Option<u64>,
+}
+
+impl SemanticProjection {
+    /// Proyección sin ampliar: solo la referencia y su
+    /// etiqueta declarada viajan, con el motivo cerrado.
+    pub fn opaque_only(
+        reference: String,
+        level: Option<ObservationLevel>,
+        basis: BasisRef,
+        expand_denied_reason: &'static str,
+    ) -> Self {
+        Self {
+            reference,
+            level,
+            basis,
+            expanded: false,
+            expand_denied_reason: Some(expand_denied_reason),
+            kind: None,
+            category: None,
+            state: None,
+            error_tokens: Vec::new(),
+            error_description: None,
+            duration_ns: None,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut parts: Vec<String> = vec![format!(
+            "\"reference\":{},\"level\":{},\"basis_kind\":{},\"basis_id\":{},\"basis\":{},\"expanded\":{}",
+            json_string(&self.reference),
+            json_string(level_label(self.level)),
+            json_string(self.basis.kind().as_str()),
+            json_string(self.basis.id()),
+            json_string(&self.basis.render()),
+            self.expanded
+        )];
+        if self.expanded {
+            if let Some(kind) = self.kind {
+                parts.push(format!("\"kind\":{}", json_string(kind)));
+            }
+            if let Some(category) = &self.category {
+                parts.push(format!("\"category\":{}", json_string(category)));
+            }
+            if let Some(state) = self.state {
+                parts.push(format!("\"state\":{}", json_string(state)));
+            }
+            if let Some(description) = &self.error_description {
+                let tokens: Vec<String> =
+                    self.error_tokens.iter().map(|t| json_string(t)).collect();
+                let duration = self
+                    .duration_ns
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "null".to_string());
+                parts.push(format!(
+                    "\"error\":{{\"description\":{},\"tokens\":[{}],\"duration_ns\":{}}}",
+                    json_string(description),
+                    tokens.join(","),
+                    duration
+                ));
+            }
+        } else {
+            let reason = self.expand_denied_reason.unwrap_or("sin_autorizacion");
+            parts.push(format!("\"expand_denied_reason\":{}", json_string(reason)));
+        }
+        format!("{{{}}}", parts.join(","))
+    }
+}
+
 impl Capsule {
     /// Conteos por nivel: (observed, deduced, verified, absent).
     pub fn counts(&self) -> (usize, usize, usize, usize) {
@@ -535,6 +786,176 @@ impl Capsule {
     /// resuelve aquí (sin fuga entre identidades).
     pub fn item(&self, reference: &str) -> Option<&CapsuleItem> {
         self.items.iter().find(|item| item.reference == reference)
+    }
+
+    /// Proyección semántica mínima del item `reference` para
+    /// una pregunta (BEG-141; contrato en la cabecera del
+    /// módulo). Falla cerrado a solo referencia —motivo
+    /// cerrado en `expand_denied_reason`— cuando falta la
+    /// autorización de ESTA sesión (`sin_autorizacion`,
+    /// `sesion_no_coincide`), la referencia no resuelve en
+    /// esta cápsula (`referencia_no_encontrada`), el
+    /// nivel/base declarados no son los del item
+    /// (`nivel_base_no_coincide`), el item es de otro sujeto
+    /// (`sujeto_no_coincide`) o la proyección excedería
+    /// `MAX_PROJECTION_BYTES` (`proyeccion_excedida`). Con
+    /// autorización emite solo categoría, estado y —en
+    /// errores— descripción redactada cerrados, conservando
+    /// el nivel/base del item sin promocionarlos jamás.
+    /// Con la identidad no verificable (sin sujeto) la
+    /// atribución de un error se suprime (`unknown`).
+    pub fn project_semantics(
+        &self,
+        reference: &str,
+        level: Option<ObservationLevel>,
+        basis: &BasisRef,
+        authorization: Option<&SessionExpansionAuthorization>,
+    ) -> SemanticProjection {
+        let opaque = |reason: &'static str| {
+            SemanticProjection::opaque_only(reference.to_string(), level, basis.clone(), reason)
+        };
+        let Some(authorization) = authorization else {
+            return opaque("sin_autorizacion");
+        };
+        if authorization.session_instance() != self.session_instance.as_str() {
+            return opaque("sesion_no_coincide");
+        }
+        let Some(item) = self.item(reference) else {
+            return opaque("referencia_no_encontrada");
+        };
+        if item.level != level || item.basis != *basis {
+            return opaque("nivel_base_no_coincide");
+        }
+        if item.subject != self.subject {
+            return opaque("sujeto_no_coincide");
+        }
+        let suppress_attribution = self.subject.is_none();
+        let summary = fragment_object(&item.summary);
+        let detail = fragment_object(&item.detail);
+        let (category, state, tokens, description, duration_ns) = match item.kind {
+            "error" => {
+                let tokens = error_tokens(fragment_str(&summary, "name").unwrap_or(""));
+                let category = if tokens.is_empty() {
+                    "error.generic".to_string()
+                } else {
+                    format!("error.{}", tokens.join("."))
+                };
+                let state = if suppress_attribution {
+                    "unknown"
+                } else {
+                    match fragment_str(&summary, "attribution_level") {
+                        Some("deduced") => "attributed",
+                        Some("absent") => "unattributed",
+                        _ => "unknown",
+                    }
+                };
+                let description = if tokens.is_empty() {
+                    "error observado; detalle redactado (nombre de operación no incluido)"
+                        .to_string()
+                } else {
+                    format!(
+                        "error observado ({}); detalle redactado (nombre de operación no incluido)",
+                        tokens.join(", ")
+                    )
+                };
+                let duration_ns = detail
+                    .as_ref()
+                    .and_then(|obj| obj_get_int(obj, "duration_ns"))
+                    .and_then(|value| u64::try_from(value).ok());
+                (category, state, tokens, Some(description), duration_ns)
+            }
+            "facet" => {
+                let category = match fragment_str(&summary, "producer") {
+                    Some(producer @ ("process" | "pressure" | "traces" | "obi")) => {
+                        format!("facet.{producer}")
+                    }
+                    _ => "facet.other".to_string(),
+                };
+                let state = if item.level.is_some() {
+                    "present"
+                } else {
+                    "absent"
+                };
+                (category, state, Vec::new(), None, None)
+            }
+            "entity" => (
+                tag_category(
+                    "entity",
+                    fragment_str(&summary, "entity_kind"),
+                    "entity.other",
+                ),
+                "present",
+                Vec::new(),
+                None,
+                None,
+            ),
+            "relation" => (
+                tag_category(
+                    "relation",
+                    fragment_str(&summary, "relation_kind"),
+                    "relation.other",
+                ),
+                "present",
+                Vec::new(),
+                None,
+                None,
+            ),
+            "coverage" => (
+                tag_category(
+                    "coverage",
+                    fragment_str(&summary, "source"),
+                    "coverage.other",
+                ),
+                "missing",
+                Vec::new(),
+                None,
+                None,
+            ),
+            "evidence" => {
+                if item.level == Some(ObservationLevel::Verified) {
+                    (
+                        "evidence.approved_summary".to_string(),
+                        "present",
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        "evidence.absent".to_string(),
+                        "absent",
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                }
+            }
+            "identity" => (
+                "identity.unverifiable".to_string(),
+                "absent",
+                Vec::new(),
+                None,
+                None,
+            ),
+            _ => ("other".to_string(), "unknown", Vec::new(), None, None),
+        };
+        let projection = SemanticProjection {
+            reference: item.reference.clone(),
+            level: item.level,
+            basis: item.basis.clone(),
+            expanded: true,
+            expand_denied_reason: None,
+            kind: Some(item.kind),
+            category: Some(category),
+            state: Some(state),
+            error_tokens: tokens,
+            error_description: description,
+            duration_ns,
+        };
+        if projection.to_json().len() > MAX_PROJECTION_BYTES {
+            return opaque("proyeccion_excedida");
+        }
+        projection
     }
 
     fn header_fields(&self) -> String {
@@ -1194,5 +1615,340 @@ mod tests {
         assert!(approved.item("v-absent").is_none());
         let (_, _, verified, _) = approved.counts();
         assert_eq!(verified, 2, "entidad comprobada + evidencia aprobada");
+    }
+
+    fn auth_sess_a() -> SessionExpansionAuthorization {
+        SessionExpansionAuthorization::for_session("sess-a").expect("sesión válida")
+    }
+
+    fn attributed_error_item(capsule: &Capsule) -> CapsuleItem {
+        capsule
+            .items
+            .iter()
+            .find(|item| item.kind == "error" && item.summary.contains("service_identity"))
+            .expect("error atribuido presente")
+            .clone()
+    }
+
+    #[test]
+    fn proyeccion_autorizada_error_minima_y_redactada() {
+        // AC1: con la autorización de la sesión, el error
+        // referenciado viaja como categoría/estado cerrados
+        // y descripción redactada; el nombre, el servicio y
+        // los enlaces del origen no viajan.
+        let capsule = capsule_of(&rich_health());
+        let item = attributed_error_item(&capsule);
+        let projection = capsule.project_semantics(
+            &item.reference,
+            item.level,
+            &item.basis,
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(projection.kind, Some("error"));
+        assert_eq!(projection.category.as_deref(), Some("error.generic"));
+        assert_eq!(projection.state, Some("attributed"));
+        assert_eq!(projection.level, Some(ObservationLevel::Observed));
+        assert_eq!(projection.basis, BasisRef::source("health.trace_spans"));
+        assert_eq!(projection.duration_ns, Some(12));
+        let json = projection.to_json();
+        assert!(json.contains("\"expanded\":true"), "{json}");
+        assert!(!json.contains("error-oculto"), "nombre crudo: {json}");
+        assert!(!json.contains("app-a"), "servicio: {json}");
+        assert!(
+            !json.contains("service_identity"),
+            "atribución cruda: {json}"
+        );
+    }
+
+    #[test]
+    fn proyeccion_token_cerrado_y_secreto_del_origen_excluido() {
+        // AC2 (secreto en el texto de origen): solo el token
+        // del vocabulario cerrado viaja; el resto del nombre
+        // y servicio/enlaces con centinela no aparecen jamás.
+        let mut health = rich_health();
+        health.attributed_errors[0].span_name = "pago.error.timeout-SKSECRET99".to_string();
+        health.attributed_errors[0].service = Some("svc-SKSECRET99".to_string());
+        health.attributed_errors[0].domain_instance = Some("inst-SKSECRET99".to_string());
+        health.attributed_errors[0].domain_operation = Some("op-SKSECRET99".to_string());
+        health.facet_traces.fields = "\"detail\":\"SKSECRET99\"".to_string();
+        let capsule = capsule_of(&health);
+        let item = attributed_error_item(&capsule);
+        let projection = capsule.project_semantics(
+            &item.reference,
+            item.level,
+            &item.basis,
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(projection.category.as_deref(), Some("error.timeout"));
+        assert_eq!(projection.error_tokens, vec!["timeout"]);
+        let json = projection.to_json();
+        assert!(!json.contains("SKSECRET99"), "secreto fuera: {json}");
+        assert!(!json.contains("pago"), "segmento no cerrado: {json}");
+        // El factor referenciado tampoco arrastra sus campos.
+        let facet = capsule.item("f-traces").expect("factor traces");
+        let facet_projection = capsule.project_semantics(
+            &facet.reference.clone(),
+            facet.level,
+            &facet.basis.clone(),
+            Some(&auth_sess_a()),
+        );
+        assert!(facet_projection.expanded, "{facet_projection:?}");
+        assert_eq!(facet_projection.category.as_deref(), Some("facet.traces"));
+        assert_eq!(facet_projection.state, Some("present"));
+        assert!(!facet_projection.to_json().contains("SKSECRET99"));
+    }
+
+    #[test]
+    fn sin_autorizacion_solo_viaja_la_referencia() {
+        // AC3: sin autorización —o con la de otra sesión—
+        // solo viajan referencia y etiqueta; ninguna
+        // semántica se amplía.
+        let capsule = capsule_of(&rich_health());
+        let item = attributed_error_item(&capsule);
+        for (auth, reason) in [
+            (None, "sin_autorizacion"),
+            (
+                SessionExpansionAuthorization::for_session("sess-b"),
+                "sesion_no_coincide",
+            ),
+        ] {
+            let projection =
+                capsule.project_semantics(&item.reference, item.level, &item.basis, auth.as_ref());
+            assert!(!projection.expanded, "{projection:?}");
+            assert_eq!(projection.expand_denied_reason, Some(reason));
+            assert_eq!(projection.kind, None);
+            assert_eq!(projection.category, None);
+            assert_eq!(projection.state, None);
+            assert!(projection.error_description.is_none());
+            let json = projection.to_json();
+            assert!(
+                json.contains(&format!("\"reference\":\"{}\"", item.reference)),
+                "{json}"
+            );
+            assert!(!json.contains("\"category\""), "{json}");
+            assert!(!json.contains("error-oculto"), "{json}");
+        }
+        assert!(SessionExpansionAuthorization::for_session("").is_none());
+        assert!(SessionExpansionAuthorization::for_session("con\"comillas").is_none());
+    }
+
+    #[test]
+    fn proyeccion_de_otro_sujeto_no_recibe_semantica() {
+        // AC2 (otro sujeto/proyecto): un item con sujeto
+        // ajeno nunca se amplía en esta cápsula, ni siquiera
+        // con la autorización de la sesión propia.
+        let mut capsule = capsule_of(&rich_health());
+        capsule.items.push(CapsuleItem {
+            reference: "x-other".to_string(),
+            kind: "error",
+            level: Some(ObservationLevel::Observed),
+            basis: BasisRef::source("health.trace_spans"),
+            absent_reason: None,
+            subject: Some(SubjectKey {
+                app_name: "app-b".to_string(),
+                window_id: "win-9".to_string(),
+                pid: 9999,
+                generation: 111,
+            }),
+            summary: "\"name\":\"error.refused\",\"attribution_level\":\"deduced\"".to_string(),
+            detail: "\"duration_ns\":5,\"service\":\"SENTINEL-OTHER\"".to_string(),
+        });
+        let projection = capsule.project_semantics(
+            "x-other",
+            Some(ObservationLevel::Observed),
+            &BasisRef::source("health.trace_spans"),
+            Some(&auth_sess_a()),
+        );
+        assert!(!projection.expanded, "{projection:?}");
+        assert_eq!(projection.expand_denied_reason, Some("sujeto_no_coincide"));
+        let json = projection.to_json();
+        assert!(!json.contains("SENTINEL-OTHER"), "{json}");
+        assert!(!json.contains("refused"), "{json}");
+        assert!(!json.contains("app-b"), "{json}");
+    }
+
+    #[test]
+    fn proyectar_no_promociona_nivel_ni_base() {
+        // AC1+ontología: lo deducido sigue deducido y lo
+        // verificado solo lo es con evidencia aprobada; una
+        // etiqueta cruzada degrada a solo referencia.
+        let capsule = capsule_of(&rich_health());
+        let relation = capsule
+            .items
+            .iter()
+            .find(|item| item.kind == "relation")
+            .expect("relación presente")
+            .clone();
+        let projection = capsule.project_semantics(
+            &relation.reference,
+            relation.level,
+            &relation.basis,
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(projection.level, Some(ObservationLevel::Deduced));
+        assert_eq!(
+            projection.category.as_deref(),
+            Some("relation.health.attributed_to")
+        );
+        let crossed = capsule.project_semantics(
+            &relation.reference,
+            Some(ObservationLevel::Observed),
+            &BasisRef::source("situation.feed"),
+            Some(&auth_sess_a()),
+        );
+        assert!(!crossed.expanded);
+        assert_eq!(crossed.expand_denied_reason, Some("nivel_base_no_coincide"));
+        // Evidencia aprobada: `verified` se conserva y su
+        // detalle (clase de anomalía, ancla) no viaja.
+        let health = rich_health();
+        let summary = AnomalySummary {
+            id: 7,
+            scope: crate::evidence::ScopeId::from_subject_parts("app-a", "win-1", 4242, 777)
+                .unwrap(),
+            anchor_revision: 42,
+            anomaly_at_ms: 1000,
+            anomaly_kind: "error-oculto".to_string(),
+            pre_count: 3,
+            post_count: 2,
+            post_complete: true,
+            post_closed: true,
+            dropped_facts_at_anomaly: 0,
+        };
+        let approved = build(CapsuleInputs {
+            health: &health,
+            session_instance: "sess-a",
+            raw_context_bytes: 0,
+            approved_evidence: Some(&[summary]),
+        });
+        let evidence = approved.item("v-7").expect("evidencia aprobada").clone();
+        let projection = approved.project_semantics(
+            &evidence.reference,
+            evidence.level,
+            &evidence.basis,
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(projection.level, Some(ObservationLevel::Verified));
+        assert_eq!(
+            projection.category.as_deref(),
+            Some("evidence.approved_summary")
+        );
+        let json = projection.to_json();
+        assert!(!json.contains("error-oculto"), "{json}");
+        assert!(!json.contains("\"anchor_revision\":42"), "{json}");
+        // La ausencia declarada sin aprobar se proyecta ausente.
+        let absent = capsule.item("v-absent").expect("evidencia ausente");
+        let projection = capsule.project_semantics(
+            &absent.reference.clone(),
+            absent.level,
+            &absent.basis.clone(),
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(projection.level, None);
+        assert_eq!(projection.category.as_deref(), Some("evidence.absent"));
+        assert_eq!(projection.state, Some("absent"));
+    }
+
+    #[test]
+    fn cobertura_ausente_proyecta_ausente() {
+        let capsule = capsule_of(&rich_health());
+        let projection = capsule.project_semantics(
+            "c-extra",
+            None,
+            &BasisRef::absent("fuente_ausente"),
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(projection.level, None);
+        assert_eq!(projection.category.as_deref(), Some("coverage.extra"));
+        assert_eq!(projection.state, Some("missing"));
+    }
+
+    #[test]
+    fn identidad_no_verificable_suprime_la_atribucion() {
+        // Sin sujeto verificable ningún error afirma
+        // atribución al proyectar; el resto de la semántica
+        // cerrada sin sujeto (factor presente) sí viaja.
+        let mut health = rich_health();
+        health.identity = ObservedIdentity::new(
+            Some("app-a".to_string()),
+            None,
+            ProcessIdentity {
+                pid: 4242,
+                start_ticks: Some(777),
+                scope: None,
+                uid: Some(1000),
+                cwd: None,
+                exe: None,
+            },
+        );
+        health.identity_unverifiable = Some("window_id");
+        health.situation.entities.clear();
+        health.situation.relations.clear();
+        let capsule = capsule_of(&health);
+        assert_eq!(capsule.subject, None);
+        let item = attributed_error_item(&capsule);
+        let projection = capsule.project_semantics(
+            &item.reference,
+            item.level,
+            &item.basis,
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(projection.state, Some("unknown"));
+        let facet = capsule.item("f-traces").expect("factor traces");
+        let projection = capsule.project_semantics(
+            &facet.reference.clone(),
+            facet.level,
+            &facet.basis.clone(),
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(projection.category.as_deref(), Some("facet.traces"));
+        assert_eq!(projection.state, Some("present"));
+    }
+
+    #[test]
+    fn referencia_desconocida_y_cota_de_proyeccion() {
+        let capsule = capsule_of(&rich_health());
+        let projection = capsule.project_semantics(
+            "x-no-existe",
+            Some(ObservationLevel::Observed),
+            &BasisRef::source("health.trace_spans"),
+            Some(&auth_sess_a()),
+        );
+        assert!(!projection.expanded);
+        assert_eq!(
+            projection.expand_denied_reason,
+            Some("referencia_no_encontrada")
+        );
+        assert_eq!(projection.reference, "x-no-existe");
+        // Coste acotado: la proyección de un item cabe en su
+        // cota y pesa menos que el item completo con detalle.
+        let item = attributed_error_item(&capsule);
+        let projection = capsule.project_semantics(
+            &item.reference,
+            item.level,
+            &item.basis,
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded);
+        let projected_bytes = projection.to_json().len();
+        let detail_bytes = item.to_json().len();
+        eprintln!(
+            "MEDICION proyeccion bytes={} detalle_item_bytes={} resumen_bytes={}",
+            projected_bytes,
+            detail_bytes,
+            item.summary_json().len()
+        );
+        assert!(projected_bytes <= MAX_PROJECTION_BYTES);
+        assert!(
+            projected_bytes < detail_bytes,
+            "proyección {projected_bytes} vs detalle {detail_bytes}"
+        );
     }
 }
