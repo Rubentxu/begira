@@ -64,6 +64,18 @@
 //!   La explicación expone conteos por procedencia y el
 //!   solapamiento OBI∩SDK fusionado; la duración explicada sigue
 //!   siendo la unión medida, sin doble conteo.
+//! - **Listado barato e instantáneas** (BEG-064): el listado
+//!   ordinario (`GET /v1/traces`) no construye la explicación
+//!   completa ni examina pares de tramos: usa totales mantenidos
+//!   en la ingesta (envolvente, conteo de raíces, padres
+//!   colgantes e inválidos) y un pase ligero solo para el tramo
+//!   más largo. El detalle trabaja sobre una instantánea acotada
+//!   copiada fuera del bloqueo del almacén y explica sin
+//!   retenerlo. Una referencia de padre presente pero mal
+//!   formada no se confunde con una ausencia: se declara
+//!   `invalid_parent_reference`, distinta de `missing_parent`
+//!   (padre válido aún no presente) y de `spans_overflow_dropped`
+//!   (traza truncada por la cota por traza).
 //!
 //! Todo vive en memoria mientras viva el supervisor (como la
 //! ventana de evidencia y el correlador). Sin dependencias: el
@@ -76,6 +88,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::correlation::OperationId;
 use crate::evidence::{json_string, InstanceId};
@@ -441,6 +455,10 @@ pub struct SanitizedSpan {
     pub trace_id: String,
     pub span_id: String,
     pub parent_span_id: Option<String>,
+    /// Referencia de padre presente pero mal formada (BEG-064):
+    /// no es una raíz ni un padre ausente; su valor en crudo
+    /// jamás se almacena ni se expone.
+    pub parent_invalid: bool,
     pub name: String,
     pub service: Option<String>,
     pub scope_name: Option<String>,
@@ -595,6 +613,15 @@ struct TraceData {
     /// tramos conservados; las trazas solo omitidas nunca se
     /// crean y quedan declaradas en el contador global.
     obi_omitted: u64,
+    /// Totales ligeros del listado (BEG-064), mantenidos en la
+    /// ingesta solo para tramos efectivamente conservados:
+    /// envolvente, raíces sin referencia de padre, referencias
+    /// de padre inválidas y padres válidos aún ausentes.
+    min_start_ns: Option<u64>,
+    max_end_ns: Option<u64>,
+    root_count: usize,
+    invalid_parent_count: usize,
+    dangling_parents: HashSet<String>,
 }
 
 impl TraceData {
@@ -607,6 +634,11 @@ impl TraceData {
             hints: Vec::new(),
             domain_link: None,
             obi_omitted: 0,
+            min_start_ns: None,
+            max_end_ns: None,
+            root_count: 0,
+            invalid_parent_count: 0,
+            dangling_parents: HashSet::new(),
         }
     }
 
@@ -615,6 +647,16 @@ impl TraceData {
             self.hints.push(hint);
         }
     }
+}
+
+/// Contadores de coste del explicador (BEG-064), compartidos con
+/// las instantáneas: cuántas veces se construye la explicación
+/// completa y cuántos pares de tramos se examinan al hacerlo.
+/// Solo cantidades; nunca contenido.
+#[derive(Debug, Default)]
+pub struct StoreCounters {
+    explain_calls: AtomicU64,
+    pair_examinations: AtomicU64,
 }
 
 /// Almacén de trazas saneadas, en memoria. Agrupa solo por
@@ -631,6 +673,7 @@ pub struct TraceStore {
     /// sin ámbito: ninguna medición OBI está permitida.
     obi_config: ObiConfig,
     obi_counters: ObiCounters,
+    counters: Arc<StoreCounters>,
 }
 
 /// Vista del enlace a una operación de BEG-015 ya resuelta por el
@@ -688,6 +731,17 @@ impl TraceStore {
 
     pub fn dropped_total(&self) -> DropCounters {
         self.dropped_total
+    }
+
+    /// Veces que se construyó la explicación completa (BEG-064).
+    pub fn explain_call_count(&self) -> u64 {
+        self.counters.explain_calls.load(Ordering::Relaxed)
+    }
+
+    /// Pares de tramos examinados por el explicador completo:
+    /// solapamiento entre tramos y cruce OBI×SDK (BEG-064).
+    pub fn pair_examination_count(&self) -> u64 {
+        self.counters.pair_examinations.load(Ordering::Relaxed)
     }
 
     /// IDs de traza conocidos, ordenados.
@@ -905,10 +959,21 @@ impl TraceStore {
                 return;
             }
         };
-        let parent_span_id = span
-            .get("parentSpanId")
-            .and_then(Json::as_str)
-            .and_then(|s| valid_hex_id(s, 16));
+        // Referencia de padre (BEG-064): ausente, nula o vacía =
+        // sin padre (raíz); hexadecimal válido = referencia;
+        // cualquier otro valor presente = referencia inválida,
+        // que jamás se confunde con una raíz ni se expone.
+        let (parent_span_id, parent_invalid) = match span.get("parentSpanId") {
+            None | Some(Json::Null) => (None, false),
+            Some(value) => match value.as_str() {
+                Some("") => (None, false),
+                Some(raw) => match valid_hex_id(raw, 16) {
+                    Some(id) => (Some(id), false),
+                    None => (None, true),
+                },
+                None => (None, true),
+            },
+        };
         let name = match span.get("name").and_then(Json::as_str) {
             Some(raw) => match valid_name(raw) {
                 Some(n) => n,
@@ -1016,6 +1081,7 @@ impl TraceStore {
             trace_id: trace_id.clone(),
             span_id: span_id.clone(),
             parent_span_id,
+            parent_invalid,
             name,
             service: service.map(str::to_string),
             scope_name: scope_name.map(str::to_string),
@@ -1055,6 +1121,33 @@ impl TraceStore {
             return;
         }
         trace.span_index.insert(span_id.clone(), trace.spans.len());
+        // Totales del listado (BEG-064): se mantienen aquí, en la
+        // ingesta y solo para el tramo conservado, para que
+        // listar no tenga que reexplicar la traza. El propio
+        // tramo ya está en el índice: un padre que es él mismo
+        // no queda colgante, y quien esperaba a este tramo deja
+        // de estarlo.
+        trace.dangling_parents.remove(&span_id);
+        trace.min_start_ns = Some(match trace.min_start_ns {
+            Some(current) => current.min(start_ns),
+            None => start_ns,
+        });
+        trace.max_end_ns = Some(match trace.max_end_ns {
+            Some(current) => current.max(end_ns),
+            None => end_ns,
+        });
+        if sanitized.parent_invalid {
+            trace.invalid_parent_count += 1;
+        } else {
+            match &sanitized.parent_span_id {
+                None => trace.root_count += 1,
+                Some(parent) => {
+                    if !trace.span_index.contains_key(parent) {
+                        trace.dangling_parents.insert(parent.clone());
+                    }
+                }
+            }
+        }
         trace.spans.push(sanitized);
         report.accepted += 1;
         if provenance == Provenance::Obi {
@@ -1236,6 +1329,146 @@ fn is_ancestor(
     false
 }
 
+/// Añade un motivo de parcialidad sin duplicar.
+fn push_reason(reasons: &mut Vec<&'static str>, reason: &'static str) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}
+
+/// Motivos de parcialidad comunes al detalle y al listado
+/// (BEG-064), en un único orden para que ambos coincidan: los
+/// declarados en la ingesta primero; después, distinguidos, el
+/// padre válido ausente (`missing_parent`), la referencia de
+/// padre inválida (`invalid_parent_reference`), la raíz ausente
+/// o múltiple y el destino de enlace ausente. La traza truncada
+/// por cota ya llega declarada en la ingesta como
+/// `spans_overflow_dropped`.
+fn base_partial_reasons(
+    hints: &[&'static str],
+    missing_parent: bool,
+    invalid_parent: bool,
+    root_count: usize,
+    no_spans: bool,
+    link_target_missing: bool,
+) -> Vec<&'static str> {
+    let mut reasons: Vec<&'static str> = hints.to_vec();
+    if missing_parent {
+        push_reason(&mut reasons, "missing_parent");
+    }
+    if invalid_parent {
+        push_reason(&mut reasons, "invalid_parent_reference");
+    }
+    if no_spans || root_count == 0 {
+        push_reason(&mut reasons, "root_missing");
+    }
+    if root_count > 1 {
+        push_reason(&mut reasons, "multiple_roots");
+    }
+    if link_target_missing {
+        push_reason(&mut reasons, "link_target_missing");
+    }
+    reasons
+}
+
+/// Tramo (propio o hueco) más largo sin construir el detalle
+/// (BEG-064): piezas de tiempo propio de cada tramo —su intervalo
+/// menos el de sus hijos directos presentes— y huecos de la unión
+/// medida, con el mismo desempate que la explicación completa
+/// (orden por inicio, tramo antes que hueco, primer máximo). No
+/// examina pares de tramos, no cuenta solapamientos y no
+/// serializa ningún tramo; de los huecos solo conserva el
+/// intervalo, porque el resumen declara únicamente su duración.
+fn longest_segment_light(spans: &[SanitizedSpan]) -> Option<Segment> {
+    let mut children: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, span) in spans.iter().enumerate() {
+        if let Some(parent) = &span.parent_span_id {
+            children.entry(parent.clone()).or_default().push(idx);
+        }
+    }
+    let mut candidates: Vec<Segment> = Vec::new();
+    for span in spans {
+        let base = Interval {
+            start: span.start_ns,
+            end: span.end_ns,
+        };
+        let cuts: Vec<Interval> = children
+            .get(&span.span_id)
+            .map(|kids| {
+                merge_intervals(
+                    kids.iter()
+                        .map(|&k| Interval {
+                            start: spans[k].start_ns,
+                            end: spans[k].end_ns,
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        for piece in subtract(base, &cuts) {
+            candidates.push(Segment::SpanSelf {
+                span_id: span.span_id.clone(),
+                name: span.name.clone(),
+                start: piece.start,
+                end: piece.end,
+                provenance: span.provenance,
+            });
+        }
+    }
+    let union = merge_intervals(
+        spans
+            .iter()
+            .map(|s| Interval {
+                start: s.start_ns,
+                end: s.end_ns,
+            })
+            .collect(),
+    );
+    for pair in union.windows(2) {
+        let (prev, next) = (pair[0], pair[1]);
+        if next.start > prev.end {
+            candidates.push(Segment::Gap {
+                start: prev.end,
+                end: next.start,
+                after: Vec::new(),
+                before: Vec::new(),
+            });
+        }
+    }
+    candidates.sort_by_key(|s| s.sort_key());
+    let mut longest: Option<Segment> = None;
+    for segment in &candidates {
+        let better = match &longest {
+            None => true,
+            Some(current) => segment.duration() > current.duration(),
+        };
+        if better {
+            longest = Some(segment.clone());
+        }
+    }
+    longest
+}
+
+/// JSON del tramo más largo declarado en un resumen. Sin
+/// `provenance`: el formato de `longest` es contrato BEG-029
+/// intacto; la procedencia se declara en el segmento y en la
+/// fila del tramo (BEG-030).
+fn segment_longest_json(longest: &Option<Segment>) -> String {
+    match longest {
+        None => "null".to_string(),
+        Some(Segment::SpanSelf { span_id, name, .. }) => format!(
+            "{{\"kind\":\"span\",\"span_id\":{},\"name\":{},\"duration_ns\":{}}}",
+            json_string(span_id),
+            json_string(name),
+            longest.as_ref().unwrap().duration(),
+        ),
+        Some(Segment::Gap { .. }) => format!(
+            "{{\"kind\":\"gap\",\"span_id\":null,\"name\":null,\"duration_ns\":{}}}",
+            longest.as_ref().unwrap().duration(),
+        ),
+    }
+}
+
 /// Enlace explícito visto desde la explicación.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkView {
@@ -1289,23 +1522,7 @@ impl Explanation {
     }
 
     fn longest_json(&self) -> String {
-        match &self.longest {
-            None => "null".to_string(),
-            // Sin `provenance` aquí a propósito: el formato de
-            // `longest` es contrato BEG-029 intacto; la
-            // procedencia del tramo más largo se declara en su
-            // segmento y en su fila de `spans` (BEG-030).
-            Some(Segment::SpanSelf { span_id, name, .. }) => format!(
-                "{{\"kind\":\"span\",\"span_id\":{},\"name\":{},\"duration_ns\":{}}}",
-                json_string(span_id),
-                json_string(name),
-                self.longest.as_ref().unwrap().duration(),
-            ),
-            Some(Segment::Gap { .. }) => format!(
-                "{{\"kind\":\"gap\",\"span_id\":null,\"name\":null,\"duration_ns\":{}}}",
-                self.longest.as_ref().unwrap().duration(),
-            ),
-        }
+        segment_longest_json(&self.longest)
     }
 
     pub fn to_json(&self) -> String {
@@ -1407,15 +1624,95 @@ impl Explanation {
     }
 }
 
+/// Copia acotada de una traza para explicarla fuera del bloqueo
+/// del almacén (BEG-064). `spans` respeta la misma cota que el
+/// almacén (`MAX_SPANS_PER_TRACE`, aplicada en la ingesta):
+/// copiarla nunca retiene más que lo ya retenido. La presencia
+/// del destino de cada enlace se resuelve al copiarla, bajo el
+/// bloqueo, porque apunta a otras trazas; el resto de la
+/// explicación no toca el almacén y produce el mismo resultado
+/// que explicar bajo el bloqueo sobre los mismos datos.
+#[derive(Clone, Debug)]
+pub struct TraceSnapshot {
+    pub trace_id: String,
+    pub spans: Vec<SanitizedSpan>,
+    /// Duplicados por tramo, ya ordenados por ID.
+    pub duplicates: Vec<(String, u64)>,
+    pub dropped: DropCounters,
+    pub hints: Vec<&'static str>,
+    pub domain_link: Option<(InstanceId, OperationId)>,
+    pub obi_omitted: u64,
+    /// Presencia del destino de cada enlace, en el orden de
+    /// `spans` y de los enlaces de cada tramo.
+    pub link_targets_present: Vec<bool>,
+    counters: Arc<StoreCounters>,
+}
+
 impl TraceStore {
     /// Explicación de una traza. `domain` es la vista ya resuelta
     /// por el supervisor contra el correlador de BEG-015 (si la
     /// traza declara enlace y el llamante no lo pasa, se expone
     /// declarado y sin resolver, nunca inventado).
     pub fn explain(&self, trace_id: &str, domain: Option<&DomainLinkView>) -> Option<Explanation> {
+        let snapshot = self.snapshot(trace_id)?;
+        Some(explain_snapshot(&snapshot, domain))
+    }
+
+    /// Copia acotada de una traza (BEG-064), para explicarla
+    /// fuera del bloqueo: quien llama toma la instantánea bajo
+    /// el bloqueo compartido y después suelta el almacén.
+    pub fn snapshot(&self, trace_id: &str) -> Option<TraceSnapshot> {
         let trace = self.traces.get(trace_id)?;
-        let spans = &trace.spans;
-        let by_id = &trace.span_index;
+        let mut duplicates: Vec<(String, u64)> = trace
+            .duplicates
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        duplicates.sort();
+        let mut link_targets_present: Vec<bool> = Vec::new();
+        for span in &trace.spans {
+            for link in &span.links {
+                link_targets_present.push(
+                    self.traces
+                        .get(&link.trace_id)
+                        .map(|t| t.span_index.contains_key(&link.span_id))
+                        .unwrap_or(false),
+                );
+            }
+        }
+        Some(TraceSnapshot {
+            trace_id: trace_id.to_string(),
+            spans: trace.spans.clone(),
+            duplicates,
+            dropped: trace.dropped,
+            hints: trace.hints.clone(),
+            domain_link: trace.domain_link.clone(),
+            obi_omitted: trace.obi_omitted,
+            link_targets_present,
+            counters: Arc::clone(&self.counters),
+        })
+    }
+}
+
+/// Explicación completa de una instantánea (BEG-064), sin tocar
+/// el almacén: el resultado es idéntico al de `TraceStore::explain`
+/// sobre los mismos datos. Cuenta su llamada y los pares
+/// examinados en los contadores compartidos de la instantánea.
+pub fn explain_snapshot(
+    snap: &TraceSnapshot,
+    domain: Option<&DomainLinkView>,
+) -> Explanation {
+    snap.counters.explain_calls.fetch_add(1, Ordering::Relaxed);
+    let mut pairs_examined: u64 = 0;
+    let spans = &snap.spans;
+    // El índice por ID se reconstruye sobre la copia: la ingesta
+    // ya deduplicó por tramo, así que no hay colisión posible.
+    let by_id: HashMap<String, usize> = spans
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.span_id.clone(), idx))
+        .collect();
+    let by_id = &by_id;
 
         // Hijos directos por span e intervalos de la envolvente.
         let mut children: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1516,6 +1813,7 @@ impl TraceStore {
         let mut overlap_intervals: Vec<Interval> = Vec::new();
         for i in 0..spans.len() {
             for j in (i + 1)..spans.len() {
+                pairs_examined += 1;
                 if is_ancestor(by_id, spans, &spans[i].span_id, j)
                     || is_ancestor(by_id, spans, &spans[j].span_id, i)
                 {
@@ -1611,15 +1909,13 @@ impl TraceStore {
             ));
         }
 
-        // Enlaces explícitos y su presencia real (solo por IDs).
+        // Enlaces explícitos y su presencia real (solo por IDs),
+        // ya resuelta en la instantánea (BEG-064).
         let mut links: Vec<LinkView> = Vec::new();
+        let mut link_iter = snap.link_targets_present.iter();
         for span in spans {
             for link in &span.links {
-                let present = self
-                    .traces
-                    .get(&link.trace_id)
-                    .map(|t| t.span_index.contains_key(&link.span_id))
-                    .unwrap_or(false);
+                let present = link_iter.next().copied().unwrap_or(false);
                 links.push(LinkView {
                     from_span_id: span.span_id.clone(),
                     to_trace_id: link.trace_id.clone(),
@@ -1636,43 +1932,34 @@ impl TraceStore {
             ))
         });
 
-        let mut duplicates: Vec<(String, u64)> = trace
-            .duplicates
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
-        duplicates.sort();
+        let duplicates = snap.duplicates.clone();
 
         // Motivos de parcialidad: solo hechos declarados/ausencias
-        // comprobables por identidad. Nada se rellena.
-        let mut reasons: Vec<&'static str> = trace.hints.clone();
-        let push_reason = |reasons: &mut Vec<&'static str>, reason: &'static str| {
-            if !reasons.contains(&reason) {
-                reasons.push(reason);
-            }
-        };
+        // comprobables por identidad, con el vocabulario común
+        // al listado (BEG-064). Nada se rellena. Una referencia
+        // de padre inválida no cuenta como raíz.
         let missing_parent = spans.iter().any(|s| {
             s.parent_span_id
                 .as_ref()
                 .map(|p| !by_id.contains_key(p))
                 .unwrap_or(false)
         });
-        if missing_parent {
-            push_reason(&mut reasons, "missing_parent");
-        }
-        let roots = spans.iter().filter(|s| s.parent_span_id.is_none()).count();
-        if spans.is_empty() || roots == 0 {
-            push_reason(&mut reasons, "root_missing");
-        }
-        if roots > 1 {
-            push_reason(&mut reasons, "multiple_roots");
-        }
-        if links.iter().any(|l| !l.target_present) {
-            push_reason(&mut reasons, "link_target_missing");
-        }
+        let invalid_parent = spans.iter().any(|s| s.parent_invalid);
+        let roots = spans
+            .iter()
+            .filter(|s| s.parent_span_id.is_none() && !s.parent_invalid)
+            .count();
+        let mut reasons = base_partial_reasons(
+            &snap.hints,
+            missing_parent,
+            invalid_parent,
+            roots,
+            spans.is_empty(),
+            links.iter().any(|l| !l.target_present),
+        );
         let domain_link: Option<DomainLinkView> = match domain {
             Some(view) => Some(view.clone()),
-            None => trace
+            None => snap
                 .domain_link
                 .as_ref()
                 .map(|(instance, operation)| DomainLinkView {
@@ -1709,6 +1996,7 @@ impl TraceStore {
         let mut cross_intervals: Vec<Interval> = Vec::new();
         for obi_span in spans.iter().filter(|s| s.provenance == Provenance::Obi) {
             for sdk_span in spans.iter().filter(|s| s.provenance == Provenance::Sdk) {
+                pairs_examined += 1;
                 let start = obi_span.start_ns.max(sdk_span.start_ns);
                 let end = obi_span.end_ns.min(sdk_span.end_ns);
                 if end > start {
@@ -1721,8 +2009,8 @@ impl TraceStore {
             .map(|i| i.end - i.start)
             .sum();
 
-        Some(Explanation {
-            trace_id: trace_id.to_string(),
+        let explanation = Explanation {
+            trace_id: snap.trace_id.clone(),
             partial_reasons: reasons,
             envelope_ns,
             measured_union_ns,
@@ -1734,7 +2022,7 @@ impl TraceStore {
             overlaps,
             links,
             duplicates,
-            dropped: trace.dropped,
+            dropped: snap.dropped,
             domain_link,
             span_count: spans.len(),
             obi_count,
@@ -1742,29 +2030,90 @@ impl TraceStore {
             unknown_count,
             cross_provenance_overlap_ns,
             sum_span_durations_ns,
-            obi_out_of_scope_omitted: trace.obi_omitted,
-        })
+            obi_out_of_scope_omitted: snap.obi_omitted,
+        };
+        snap.counters
+            .pair_examinations
+            .fetch_add(pairs_examined, Ordering::Relaxed);
+        explanation
     }
 
-    /// Listado de trazas con el resolvedor de dominio de BEG-015.
-    pub fn render_list_json(
+/// Totales de una traza para el listado ordinario (BEG-064):
+/// todo precomputado en la ingesta salvo el tramo más largo, que
+/// se recalcula en el pase ligero de `longest_segment_light`
+/// (sin pares ni detalle completo). Sin el motivo de dominio:
+/// ese se aplica al renderizar, cuando el resolvedor ya respondió.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceSummary {
+    pub trace_id: String,
+    pub span_count: usize,
+    pub partial_reasons: Vec<&'static str>,
+    pub envelope_ns: u64,
+    /// Tramo más largo del pase ligero; si es un hueco, sus
+    /// listas `after`/`before` quedan vacías porque el resumen
+    /// solo declara su duración (como en `longest` histórico).
+    pub longest: Option<Segment>,
+    pub domain_link: Option<(InstanceId, OperationId)>,
+}
+
+impl TraceSummary {
+    /// Mismo formato que el resumen histórico del listado, con
+    /// el motivo de dominio aplicado sobre la vista ya resuelta.
+    pub fn to_json(&self, domain: Option<&DomainLinkView>) -> String {
+        let mut reasons = self.partial_reasons.clone();
+        if let Some(view) = domain {
+            if !view.resolved {
+                push_reason(&mut reasons, "domain_operation_unknown");
+            }
+        }
+        let reasons_json = reasons
+            .iter()
+            .map(|r| json_string(r))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"trace_id\":{},\"span_count\":{},\"partial\":{},\"partial_reasons\":[{}],\"envelope_ns\":{},\"longest\":{}}}",
+            json_string(&self.trace_id),
+            self.span_count,
+            !reasons.is_empty(),
+            reasons_json,
+            self.envelope_ns,
+            segment_longest_json(&self.longest),
+        )
+    }
+}
+
+/// Instantánea ligera del listado completo (BEG-064): los
+/// totales por traza copiados bajo el bloqueo; el JSON se
+/// renderiza fuera de él, resolviendo el dominio contra el
+/// correlador sin retener el almacén de trazas.
+#[derive(Clone, Debug)]
+pub struct ListSnapshot {
+    pub traces: Vec<TraceSummary>,
+    pub evicted_traces: u64,
+    pub dropped_total: DropCounters,
+    pub obi_summary: String,
+}
+
+impl ListSnapshot {
+    /// `GET /v1/traces` sobre la instantánea: cero llamadas al
+    /// explicador completo y cero pares examinados (BEG-064).
+    pub fn to_json(
         &self,
         resolve: &dyn Fn(&InstanceId, &OperationId) -> Option<String>,
     ) -> String {
         let mut parts: Vec<String> = Vec::new();
-        for trace_id in self.trace_ids() {
-            let view = self.domain_link(&trace_id).map(|(instance, operation)| {
-                let state = resolve(&instance, &operation);
+        for summary in &self.traces {
+            let view = summary.domain_link.as_ref().map(|(instance, operation)| {
+                let state = resolve(instance, operation);
                 DomainLinkView {
                     resolved: state.is_some(),
                     state,
-                    instance,
-                    operation,
+                    instance: instance.clone(),
+                    operation: operation.clone(),
                 }
             });
-            if let Some(explanation) = self.explain(&trace_id, view.as_ref()) {
-                parts.push(explanation.summary_json());
-            }
+            parts.push(summary.to_json(view.as_ref()));
         }
         format!(
             "{{\"traces\":[{}],\"trace_count\":{},\"evicted_traces\":{},\"dropped_total\":{},\"format\":\"otlp_json\",\"endpoint\":\"POST /v1/traces\",\"obi\":{}}}",
@@ -1772,8 +2121,74 @@ impl TraceStore {
             self.traces.len(),
             self.evicted_traces,
             self.dropped_total.to_json(),
-            self.obi_summary_json(),
+            self.obi_summary,
         )
+    }
+}
+
+impl TraceStore {
+    /// Instantánea ligera del listado (BEG-064): totales
+    /// precomputados por traza, en el orden de `trace_ids`. Bajo
+    /// el bloqueo solo se leen agregados ya mantenidos y el
+    /// intervalo más largo; nada de explicaciones completas.
+    pub fn list_snapshot(&self) -> ListSnapshot {
+        let traces: Vec<TraceSummary> = self
+            .trace_ids()
+            .iter()
+            .filter_map(|trace_id| {
+                self.traces
+                    .get(trace_id)
+                    .map(|trace| self.light_summary(trace_id, trace))
+            })
+            .collect();
+        ListSnapshot {
+            traces,
+            evicted_traces: self.evicted_traces,
+            dropped_total: self.dropped_total,
+            obi_summary: self.obi_summary_json(),
+        }
+    }
+
+    /// Resumen ligero de una traza (BEG-064) desde los totales
+    /// de la ingesta: envolvente y conteos ya mantenidos, los
+    /// motivos comunes con el detalle y el pase ligero del más
+    /// largo. La presencia de enlaces se comprueba por identidad
+    /// (una búsqueda por enlace), sin construir pares.
+    fn light_summary(&self, trace_id: &str, trace: &TraceData) -> TraceSummary {
+        let envelope_ns = match (trace.min_start_ns, trace.max_end_ns) {
+            (Some(start), Some(end)) => end.saturating_sub(start),
+            _ => 0,
+        };
+        let link_target_missing = trace.spans.iter().flat_map(|s| s.links.iter()).any(|link| {
+            !self
+                .traces
+                .get(&link.trace_id)
+                .map(|t| t.span_index.contains_key(&link.span_id))
+                .unwrap_or(false)
+        });
+        TraceSummary {
+            trace_id: trace_id.to_string(),
+            span_count: trace.spans.len(),
+            partial_reasons: base_partial_reasons(
+                &trace.hints,
+                !trace.dangling_parents.is_empty(),
+                trace.invalid_parent_count > 0,
+                trace.root_count,
+                trace.spans.is_empty(),
+                link_target_missing,
+            ),
+            envelope_ns,
+            longest: longest_segment_light(&trace.spans),
+            domain_link: trace.domain_link.clone(),
+        }
+    }
+
+    /// Listado de trazas con el resolvedor de dominio de BEG-015.
+    pub fn render_list_json(
+        &self,
+        resolve: &dyn Fn(&InstanceId, &OperationId) -> Option<String>,
+    ) -> String {
+        self.list_snapshot().to_json(resolve)
     }
 }
 
@@ -2419,5 +2834,382 @@ mod tests {
         let explanation = store.explain(TRACE_A, None).unwrap();
         assert_eq!(explanation.unknown_count, 1);
         assert!(!explanation.to_json().contains("ebpf-obi"));
+    }
+
+    // --- BEG-064: coste del listado con trazas largas ---
+
+    /// Traza de `n` tramos en total: raíz `0..n*10+10` y `n-1`
+    /// hijos disjuntos `k*10..k*10+5` (huecos entre hermanos; el
+    /// coste cuadrático de pares no depende de que haya solape
+    /// efectivo). `n` nunca pasa la cota por traza de 4096.
+    fn beg064_store(n: usize) -> TraceStore {
+        let root = "00000000000000a0";
+        let end = n as u64 * 10 + 10;
+        let mut spans = vec![span_json(TRACE_A, root, None, "root", 0, end, "")];
+        for k in 1..n {
+            // Desplazados para no colisionar con la raíz `...a0`.
+            let id = format!("{:016x}", 0x1000 + k);
+            spans.push(span_json(
+                TRACE_A,
+                &id,
+                Some(root),
+                "child",
+                k as u64 * 10,
+                k as u64 * 10 + 5,
+                "",
+            ));
+        }
+        let mut store = TraceStore::new();
+        store.ingest_json(payload(&spans, "svc").as_bytes()).unwrap();
+        store
+    }
+
+    /// Bytes de texto retenidos en el almacén (ids, nombres y
+    /// enlaces de los tramos conservados): estimación declarada
+    /// de la memoria retenida, sin contar la sobrecarga de cada
+    /// `String`/`Vec` (constante por tramo en ambas versiones).
+    fn beg064_retained_text_bytes(store: &TraceStore) -> usize {
+        store
+            .traces
+            .values()
+            .flat_map(|t| t.spans.iter())
+            .map(|s| {
+                s.trace_id.len()
+                    + s.span_id.len()
+                    + s.parent_span_id.as_deref().map_or(0, str::len)
+                    + s.name.len()
+                    + s.service.as_deref().map_or(0, str::len)
+                    + s.scope_name.as_deref().map_or(0, str::len)
+                    + s.kind.len()
+                    + s.links
+                        .iter()
+                        .map(|l| l.trace_id.len() + l.span_id.len())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
+    fn beg064_percentiles(mut samples_us: Vec<u128>) -> (u128, u128) {
+        samples_us.sort();
+        let at = |pct: usize| -> u128 {
+            let idx = (samples_us.len() * pct / 100).min(samples_us.len() - 1);
+            samples_us[idx]
+        };
+        (at(50), at(95))
+    }
+
+    /// Sonda BEG-064 (DoD): para 16, 256 y 4096 tramos mide el
+    /// listado (p50/p95 en microsegundos, este equipo), cuenta
+    /// llamadas al explicador completo y pares examinados durante
+    /// el listado, y registra bytes del detalle completo (lo que
+    /// el listado construía por elemento) y texto retenido.
+    /// Imprime con `eprintln!`: se lee con `--nocapture`; el
+    /// informe queda en `lab/064-costes-listado/informe.md`.
+    #[test]
+    fn beg064_sonda_coste_listado() {
+        for n in [16usize, 256, 4096] {
+            let store = beg064_store(n);
+            let retained = beg064_retained_text_bytes(&store);
+            // Calentamiento y control: bytes del detalle completo.
+            let detail_bytes = store.explain(TRACE_A, None).unwrap().to_json().len();
+            let explain0 = store.explain_call_count();
+            let pairs0 = store.pair_examination_count();
+            let list = store.render_list_json(&|_, _| None);
+            let explain_delta = store.explain_call_count() - explain0;
+            let pairs_delta = store.pair_examination_count() - pairs0;
+            let mut samples_us: Vec<u128> = Vec::new();
+            for _ in 0..7 {
+                let started = std::time::Instant::now();
+                let _ = store.render_list_json(&|_, _| None);
+                samples_us.push(started.elapsed().as_micros());
+            }
+            let (p50, p95) = beg064_percentiles(samples_us);
+            eprintln!(
+                "BEG064 sonda n={n} p50_us={p50} p95_us={p95} explain_calls_list={explain_delta} pairs_list={pairs_delta} detail_bytes={detail_bytes} list_bytes={} retained_text_bytes={retained} counters_now_explain={} counters_now_pairs={}",
+                list.len(),
+                store.explain_call_count(),
+                store.pair_examination_count()
+            );
+            assert_eq!(
+                store.explain_call_count() - explain0,
+                explain_delta * 8,
+                "cada listado repetido debe contar igual (n={n})"
+            );
+        }
+    }
+
+    /// AC#1 (BEG-064): el listado ordinario no construye la
+    /// explicación completa ni examina pares de tramos, ni con
+    /// una traza de 4096 tramos.
+    #[test]
+    fn beg064_listado_sin_explicador_ni_pares() {
+        let store = beg064_store(4096);
+        let explain0 = store.explain_call_count();
+        let pairs0 = store.pair_examination_count();
+        let list = store.render_list_json(&|_, _| None);
+        assert_eq!(
+            store.explain_call_count() - explain0,
+            0,
+            "el listado no debe llamar al explicador completo"
+        );
+        assert_eq!(
+            store.pair_examination_count() - pairs0,
+            0,
+            "el listado no debe examinar pares de tramos"
+        );
+        assert!(list.contains("\"span_count\":4096"), "list={list}");
+        assert!(
+            list.contains("\"envelope_ns\":40970"),
+            "list={list}"
+        );
+        assert!(list.contains("\"partial\":false"), "list={list}");
+    }
+
+    /// AC#2 (BEG-064): el detalle desde la instantánea acotada
+    /// es idéntico al directo sobre los mismos datos, y la
+    /// instantánea queda aislada de ingestas posteriores.
+    #[test]
+    fn beg064_detalle_desde_instantanea_identico_y_aislada() {
+        let mut store = beg064_store(16);
+        // Un enlace explícito colgante y un duplicado para
+        // ejercitar también esas rutas en la copia.
+        let link_extra = ",\"links\":[{\"traceId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"spanId\":\"00000000000000b1\"}]";
+        let body = payload(
+            &[span_json(TRACE_A, "00000000000000a9", Some("00000000000000a0"), "linked", 200, 210, link_extra)],
+            "svc",
+        );
+        store.ingest_json(body.as_bytes()).unwrap();
+        let body_dup = payload(
+            &[span_json(TRACE_A, "00000000000000a9", Some("00000000000000a0"), "linked", 200, 210, link_extra)],
+            "svc",
+        );
+        store.ingest_json(body_dup.as_bytes()).unwrap();
+
+        let direct = store.explain(TRACE_A, None).unwrap().to_json();
+        let snapshot = store.snapshot(TRACE_A).unwrap();
+        assert!(
+            snapshot.spans.len() <= MAX_SPANS_PER_TRACE,
+            "la instantánea respeta la cota por traza"
+        );
+        let from_snapshot = explain_snapshot(&snapshot, None).to_json();
+        assert_eq!(from_snapshot, direct, "instantánea y directo deben coincidir");
+
+        // Ingesta posterior: la instantánea no se mueve; el
+        // almacén sí (span_count distinto en el detalle fresco).
+        let body_more = payload(
+            &[span_json(TRACE_A, "00000000000000a8", Some("00000000000000a0"), "later", 300, 310, "")],
+            "svc",
+        );
+        store.ingest_json(body_more.as_bytes()).unwrap();
+        assert_eq!(explain_snapshot(&snapshot, None).to_json(), direct);
+        let fresh = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(fresh.span_count, snapshot.spans.len() + 1);
+    }
+
+    /// AC#3 (BEG-064): los huecos se distinguen — padre válido
+    /// ausente, referencia de padre inválida y traza truncada por
+    /// cota tienen motivos distintos, y la referencia inválida
+    /// no cuenta como raíz ni expone su valor en crudo.
+    #[test]
+    fn beg064_padre_invalido_distinto_de_ausente_y_de_truncada() {
+        let mut store = TraceStore::new();
+        // Padre válido pero ausente.
+        let body_absent = payload(
+            &[span_json(TRACE_A, "00000000000000a1", Some("0000000000000bad"), "huerfano", 0, 10, "")],
+            "svc",
+        );
+        store.ingest_json(body_absent.as_bytes()).unwrap();
+        // Referencias inválidas: todo ceros, texto no hexadecimal
+        // y valor no cadena. Tres trazas distintas.
+        let trace_zero = "11111111111111111111111111111111";
+        let trace_text = "22222222222222222222222222222222";
+        let trace_num = "33333333333333333333333333333333";
+        let body_zero = payload(
+            &[span_json(trace_zero, "00000000000000a1", Some("0000000000000000"), "cero", 0, 10, "")],
+            "svc",
+        );
+        store.ingest_json(body_zero.as_bytes()).unwrap();
+        let body_text = payload(
+            &[span_json(trace_text, "00000000000000a1", Some("no-es-hex!!"), "texto", 0, 10, "")],
+            "svc",
+        );
+        store.ingest_json(body_text.as_bytes()).unwrap();
+        let raw_num = format!(
+            "{{\"traceId\":\"{trace_num}\",\"spanId\":\"00000000000000a1\",\"parentSpanId\":123,\"name\":\"num\",\"kind\":2,\"startTimeUnixNano\":\"0\",\"endTimeUnixNano\":\"10\"}}"
+        );
+        store
+            .ingest_json(payload(&[raw_num], "svc").as_bytes())
+            .unwrap();
+        // Padre vacío: sin padre, como hasta ahora (raíz limpia).
+        let trace_empty = "44444444444444444444444444444444";
+        let body_empty = payload(
+            &[span_json(trace_empty, "00000000000000a1", Some(""), "vacio", 0, 10, "")],
+            "svc",
+        );
+        store.ingest_json(body_empty.as_bytes()).unwrap();
+
+        let absent = store.explain(TRACE_A, None).unwrap();
+        assert!(absent.partial_reasons.contains(&"missing_parent"), "{absent:?}");
+        assert!(
+            !absent.partial_reasons.contains(&"invalid_parent_reference"),
+            "{absent:?}"
+        );
+
+        for trace in [trace_zero, trace_text, trace_num] {
+            let explanation = store.explain(trace, None).unwrap();
+            assert!(
+                explanation
+                    .partial_reasons
+                    .contains(&"invalid_parent_reference"),
+                "{trace}: {explanation:?}"
+            );
+            assert!(
+                !explanation.partial_reasons.contains(&"missing_parent"),
+                "{trace}: {explanation:?}"
+            );
+            // Sin ninguna raíz válida: la inválida no se disfraza.
+            assert!(
+                explanation.partial_reasons.contains(&"root_missing"),
+                "{trace}: {explanation:?}"
+            );
+            assert!(
+                !explanation
+                    .partial_reasons
+                    .contains(&"multiple_roots"),
+                "{trace}: {explanation:?}"
+            );
+            let json = explanation.to_json();
+            assert!(json.contains("\"parent_span_id\":null"), "json={json}");
+            assert!(!json.contains("no-es-hex"), "json={json}");
+        }
+
+        let empty = store.explain(trace_empty, None).unwrap();
+        assert!(!empty.is_partial(), "{empty:?}");
+
+        // El listado ligero declara lo mismo, sin explicador.
+        let explain0 = store.explain_call_count();
+        let list = store.render_list_json(&|_, _| None);
+        assert_eq!(store.explain_call_count(), explain0);
+        assert!(
+            list.contains("\"invalid_parent_reference\""),
+            "list={list}"
+        );
+        assert!(list.contains("\"missing_parent\""), "list={list}");
+
+        // Truncada por cota: motivo propio, distinto de ambos.
+        let mut full = beg064_store(4096);
+        let overflow = payload(
+            &[span_json(TRACE_A, "0000000000000fff", Some("00000000000000a0"), "extra", 50000, 50010, "")],
+            "svc",
+        );
+        let report = full.ingest_json(overflow.as_bytes()).unwrap();
+        assert_eq!(report.dropped_spans, 1);
+        let explanation = full.explain(TRACE_A, None).unwrap();
+        assert_eq!(
+            explanation.partial_reasons,
+            vec!["spans_overflow_dropped"],
+            "{explanation:?}"
+        );
+    }
+
+    /// El resumen ligero del listado coincide con el resumen del
+    /// detalle (mismo formato histórico) en trazas de control:
+    /// hueco más largo, padre ausente, enlace colgante y enlace
+    /// de dominio resuelto o sin resolver.
+    #[test]
+    fn beg064_resumen_ligero_iguala_al_del_detalle() {
+        let mut store = TraceStore::new();
+        // Hueco más largo entre dos raíces (como BEG-029).
+        let body_gap = payload(
+            &[
+                span_json(TRACE_A, "00000000000000a1", None, "uno", 0, 10, ""),
+                span_json(TRACE_A, "00000000000000a2", None, "dos", 90, 100, ""),
+            ],
+            "svc",
+        );
+        store.ingest_json(body_gap.as_bytes()).unwrap();
+        // Padre ausente + enlace colgante en otra traza.
+        let link_extra = ",\"links\":[{\"traceId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"spanId\":\"00000000000000b1\"}]";
+        let body_orphan = payload(
+            &[span_json(TRACE_B, "00000000000000b2", Some("0000000000000bad"), "huerfano", 0, 10, link_extra)],
+            "svc",
+        );
+        store.ingest_json(body_orphan.as_bytes()).unwrap();
+        // Enlace de dominio declarado (BEG-015) en una tercera.
+        let trace_c = "cccccccccccccccccccccccccccccccc";
+        let domain_extra = ",\"attributes\":[{\"key\":\"begira.instance\",\"value\":{\"stringValue\":\"ext-1\"}},{\"key\":\"begira.operation\",\"value\":{\"stringValue\":\"op-1\"}}]";
+        let body_domain = payload(
+            &[span_json(trace_c, "00000000000000c1", None, "con-dominio", 0, 10, domain_extra)],
+            "svc",
+        );
+        store.ingest_json(body_domain.as_bytes()).unwrap();
+
+        for (trace, view) in [
+            (TRACE_A, None),
+            (TRACE_B, None),
+            (
+                trace_c,
+                Some(DomainLinkView {
+                    instance: InstanceId::new("ext-1").unwrap(),
+                    operation: OperationId::new("op-1").unwrap(),
+                    resolved: true,
+                    state: Some("pending".to_string()),
+                }),
+            ),
+        ] {
+            let summary = store.explain(trace, view.as_ref()).unwrap().summary_json();
+            let list = store.render_list_json(&|instance, operation| {
+                if instance.as_str() == "ext-1" && operation.as_str() == "op-1" {
+                    Some("pending".to_string())
+                } else {
+                    None
+                }
+            });
+            assert!(list.contains(&summary), "list={list} summary={summary}");
+        }
+        // Sin resolver: el motivo de dominio aparece en ambos.
+        let unresolved = DomainLinkView {
+            instance: InstanceId::new("ext-1").unwrap(),
+            operation: OperationId::new("op-1").unwrap(),
+            resolved: false,
+            state: None,
+        };
+        let summary = store.explain(trace_c, Some(&unresolved)).unwrap().summary_json();
+        let list = store.render_list_json(&|_, _| None);
+        assert!(list.contains(&summary), "list={list} summary={summary}");
+        assert!(
+            summary.contains("\"domain_operation_unknown\""),
+            "summary={summary}"
+        );
+    }
+
+    /// DoD con lectura concurrente (BEG-064): listar mientras
+    /// otro hilo ingiere no bloquea al escritor más allá de la
+    /// instantánea y nunca invoca el explicador completo.
+    #[test]
+    fn beg064_listado_concurrente_con_ingesta() {
+        use std::sync::{Arc, Mutex};
+        let store = Arc::new(Mutex::new(beg064_store(256)));
+        let writer = Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            for i in 0..50u32 {
+                let trace = format!("{:032x}", 0xeee0u32 + i);
+                let body = payload(
+                    &[span_json(&trace, "00000000000000a0", None, "root", 0, 10, "")],
+                    "svc",
+                );
+                writer.lock().unwrap().ingest_json(body.as_bytes()).unwrap();
+            }
+        });
+        for _ in 0..20 {
+            let guard = store.lock().unwrap();
+            let explain0 = guard.explain_call_count();
+            let pairs0 = guard.pair_examination_count();
+            let list = guard.render_list_json(&|_, _| None);
+            assert_eq!(guard.explain_call_count(), explain0);
+            assert_eq!(guard.pair_examination_count(), pairs0);
+            assert!(list.contains("\"trace_count\":"), "list={list}");
+        }
+        handle.join().unwrap();
     }
 }

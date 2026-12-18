@@ -170,7 +170,7 @@ use crate::findings::{
 };
 use crate::guide::{percent_decode, Guide, ScreenFreshness};
 use crate::notice::{EventKind, NoticeConfig, NoticeEvent, NoticeStore};
-use crate::otlp::{DomainLinkView, TraceStore, MAX_BODY_BYTES};
+use crate::otlp::{explain_snapshot, DomainLinkView, TraceStore, MAX_BODY_BYTES};
 use crate::protocol::{
     content_length, parse_cols_rows, parse_id_param, parse_request_head, parse_since,
     parse_timeout_ms, query_value, render_http_response, render_http_response_typed,
@@ -1363,11 +1363,16 @@ impl Inner {
         })
     }
 
-    /// `GET /v1/traces` (BEG-029): resúmenes por traza.
+    /// `GET /v1/traces` (BEG-029): resúmenes por traza. La
+    /// instantánea ligera de totales se copia bajo el bloqueo
+    /// del almacén (BEG-064) y el JSON se renderiza fuera de él,
+    /// resolviendo el dominio contra el correlador sin retener
+    /// el almacén: listar ya no construye explicaciones completas
+    /// ni examina pares de tramos.
     fn otlp_list(&self) -> (u16, &'static str, String) {
-        let traces = self.traces.lock().unwrap();
+        let snapshot = self.traces.lock().unwrap().list_snapshot();
         let correlation = self.correlation.lock().unwrap();
-        let body = traces.render_list_json(&|instance, operation| {
+        let body = snapshot.to_json(&|instance, operation| {
             correlation
                 .operation(instance, operation)
                 .map(|view| view.state.as_str().to_string())
@@ -1389,8 +1394,12 @@ impl Inner {
         }
         let trace_id = raw.to_ascii_lowercase();
         let view = self.domain_view_for(&trace_id);
-        match self.traces.lock().unwrap().explain(&trace_id, view.as_ref()) {
-            Some(explanation) => (200, "OK", explanation.to_json()),
+        // La explicación corre sobre la instantánea acotada, ya
+        // fuera del bloqueo del almacén (BEG-064): el resultado
+        // es el mismo y los escritores no esperan al detalle.
+        let snapshot = self.traces.lock().unwrap().snapshot(&trace_id);
+        match snapshot {
+            Some(snapshot) => (200, "OK", explain_snapshot(&snapshot, view.as_ref()).to_json()),
             None => (
                 404,
                 "Not Found",

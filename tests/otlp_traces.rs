@@ -455,6 +455,63 @@ fn otlp_matrix_queue_concurrency_orphan_duplicate_and_sanitization() {
 }
 
 #[test]
+fn otlp_invalid_parent_reference_is_partial_coverage() {
+    // BEG-064 AC#3 por HTTP: una referencia de padre presente
+    // pero mal formada es cobertura incompleta declarada
+    // (`invalid_parent_reference`), distinta del padre válido
+    // ausente (`missing_parent`), y no cuenta como raíz.
+    let socket = test_socket("invalid-parent");
+    let mut serve = spawn_serve(&socket);
+    wait_socket(&socket);
+    let trace = "55555555555555555555555555555555";
+    let body = payload(
+        &[span_json(trace, "00000000000000a1", Some("no-es-hex!!"), "raro", 0, 10, "")],
+        "svc-invalida",
+    );
+    let (status, body) = http_post_raw(&socket, "/v1/traces", "", &body);
+    assert_eq!(status, 200, "body={body}");
+    assert!(!body.contains("no-es-hex"), "body={body}");
+
+    let (status, explain) = http(
+        &socket,
+        "GET",
+        &format!("/v1/traces/explain?trace_id={trace}"),
+    );
+    assert_eq!(status, 200, "body={explain}");
+    assert!(explain.contains("\"partial\":true"), "body={explain}");
+    assert!(
+        explain.contains("\"invalid_parent_reference\""),
+        "body={explain}"
+    );
+    assert!(
+        explain.contains("\"root_missing\""),
+        "body={explain}"
+    );
+    assert!(
+        !explain.contains("\"missing_parent\""),
+        "body={explain}"
+    );
+    assert!(
+        explain.contains("\"parent_span_id\":null"),
+        "body={explain}"
+    );
+    assert!(!explain.contains("no-es-hex"), "body={explain}");
+
+    let (status, list) = http(&socket, "GET", "/v1/traces");
+    assert_eq!(status, 200, "body={list}");
+    assert!(
+        list.contains("\"invalid_parent_reference\""),
+        "body={list}"
+    );
+    assert!(!list.contains("no-es-hex"), "body={list}");
+
+    let (_, body) = http(&socket, "DELETE", "/revoke");
+    assert_eq!(body, "{\"state\":\"revoked\"}");
+    let _ = serve.wait();
+    assert!(!socket.exists());
+}
+
+#[test]
 fn otlp_producer_rejects_missing_socket() {
     let out = Command::new(bin())
         .arg("otlp-producer")
