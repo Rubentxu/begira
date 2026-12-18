@@ -40,6 +40,16 @@
 //! (`gap_declared`) en vez de inventar estado. Para `/wait` la
 //! reanudación es re-preguntar: el supervisor conserva el resultado.
 //!
+//! Una escritura fallida, una salida del transporte con error o
+//! una respuesta vacía o inválida se clasifican como interrupción
+//! (`Interrupted`): `query` no devuelve un estado HTTP inventado
+//! y la presentación declara `connection_lost` ofreciendo el
+//! cursor conocido (o re-preguntar), sin afirmar hueco ni
+//! no-hueco. Una respuesta HTTP válida, en cambio, es un
+//! resultado aunque el comando del transporte termine con código
+//! distinto de cero (BEG-050): el fin de comando no es el fallo
+//! de conexión.
+//!
 //! La persona distingue los transportes en la presentación: el
 //! proxy etiqueta cada respuesta con `X-Begira-Transport:
 //! direct|relayed` y `begira remote query` imprime
@@ -802,14 +812,35 @@ fn build_remote_request(target: &str, recipient: &str, token: &str, host_for_hea
     .into_bytes()
 }
 
-fn parse_remote_response(raw: &[u8]) -> RemoteResponse {
+/// Interrupción del transporte: escritura fallida, salida del
+/// transporte con error o respuesta vacía/inválida. Nunca es un
+/// resultado: quien llama la presenta como pérdida de conexión
+/// (`connection_lost`, con el cursor conocido si lo hay) en vez de
+/// afirmar un estado HTTP que no llegó (BEG-050).
+fn interruption(detail: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        format!("conexión interrumpida: {detail}"),
+    )
+}
+
+/// Parsea una respuesta del proxy solo si es HTTP de verdad:
+/// línea de estado `HTTP/...` con código 100..=599. Una salida
+/// vacía o sin cabecera devuelve `None` (interrupción), nunca un
+/// estado inventado como el antiguo `status: 0`.
+fn parse_remote_response(raw: &[u8]) -> Option<RemoteResponse> {
+    if raw.is_empty() {
+        return None;
+    }
     let text = String::from_utf8_lossy(raw).to_string();
-    let status: u16 = text
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let status_line = text.lines().next()?;
+    if !status_line.starts_with("HTTP/") {
+        return None;
+    }
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if !(100..=599).contains(&status) {
+        return None;
+    }
     let (headers_part, body) = match text.find("\r\n\r\n") {
         Some(idx) => (&text[..idx], text[idx + 4..].to_string()),
         None => match text.find("\n\n") {
@@ -827,11 +858,26 @@ fn parse_remote_response(raw: &[u8]) -> RemoteResponse {
         }
         None
     };
-    RemoteResponse {
+    Some(RemoteResponse {
         status,
         body,
         transport_label: get("x-begira-transport"),
         instance: get("x-begira-instance"),
+    })
+}
+
+/// Clasifica lo leído del transporte: una respuesta HTTP válida es
+/// un resultado aunque el comando del transporte haya terminado
+/// con error (fin de comando distinto de cero no es fallo de
+/// conexión, AC3); sin respuesta válida hay interrupción, salga
+/// el transporte bien o mal (AC1/AC2).
+fn transport_response(raw: &[u8], transport_succeeded: bool) -> std::io::Result<RemoteResponse> {
+    match parse_remote_response(raw) {
+        Some(resp) => Ok(resp),
+        None if transport_succeeded => Err(interruption("respuesta vacía o inválida")),
+        None => Err(interruption(
+            "el transporte terminó con error y sin respuesta válida",
+        )),
     }
 }
 
@@ -855,7 +901,7 @@ pub fn query(
             stream.write_all(&build_remote_request(target, recipient, token, &host_header))?;
             let mut raw = Vec::new();
             stream.read_to_end(&mut raw)?;
-            Ok(parse_remote_response(&raw))
+            transport_response(&raw, true)
         }
         Endpoint::Ssh {
             host,
@@ -874,12 +920,19 @@ pub fn query(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit());
             let mut child = cmd.spawn()?;
-            {
-                let mut stdin = child.stdin.take().expect("stdin piped");
-                let _ = stdin.write_all(&build_remote_request(target, recipient, token, host));
+            // Una escritura fallida es interrupción declarada, no
+            // un resultado vacío que el otro extremo confirma tras
+            // quedarse sin petición.
+            let request = build_remote_request(target, recipient, token, host);
+            let mut stdin = child.stdin.take().expect("stdin piped");
+            if let Err(e) = stdin.write_all(&request) {
+                drop(stdin);
+                let _ = child.wait();
+                return Err(interruption(&format!("escritura fallida ({e})")));
             }
+            drop(stdin);
             let output = child.wait_with_output()?;
-            Ok(parse_remote_response(&output.stdout))
+            transport_response(&output.stdout, output.status.success())
         }
     }
 }
@@ -1103,6 +1156,103 @@ mod tests {
         assert!(!p.contains("gap"), "{p}");
         let p = connection_lost_presentation(Transport::Direct, "ana", None);
         assert!(p.contains("\"resume\":\"requery_state\""), "{p}");
+    }
+
+    /// Doble de transporte directo (loopback real): acepta la
+    /// petición, la lee y cierra sin responder nada. Una respuesta
+    /// vacía es interrupción, no un resultado: `query` debe dar
+    /// error y la presentación de pérdida debe ofrecer el cursor
+    /// conocido sin inventar instancia ni resultado.
+    #[test]
+    fn empty_direct_response_is_interruption_and_keeps_cursor() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            // Cierra sin escribir respuesta alguna.
+        });
+        let endpoint = Endpoint::Url {
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        let result = query(&endpoint, "ana", &"0".repeat(32), "/events?since=4");
+        server.join().unwrap();
+        let err = result.expect_err("respuesta vacía debe ser interrupción, no resultado");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err:?}");
+        let p = connection_lost_presentation(Transport::Direct, "ana", Some(4));
+        assert!(p.contains("\"error\":\"connection_lost\""), "{p}");
+        assert!(p.contains("\"resume\":\"cursor\""), "{p}");
+        assert!(p.contains("\"cursor\":4"), "{p}");
+        assert!(p.contains("\"instance\":null"), "{p}");
+        assert!(!p.contains("\"result\""), "{p}");
+    }
+
+    /// Doble de transporte retransmitido: un falso `ssh` en una
+    /// carpeta al principio del PATH con salidas controladas por
+    /// entorno. Sin respuesta (salga bien o con error) o con salida
+    /// no-HTTP hay interrupción; una respuesta HTTP válida con
+    /// salida del comando distinta de cero se sigue diferenciando
+    /// del error de transporte (AC3 de BEG-050).
+    #[test]
+    fn ssh_double_empty_or_failed_is_interruption_valid_nonzero_exit_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("begira-ssh-double-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = "#!/bin/sh\n\
+            case \"$FAKE_BEGIRA_SSH_MODE\" in\n\
+            empty0) exit 0 ;;\n\
+            empty255) exit 255 ;;\n\
+            garbage) printf 'sin cabecera http'; exit 0 ;;\n\
+            valid403) printf 'HTTP/1.1 403 Forbidden\\r\\nX-Begira-Transport: relayed\\r\\n\\r\\n{\"error\":\"invite_revoked\",\"access\":\"read_only\"}'; exit 1 ;;\n\
+            valid200) printf 'HTTP/1.1 200 OK\\r\\nX-Begira-Transport: relayed\\r\\nX-Begira-Instance: inst-doble\\r\\n\\r\\n{\"state\":\"running\"}'; exit 0 ;;\n\
+            esac\n";
+        let ssh_path = dir.join("ssh");
+        std::fs::write(&ssh_path, script).unwrap();
+        std::fs::set_permissions(&ssh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut new_path = dir.as_os_str().to_os_string();
+        new_path.push(":");
+        new_path.push(&old_path);
+        std::env::set_var("PATH", &new_path);
+        let endpoint = Endpoint::Ssh {
+            host: "doble".to_string(),
+            remote_socket: "/tmp/doble.sock".to_string(),
+            options: Vec::new(),
+        };
+        let mut outcomes = Vec::new();
+        for mode in ["empty0", "empty255", "garbage", "valid403", "valid200"] {
+            std::env::set_var("FAKE_BEGIRA_SSH_MODE", mode);
+            let r = query(&endpoint, "ana", &"0".repeat(32), "/status");
+            outcomes.push((mode, r));
+        }
+        std::env::set_var("PATH", &old_path);
+        std::env::remove_var("FAKE_BEGIRA_SSH_MODE");
+        let _ = std::fs::remove_dir_all(&dir);
+        let by_mode: std::collections::HashMap<_, _> = outcomes.into_iter().collect();
+        for mode in ["empty0", "empty255", "garbage"] {
+            let err = by_mode[mode]
+                .as_ref()
+                .expect_err("sin respuesta válida debe ser interrupción");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted,
+                "{mode}: {err:?}"
+            );
+        }
+        // AC3: respuesta válida aunque el comando termine != 0.
+        let resp = by_mode["valid403"].as_ref().unwrap();
+        assert_eq!(resp.status, 403);
+        assert!(resp.body.contains("invite_revoked"), "{}", resp.body);
+        let p = presentation(Transport::Relayed, "ana", resp);
+        assert!(p.contains("\"error\":\"invite_revoked\""), "{p}");
+        assert!(p.contains("\"resume\":\"none\""), "{p}");
+        let resp = by_mode["valid200"].as_ref().unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.contains("running"), "{}", resp.body);
     }
 
     #[test]
