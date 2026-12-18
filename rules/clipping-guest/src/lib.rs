@@ -13,6 +13,24 @@
 //! `X\t<kind>\t<motivo>` si el lote es inválido (declarado, sin
 //! veredicto). Sin imports, sin WASI: nada se supone compatible
 //! entre targets; cada motor ejecuta su propia compilación.
+//!
+//! PROPIEDAD Y DURACIÓN DE LOS BÚFERES DEL ABI (BEG-102; detalle en
+//! `clipping::AbiBuffers`): el invitado es dueño de UN búfer de
+//! entrada y UN búfer de salida por instancia, reutilizados en cada
+//! llamada — nunca se filtran con `mem::forget`. Secuencia por
+//! llamada: el anfitrión llama `clip_alloc(size)` (el invitado
+//! reserva/reutiliza la entrada y devuelve su puntero), escribe
+//! exactamente `size` bytes, llama `clip_analyze(ptr, len)` (el
+//! invitado lee la entrada y deja el resultado en la salida
+//! reutilizable) y copia la salida desde el `ptr|len<<32` devuelto
+//! ANTES de la siguiente llamada (la siguiente evaluación
+//! sobrescribe la salida). Ambos búferes conservan la capacidad del
+//! máximo visto (marca de agua acotada por
+//! `clipping::ABI_MAX_INPUT_BYTES`/`ABI_MAX_OUTPUT_BYTES`) y viven
+//! lo que la instancia: al destruirse, el anfitrión libera toda la
+//! memoria lineal. Así, un Worker de larga vida comprueba escenas
+//! repetidamente en la misma instancia con las páginas reservadas
+//! estables tras calentar con el caso máximo (AC2).
 
 #[path = "../../../src/clipping.rs"]
 pub mod clipping;
@@ -38,12 +56,26 @@ fn pack(ptr: *mut u8, len: usize) -> i64 {
     ((len as i64) << 32) | (ptr as i64 & 0xFFFF_FFFF)
 }
 
+/// Búferes del ABI de ESTA instancia (BEG-102): entrada y salida
+/// reutilizables, creados perezosamente en la primera llamada.
+/// Nunca se liberan por llamada ni se olvidan: la capacidad queda
+/// retenida en la marca de agua y la memoria se devuelve solo al
+/// destruir la instancia.
 #[cfg(target_arch = "wasm32")]
-fn leak(bytes: Vec<u8>) -> i64 {
-    let len = bytes.len();
-    let ptr = bytes.as_ptr() as *mut u8;
-    std::mem::forget(bytes);
-    pack(ptr, len)
+static mut ABI_BUFFERS: Option<clipping::AbiBuffers> = None;
+
+#[cfg(target_arch = "wasm32")]
+fn with_buffers<R>(f: impl FnOnce(&mut clipping::AbiBuffers) -> R) -> R {
+    unsafe {
+        let slot = &mut *std::ptr::addr_of_mut!(ABI_BUFFERS);
+        match slot {
+            Some(buffers) => f(buffers),
+            None => {
+                *slot = Some(clipping::AbiBuffers::new());
+                f(slot.as_mut().expect("búferes recién creados"))
+            }
+        }
+    }
 }
 
 /// Handshake: el host exige esta versión antes de entregar un lote.
@@ -53,23 +85,33 @@ pub extern "C" fn clip_contract_version() -> i32 {
     clipping::CONTRACT_VERSION
 }
 
-/// Reserva el buffer donde el host escribirá el lote.
+/// Reserva (o reutiliza) el buffer donde el host escribirá el
+/// lote. El búfer es del invitado y se reutiliza en la siguiente
+/// llamada (BEG-102): el host escribe `size` bytes y no libera nada.
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
 pub extern "C" fn clip_alloc(size: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(size);
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr
+    with_buffers(|buffers| buffers.alloc_input(size))
 }
 
-/// Evalúa el lote en memoria y devuelve el resumen empaquetado.
+/// Evalúa el lote en memoria y devuelve el resumen empaquetado en
+/// el búfer de salida reutilizable del invitado. El host debe
+/// copiar la salida antes de la siguiente llamada (BEG-102).
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
 pub extern "C" fn clip_analyze(ptr: *mut u8, len: usize) -> i64 {
-    let input = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let text = String::from_utf8_lossy(input);
-    leak(evaluate_text(&text).into_bytes())
+    // El resultado se materializa como `String` propia antes de
+    // tocar los búferes: la rebanada de entrada (prestado del búfer
+    // reutilizable) no sobrevive a la copia a la salida.
+    let result = {
+        let input = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let text = String::from_utf8_lossy(input);
+        evaluate_text(&text)
+    };
+    with_buffers(|buffers| {
+        buffers.set_output(result.as_bytes());
+        pack(buffers.output().as_ptr() as *mut u8, buffers.output().len())
+    })
 }
 
 #[cfg(test)]

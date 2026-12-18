@@ -82,6 +82,11 @@ impl Guest {
             .expect("leer respuesta");
         String::from_utf8(buf).expect("respuesta UTF-8")
     }
+
+    /// Páginas reservadas (memoria lineal) de esta instancia.
+    fn pages(&self) -> u64 {
+        self.memory.size(&self.store)
+    }
 }
 
 fn native_tsv(wire: &str) -> String {
@@ -142,4 +147,62 @@ fn wasm_engine_declares_invalid_batches_like_native() {
         clipping::evaluate_wire(&bad.wire).expect_err("inválido").kind(),
         "invalid_batch"
     );
+}
+
+/// BEG-102 (AC2/DoD): en UNA instancia reutilizada, tras calentar
+/// con el caso máximo (`escala_max_exacta`), 32 repeticiones
+/// adicionales mantienen las páginas reservadas estables dentro
+/// del límite documentado (`ABI_PAGE_LIMIT_AFTER_WARMUP`) y cada
+/// resultado sigue siendo el esperado (sin resultados rancios del
+/// búfer de salida reutilizado). Antes del arreglo, cada llamada
+/// filtraba entrada y salida y la serie crecía sin estabilizar.
+#[test]
+fn reused_instance_pages_stabilize_after_warming_with_max_case() {
+    let cases = clipping::collection_cases();
+    let max = clipping::find_case(&cases, "escala_max_exacta");
+    assert!(
+        max.wire.len() <= clipping::ABI_MAX_INPUT_BYTES,
+        "el caso máximo de calentamiento cabe en el presupuesto del ABI"
+    );
+    let mut guest = Guest::new();
+    assert_eq!(guest.run(&max.wire), max.expected, "calentamiento");
+    let warm_pages = guest.pages();
+    assert!(
+        warm_pages <= clipping::ABI_PAGE_LIMIT_AFTER_WARMUP,
+        "tras calentar: {warm_pages} páginas sobre el límite {}",
+        clipping::ABI_PAGE_LIMIT_AFTER_WARMUP
+    );
+    let mut series: Vec<u64> = Vec::with_capacity(32);
+    for _ in 0..32 {
+        assert_eq!(guest.run(&max.wire), max.expected, "repetición estable");
+        series.push(guest.pages());
+    }
+    assert!(
+        series.iter().all(|&p| p == warm_pages),
+        "las 32 repeticiones deben quedar en las {warm_pages} del calentamiento: {series:?}"
+    );
+}
+
+/// BEG-102 (AC3): control de mutación sobre el artefacto
+/// reconstruido, en la MISMA instancia reutilizada: mutar el ancho
+/// medido de `borde_exacto` (100000 → 100001) debe voltear el
+/// veredicto en el WASM igual que en nativo, y deshacer la mutación
+/// debe restaurar el resultado. Prueba que la reutilización de
+/// búferes no sirve resultados obsoletos.
+#[test]
+fn mutation_flips_verdict_on_rebuilt_artifact_same_instance() {
+    let cases = clipping::collection_cases();
+    let borde = clipping::find_case(&cases, "borde_exacto");
+    let mutated = borde
+        .wire
+        .replacen("\t100000\tpx\t1000\t100000\t", "\t100001\tpx\t1000\t100000\t", 1);
+    assert_ne!(mutated, borde.wire, "la mutación debe cambiar el cable");
+    assert!(native_tsv(&mutated).contains("recorte_confirmado"));
+
+    let mut guest = Guest::new();
+    assert_eq!(guest.run(&borde.wire), borde.expected, "original: sin recorte");
+    let out = guest.run(&mutated);
+    assert_eq!(out, native_tsv(&mutated), "mutado: nativo y WASM coinciden");
+    assert!(out.contains("recorte_confirmado"), "{out}");
+    assert_eq!(guest.run(&borde.wire), borde.expected, "deshacer: sin recorte otra vez");
 }
