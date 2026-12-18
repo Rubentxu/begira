@@ -134,7 +134,11 @@ pub const DECISION_SCHEMA: &str = "begira-decision-candidate";
 /// Version del esquema de candidato emitido aqui.
 pub const DECISION_SCHEMA_VERSION: u32 = 1;
 
-fn valid_id(value: &str) -> bool {
+/// Validez de identificador compartida (BEG-153): fuente
+/// única para decision/predict/reflex/system2, que antes
+/// mantenían copias byte-idénticas. `pub(crate)`, no forma
+/// parte del contrato público del módulo.
+pub(crate) fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_ID_LEN
         && value
@@ -142,7 +146,9 @@ fn valid_id(value: &str) -> bool {
             .all(|c| c >= ' ' && c != '\u{7f}' && c != '"' && c != '\\')
 }
 
-fn fnv1a(text: &str) -> u64 {
+/// FNV-1a compartido (BEG-153): fuente única para decision
+/// y system2, que antes mantenían copias byte-idénticas.
+pub(crate) fn fnv1a(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.as_bytes() {
         hash ^= u64::from(*byte);

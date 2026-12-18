@@ -119,8 +119,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::capsule::{Capsule, CapsuleItem};
 use crate::decision::{
-    evaluate, BatchOutcome, DecisionBatch, DecisionCandidate, DecisionCounters, DecisionProvider,
-    DecisionQuestion, EvaluationReport, ScriptedAnswer,
+    evaluate, fnv1a, valid_id, BatchOutcome, DecisionBatch, DecisionCandidate, DecisionCounters,
+    DecisionProvider, DecisionQuestion, EvaluationReport, ScriptedAnswer,
 };
 use crate::evidence::json_string;
 
@@ -145,22 +145,8 @@ pub const DOUBLE_PROVIDER_ID: &str = "system2-acp-double";
 /// Version del doble ACP de pruebas.
 pub const DOUBLE_PROVIDER_VERSION: u32 = 1;
 
-fn valid_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= crate::decision::MAX_ID_LEN
-        && value
-            .chars()
-            .all(|c| c >= ' ' && c != '\u{7f}' && c != '"' && c != '\\')
-}
-
-fn fnv1a(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+// `valid_id` y `fnv1a` viven en `crate::decision` (BEG-153,
+// fuente única; system2 ya tomaba de allí `MAX_ID_LEN`).
 
 /// Presupuesto acotado del escalado. Todo cero es invalido:
 /// un presupuesto nulo no es «sin escalado», es un error de

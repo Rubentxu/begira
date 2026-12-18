@@ -133,7 +133,10 @@ pub const MAX_HORIZON_STEPS: u32 = 100;
 /// Muestras de historia que se pasan como maximo al predictor.
 pub const MAX_HISTORY_FOR_PROVIDER: usize = 128;
 /// Longitud maxima de identificadores (serie, entidad).
-pub const MAX_ID_LEN: usize = 64;
+/// Reexportada de `crate::decision` (BEG-153): fuente única;
+/// la ruta pública `predict::MAX_ID_LEN` se conserva.
+#[allow(unused_imports)]
+pub use crate::decision::MAX_ID_LEN;
 
 /// Nombre propio del sobre de prediccion. Sin literal de
 /// tarea en el payload (contrato BEG-113).
@@ -141,17 +144,16 @@ pub const PREDICT_SCHEMA: &str = "begira-prediction";
 /// Version del esquema de prediccion emitido aqui.
 pub const PREDICT_SCHEMA_VERSION: u32 = 1;
 
-fn valid_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_ID_LEN
-        && value
-            .chars()
-            .all(|c| c >= ' ' && c != '\u{7f}' && c != '"' && c != '\\')
-}
+// `valid_id` vive en `crate::decision` (BEG-153, fuente única).
+use crate::decision::valid_id;
 
 fn fmt3(value: f64) -> String {
     format!("{value:.3}")
 }
+
+/// Cuantil normal 97,5 % para el intervalo al ~95 %: única
+/// fuente para EWMA/CUSUM y el doble JEPA (BEG-153).
+const Z_95: f64 = 1.959964;
 
 /// Serie medible: vocabulario cerrado sobre las medidas de
 /// presion (BEG-031) y latencia por etapas (BEG-125) que el
@@ -521,7 +523,7 @@ impl Predictor for EwmaCusumPredictor {
             };
         }
         let sigma_h = sigma * (request.horizon_steps as f64).sqrt();
-        let half = 1.959964 * sigma_h;
+        let half = Z_95 * sigma_h;
         ForecastDraft::Predicted(PredictionDraft {
             value: level,
             lower: level - half,
@@ -672,7 +674,7 @@ impl Predictor for JepaDoublePredictor {
         }
         let value = last + self.damping * mean_delta * request.horizon_steps as f64;
         let sigma_h = self.sigma_factor * sigma * (request.horizon_steps as f64).sqrt();
-        let half = 1.959964 * sigma_h;
+        let half = Z_95 * sigma_h;
         ForecastDraft::Predicted(PredictionDraft {
             value,
             lower: value - half,

@@ -348,29 +348,9 @@ pub fn write_wav(path: &std::path::Path, samples: &[i16]) -> Result<u64, &'stati
     Ok(buf.len() as u64)
 }
 
-/// Resultado acotado de un proceso hijo con deadline: mata
-/// al hijo si no sale a tiempo (mismo patrón que la sonda
-/// OCR de BEG-132 y el portal de `wayland.rs`).
-fn run_with_deadline(
-    mut child: std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::Output, &'static str> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().map_err(|_| "proceso_hijo_error"),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("proceso_hijo_timeout");
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return Err("proceso_hijo_error"),
-        }
-    }
-}
+// `run_with_deadline` vive en `crate::childproc` (BEG-153,
+// fuente única compartida con `perception`).
+use crate::childproc::run_with_deadline;
 
 /// Busca un binario en el `PATH` del proceso (sin lanzarlo):
 /// presencia declarada sin efectos. `None` = ausente.
