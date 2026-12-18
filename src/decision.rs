@@ -79,6 +79,21 @@
 //! entrega ya encolada. Por llamada hay como maximo una
 //! inferencia en curso y el lote clonado al trabajador
 //! esta acotado por `MAX_QUESTIONS_PER_BATCH`.
+//!
+//! Payload proyectado (BEG-141): `projected_payload`
+//! construye el sobre de salida para un proveedor externo
+//! desde el lote y una cápsula (BEG-124): por pregunta,
+//! junto al contexto opaco de hoy, viaja la proyección
+//! semántica mínima y relevante de ese item —categoría y
+//! estado cerrados y, en errores, descripción redactada—
+//! solo con la autorización específica de la sesión de la
+//! cápsula (`crate::capsule::SessionExpansionAuthorization`);
+//! sin ella solo viaja la referencia, y una cápsula de otra
+//! revisión que la esperada degrada igual. Es aditivo:
+//! `evaluate`, `evaluate_bounded` y el payload actual de
+//! `decision_compare` no cambian (el transporte que lo
+//! consuma es BEG-142); el nivel/base proyectados se
+//! conservan del item, nunca se verifican por proyectar.
 
 #![allow(dead_code)]
 
@@ -87,6 +102,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use crate::capsule::{Capsule, SemanticProjection, SessionExpansionAuthorization};
 use crate::evidence::json_string;
 use crate::ontology::{basis_registration, BasisKind, BasisRef, Classified, ObservationLevel};
 
@@ -747,6 +763,88 @@ where
         outcome,
         receipt_ms,
     ))
+}
+
+/// Payload de salida proyectado para un proveedor externo
+/// (BEG-141): el mismo sobre tipado que el payload actual,
+/// con la proyección semántica mínima de cada pregunta
+/// junto a su contexto opaco. La proyección se construye
+/// desde `capsule` solo para el item referenciado por cada
+/// pregunta y solo con `authorization` válida para la
+/// sesión de esa cápsula; sin autorización, con otra
+/// sesión, con otra revisión que la esperada por el lote o
+/// sin contexto, `projection` declara `expanded:false` con
+/// su motivo cerrado y solo viaja la referencia. No cambia
+/// a [`evaluate`] ni a [`evaluate_bounded`]: es la forma de
+/// salida hacia el transporte (BEG-142), no una vía nueva
+/// de evaluación. Sin texto libre del origen en ningún caso.
+pub fn projected_payload(
+    batch: &DecisionBatch,
+    capsule: &Capsule,
+    authorization: Option<&SessionExpansionAuthorization>,
+) -> String {
+    let revision_ok = capsule.revision == batch.expected_revision;
+    let questions: Vec<String> = batch
+        .questions
+        .iter()
+        .map(|question| {
+            let kind = match &question.ask.kind {
+                QuestionKind::Bool => "{\"kind\":\"bool\"}".to_string(),
+                QuestionKind::Choice { options } => {
+                    let opts: Vec<String> = options.iter().map(|o| json_string(o)).collect();
+                    format!("{{\"kind\":\"choice\",\"options\":[{}]}}", opts.join(","))
+                }
+                QuestionKind::Score { min, max } => {
+                    format!("{{\"kind\":\"score\",\"min\":{min},\"max\":{max}}}")
+                }
+                QuestionKind::Locate => "{\"kind\":\"locate\"}".to_string(),
+            };
+            let context = match &question.context {
+                None => "null".to_string(),
+                Some(c) => format!(
+                    "{{\"reference\":{},\"level\":{},\"basis\":{}}}",
+                    json_string(&c.reference),
+                    json_string(c.level.as_str()),
+                    json_string(&c.basis.render())
+                ),
+            };
+            let projection = match (&question.context, revision_ok) {
+                (None, _) => {
+                    "{\"expanded\":false,\"expand_denied_reason\":\"sin_contexto\"}".to_string()
+                }
+                (Some(context), false) => SemanticProjection::opaque_only(
+                    context.reference.clone(),
+                    Some(context.level),
+                    context.basis.clone(),
+                    "revision_no_coincide",
+                )
+                .to_json(),
+                (Some(context), true) => capsule
+                    .project_semantics(
+                        &context.reference,
+                        Some(context.level),
+                        &context.basis,
+                        authorization,
+                    )
+                    .to_json(),
+            };
+            format!(
+                "{{\"id\":{},\"rule\":{},\"class\":{},\"context\":{},\"projection\":{projection}}}",
+                json_string(&question.id),
+                json_string(&question.ask.rule_id),
+                kind,
+                context
+            )
+        })
+        .collect();
+    format!(
+        "{{\"batch_id\":{},\"expected_revision\":{},\"issued_at_ms\":{},\"deadline_ms\":{},\"questions\":[{}]}}",
+        json_string(&batch.batch_id),
+        batch.expected_revision,
+        batch.issued_at_ms,
+        batch.deadline_ms,
+        questions.join(",")
+    )
 }
 
 /// Nucleo comun de validacion y aplicacion de un sobre ya
@@ -2020,5 +2118,160 @@ mod tests {
         eprintln!("[beg-140] evaluate 64 preguntas: {extremo_a_extremo:?}");
         assert_eq!(report.candidates.len(), 64);
         assert!(extremo_a_extremo < Duration::from_secs(5));
+    }
+
+    fn capsule_fixture() -> crate::capsule::Capsule {
+        use crate::capsule::CapsuleItem;
+        use crate::situation::{Situation, SubjectKey};
+        let own = SubjectKey {
+            app_name: "app-a".to_string(),
+            window_id: "win-1".to_string(),
+            pid: 4242,
+            generation: 777,
+        };
+        let other = SubjectKey {
+            app_name: "app-b".to_string(),
+            window_id: "win-9".to_string(),
+            pid: 9999,
+            generation: 111,
+        };
+        let error_item = |reference: &str, subject: SubjectKey, name: &str, service: &str| {
+            CapsuleItem {
+                reference: reference.to_string(),
+                kind: "error",
+                level: Some(ObservationLevel::Observed),
+                basis: BasisRef::source("health.trace_spans"),
+                absent_reason: None,
+                subject: Some(subject),
+                summary: format!(
+                    "\"trace_id\":\"t\",\"span_id\":\"s\",\"name\":{},\"attribution\":\"service_identity\",\"attribution_level\":\"deduced\",\"attribution_basis_id\":\"health.attribution\"",
+                    json_string(name)
+                ),
+                detail: format!(
+                    "\"duration_ns\":999,\"service\":{}",
+                    json_string(service)
+                ),
+            }
+        };
+        crate::capsule::Capsule {
+            session_instance: "sess-a".to_string(),
+            subject: Some(own.clone()),
+            identity_unverifiable: None,
+            revision: 7,
+            items: vec![
+                error_item("x-own", own, "pago.error.timeout", "svc-own"),
+                error_item("x-other", other, "error.refused", "SENTINEL-OTHER"),
+            ],
+            items_truncated: 0,
+            raw_context_bytes: 10_000,
+            situation: Situation::new().snapshot(),
+        }
+    }
+
+    fn projected_question(id: &str, reference: &str) -> DecisionQuestion {
+        DecisionQuestion {
+            id: id.to_string(),
+            ask: DecisionAsk {
+                rule_id: RULE.to_string(),
+                kind: QuestionKind::Bool,
+            },
+            context: Some(CapsuleContextRef {
+                reference: reference.to_string(),
+                level: ObservationLevel::Observed,
+                basis: BasisRef::source("health.trace_spans"),
+            }),
+        }
+    }
+
+    fn auth_sess_a() -> SessionExpansionAuthorization {
+        SessionExpansionAuthorization::for_session("sess-a").expect("sesión válida")
+    }
+
+    #[test]
+    fn payload_proyectado_autorizado_lleva_semantica_minima() {
+        // AC1: por pregunta viaja la proyección cerrada del
+        // item referenciado; el texto libre del origen no.
+        let capsule = capsule_fixture();
+        let batch = batch(vec![projected_question("q1", "x-own")]);
+        let payload = projected_payload(&batch, &capsule, Some(&auth_sess_a()));
+        assert!(payload.contains("\"expanded\":true"), "{payload}");
+        assert!(payload.contains("\"error.timeout\""), "{payload}");
+        assert!(payload.contains("\"state\":\"attributed\""), "{payload}");
+        assert!(payload.contains("\"duration_ns\":999"), "{payload}");
+        assert!(payload.contains("\"level\":\"observed\""), "{payload}");
+        assert!(!payload.contains("pago"), "nombre crudo: {payload}");
+        assert!(!payload.contains("svc-own"), "servicio: {payload}");
+        assert!(!payload.contains("x-other"), "no referenciado: {payload}");
+        assert!(!payload.contains("SENTINEL-OTHER"), "ajeno: {payload}");
+    }
+
+    #[test]
+    fn payload_sin_autorizacion_solo_referencia() {
+        // AC3: sin autorización —o con la de otra sesión—
+        // el payload conserva el contexto opaco de hoy y la
+        // proyección declara que no amplió.
+        let capsule = capsule_fixture();
+        let batch = batch(vec![projected_question("q1", "x-own")]);
+        for (auth, reason) in [
+            (None, "sin_autorizacion"),
+            (
+                SessionExpansionAuthorization::for_session("sess-b"),
+                "sesion_no_coincide",
+            ),
+        ] {
+            let payload = projected_payload(&batch, &capsule, auth.as_ref());
+            assert!(payload.contains("\"reference\":\"x-own\""), "{payload}");
+            assert!(
+                payload.contains(&format!("\"expand_denied_reason\":\"{reason}\"")),
+                "{payload}"
+            );
+            assert!(!payload.contains("error.timeout"), "{payload}");
+            assert!(!payload.contains("error observado"), "{payload}");
+        }
+    }
+
+    #[test]
+    fn payload_otro_sujeto_y_no_referenciados_excluidos() {
+        // AC2 (otro sujeto/proyecto) + relevancia: la
+        // pregunta sobre el item ajeno degrada a solo
+        // referencia; lo no referenciado ni aparece.
+        let capsule = capsule_fixture();
+        let lote = batch(vec![
+            projected_question("q-own", "x-own"),
+            projected_question("q-other", "x-other"),
+        ]);
+        let payload = projected_payload(&lote, &capsule, Some(&auth_sess_a()));
+        assert!(payload.contains("\"error.timeout\""), "{payload}");
+        assert!(
+            payload.contains("\"expand_denied_reason\":\"sujeto_no_coincide\""),
+            "{payload}"
+        );
+        assert!(!payload.contains("SENTINEL-OTHER"), "{payload}");
+        assert!(!payload.contains("refused"), "categoría ajena: {payload}");
+        assert!(!payload.contains("app-b"), "{payload}");
+        let only_own = batch(vec![projected_question("q-own", "x-own")]);
+        let payload = projected_payload(&only_own, &capsule, Some(&auth_sess_a()));
+        assert!(!payload.contains("x-other"), "no referenciado: {payload}");
+    }
+
+    #[test]
+    fn payload_revision_no_coincide_y_sin_contexto_degradan() {
+        let mut capsule = capsule_fixture();
+        capsule.revision = 8;
+        let lote = batch(vec![projected_question("q1", "x-own")]);
+        let payload = projected_payload(&lote, &capsule, Some(&auth_sess_a()));
+        assert!(
+            payload.contains("\"expand_denied_reason\":\"revision_no_coincide\""),
+            "{payload}"
+        );
+        assert!(!payload.contains("error.timeout"), "{payload}");
+        let capsule = capsule_fixture();
+        let sin_contexto = batch(vec![question("q0", QuestionKind::Bool, false)]);
+        let payload = projected_payload(&sin_contexto, &capsule, Some(&auth_sess_a()));
+        assert!(payload.contains("\"context\":null"), "{payload}");
+        assert!(
+            payload.contains("\"expand_denied_reason\":\"sin_contexto\""),
+            "{payload}"
+        );
     }
 }
