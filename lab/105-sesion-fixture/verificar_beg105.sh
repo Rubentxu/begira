@@ -17,6 +17,7 @@
 # El temporal vive dentro de este directorio (no en /tmp): el
 # entorno de laboratorio puede tener /tmp lleno.
 set -u
+export PYTHONDONTWRITEBYTECODE=1
 
 esperar_codigo() {
   if [ "$2" != "$1" ]; then
