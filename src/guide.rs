@@ -108,6 +108,30 @@
 //! resuelve el paso; solo una resolución acreditada —evidencia
 //! nueva tras el error o un cierre `133;D` con código 0 posterior—
 //! lo hace. Releer sin eventos conserva veredicto, paso y cursor.
+//!
+//! **Colaboración sin perder prioridad humana (BEG-131).** Encima
+//! de la guía se compone, sin régimen nuevo: (a) una **anotación
+//! overlay** ([`Guide::overlay_annotation`]) que pinta la propuesta
+//! vigente sin mover el foco observado ni tocar el estado de la
+//! guía, declarando la cobertura visual Wayland (BEG-130) o su
+//! ausencia; (b) una **intervención humana**
+//! ([`human_intervention`]) que pausa la guía y revoca lo pendiente
+//! del turno (BEG-022) y de la delegación WebMCP (BEG-024),
+//! conservando declarado lo ya enviado/despachado como incierto,
+//! jamás como cancelado; y (c) una **selección de canal**
+//! ([`select_channel`]) semántica (MCP) o física (ratón/teclado
+//! real) según el objetivo UAT: usar MCP cuando se exige canal
+//! físico solo cabe como sustitución declarada que no cuenta como
+//! física, o se niega — nunca se finge.
+//!
+//! **Reutilización de turnos revocables.** La colaboración no
+//! inventa otro arriendo: lo pendiente muere por las revocaciones
+//! ya entregadas de `turn.rs` y `web_delegate.rs`, y el gesto de
+//! la persona (pausa `p`, consulta `?`, revocación) siempre gana
+//! sobre cualquier acción aún no ejecutada, quedando registrado
+//! en el propio resultado de la intervención.
+
+use std::time::Instant;
 
 use crate::notice::{Certainty, EventKind, NoticeEvent, Origin};
 use crate::screen::{quoted, Snapshot as ScreenSnapshot};
@@ -964,6 +988,401 @@ impl Guide {
     }
 }
 
+// -----------------------------------------------------------------
+// BEG-131 — colaboración sin perder prioridad humana: overlay no
+// intrusivo, intervención humana que cancela lo pendiente y
+// selección de canal semántico/físico según el objetivo UAT.
+// Compone `turn.rs` (BEG-022), `web_delegate.rs` (BEG-024) y la
+// cobertura Wayland de BEG-130 sin reimplementar ninguno.
+// -----------------------------------------------------------------
+
+/// Canal material para ejercer un objetivo UAT: físico (ratón o
+/// teclado real de la persona) o semántico vía MCP (`executeTool`
+/// de WebMCP, gesto de agente). Son canales distintos: acreditar
+/// un objetivo por uno no acredita el otro en silencio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelKind {
+    /// Ratón/teclado real ejercido por la persona.
+    Physical,
+    /// Herramienta MCP despachada semánticamente por el agente.
+    SemanticMcp,
+}
+
+impl ChannelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChannelKind::Physical => "physical",
+            ChannelKind::SemanticMcp => "semantic_mcp",
+        }
+    }
+}
+
+/// Decisión de canal declarada (BEG-131, AC#3): qué se exigía, qué
+/// se usará y si lo usado cuenta como lo exigido. Nunca hay un
+/// `Selected` físico sin canal físico disponible: sin él solo
+/// cabe sustitución declarada (que no cuenta como exigida) o
+/// denegación explícita.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelDecision {
+    /// El canal exigido (o cualquiera, si no se exigía ninguno)
+    /// está disponible y se usará tal cual.
+    Selected {
+        required: Option<ChannelKind>,
+        actual: ChannelKind,
+    },
+    /// El canal exigido no está disponible; se usará otro, y la
+    /// sustitución queda declarada y **no** cuenta como el canal
+    /// exigido (p. ej. MCP jamás acredita un objetivo físico).
+    DeclaredSubstitution {
+        required: ChannelKind,
+        actual: ChannelKind,
+    },
+    /// Sin canal usable bajo las reglas declaradas: no se ejecuta
+    /// nada por esta vía y el motivo queda explícito.
+    Denied {
+        required: Option<ChannelKind>,
+        reason: &'static str,
+    },
+}
+
+impl ChannelDecision {
+    pub fn required(self) -> Option<ChannelKind> {
+        match self {
+            ChannelDecision::Selected { required, .. } => required,
+            ChannelDecision::DeclaredSubstitution { required, .. } => Some(required),
+            ChannelDecision::Denied { required, .. } => required,
+        }
+    }
+
+    pub fn actual(self) -> Option<ChannelKind> {
+        match self {
+            ChannelDecision::Selected { actual, .. } => Some(actual),
+            ChannelDecision::DeclaredSubstitution { actual, .. } => Some(actual),
+            ChannelDecision::Denied { .. } => None,
+        }
+    }
+
+    /// ¿Hay sustitución de canal? Siempre declarada en el JSON.
+    pub fn substituted(self) -> bool {
+        matches!(self, ChannelDecision::DeclaredSubstitution { .. })
+    }
+
+    /// ¿Lo que se ejecutará cuenta como el canal exigido? Solo en
+    /// `Selected` con exigencia cumplida (o sin exigencia).
+    pub fn counts_as_required(self) -> bool {
+        matches!(self, ChannelDecision::Selected { .. })
+    }
+
+    pub fn to_json(self) -> String {
+        fn opt(v: Option<ChannelKind>) -> String {
+            match v {
+                Some(c) => quoted(c.as_str()),
+                None => "null".to_string(),
+            }
+        }
+        match self {
+            ChannelDecision::Selected { required, actual } => format!(
+                "{{\"decision\":\"selected\",\"required\":{},\"actual\":{},\"substituted\":false,\"countsAsRequired\":true}}",
+                opt(required),
+                quoted(actual.as_str())
+            ),
+            ChannelDecision::DeclaredSubstitution { required, actual } => format!(
+                "{{\"decision\":\"declared_substitution\",\"required\":{},\"actual\":{},\"substituted\":true,\"countsAsRequired\":false}}",
+                quoted(required.as_str()),
+                quoted(actual.as_str())
+            ),
+            ChannelDecision::Denied { required, reason } => format!(
+                "{{\"decision\":\"denied\",\"required\":{},\"actual\":null,\"substituted\":false,\"countsAsRequired\":false,\"denialReason\":{}}}",
+                opt(required),
+                quoted(reason)
+            ),
+        }
+    }
+}
+
+/// Elige el canal para un objetivo UAT (BEG-131, AC#3).
+/// `required: None` significa que el objetivo no exige canal
+/// concreto: se prefiere el físico si existe y se declara cuál
+/// se usa. Con exigencia, si el canal exigido no está disponible
+/// y el otro sí, solo se sustituye cuando
+/// `allow_declared_substitution` lo pide expresamente —y aun así
+/// la decisión declara la sustitución y no cuenta como el canal
+/// exigido—; en cualquier otro caso se deniega con motivo. Jamás
+/// se devuelve el canal exigido como disponible sin estarlo.
+pub fn select_channel(
+    required: Option<ChannelKind>,
+    physical_available: bool,
+    mcp_available: bool,
+    allow_declared_substitution: bool,
+) -> ChannelDecision {
+    let available = |kind: ChannelKind| match kind {
+        ChannelKind::Physical => physical_available,
+        ChannelKind::SemanticMcp => mcp_available,
+    };
+    match required {
+        Some(req) => {
+            if available(req) {
+                return ChannelDecision::Selected {
+                    required: Some(req),
+                    actual: req,
+                };
+            }
+            let other = match req {
+                ChannelKind::Physical => ChannelKind::SemanticMcp,
+                ChannelKind::SemanticMcp => ChannelKind::Physical,
+            };
+            if available(other) && allow_declared_substitution {
+                return ChannelDecision::DeclaredSubstitution {
+                    required: req,
+                    actual: other,
+                };
+            }
+            let reason = if !physical_available && !mcp_available {
+                "no_channel_available"
+            } else if req == ChannelKind::Physical {
+                "physical_required_mcp_only"
+            } else {
+                "semantic_mcp_required_physical_only"
+            };
+            ChannelDecision::Denied {
+                required: Some(req),
+                reason,
+            }
+        }
+        None => {
+            if physical_available {
+                ChannelDecision::Selected {
+                    required: None,
+                    actual: ChannelKind::Physical,
+                }
+            } else if mcp_available {
+                ChannelDecision::Selected {
+                    required: None,
+                    actual: ChannelKind::SemanticMcp,
+                }
+            } else {
+                ChannelDecision::Denied {
+                    required: None,
+                    reason: "no_channel_available",
+                }
+            }
+        }
+    }
+}
+
+/// Anotación overlay de la guía (BEG-131, AC#1): el texto de la
+/// propuesta vigente para pintar sobre la superficie observada,
+/// sin tocar el foco ni el estado. `observed_focus_owner` es el
+/// dueño del foco observado por quien llama antes de pintar;
+/// `focus_owner_after` es el mismo valor por construcción: esta
+/// anotación no tiene camino para mover el foco de nadie (como el
+/// panel de BEG-056, que se mueve sin llamar jamás a `focus()`).
+/// La cobertura visual se declara siempre: `present` solo con
+/// consentimiento Wayland vigente (BEG-130); sin vigilante o sin
+/// grant, `absent:<motivo>` — nunca una cobertura fingida.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayAnnotation {
+    /// Texto de la propuesta vigente (vacío en estado terminal:
+    /// no hay propuesta que anotar y no se inventa ninguna).
+    pub text: String,
+    pub step_id: Option<&'static str>,
+    pub observed_focus_owner: String,
+    pub focus_owner_after: String,
+    /// Siempre `false` por construcción.
+    pub steals_focus: bool,
+    /// `present` o `absent:<motivo>` según `wayland.rs` (BEG-130).
+    pub wayland_coverage: String,
+}
+
+impl OverlayAnnotation {
+    pub fn to_json(&self) -> String {
+        let step_id = match self.step_id {
+            Some(s) => quoted(s),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"text\":{},\"stepId\":{},\"observedFocusOwner\":{},\"focusOwnerAfter\":{},\"stealsFocus\":{},\"waylandCoverage\":{}}}",
+            quoted(&self.text),
+            step_id,
+            quoted(&self.observed_focus_owner),
+            quoted(&self.focus_owner_after),
+            self.steals_focus,
+            quoted(&self.wayland_coverage),
+        )
+    }
+}
+
+impl Guide {
+    /// Pinta la anotación overlay del paso vigente sin evaluar,
+    /// avanzar ni mover el foco (BEG-131, AC#1). Es `&self`: ni
+    /// siquiera puede tocar el estado de la guía. La propuesta
+    /// anotada es la misma que ya mostraría `hint`/la vista: no
+    /// se emite ninguna orden nueva. Sin vigilante Wayland (o sin
+    /// su consentimiento) la cobertura visual se declara ausente.
+    pub fn overlay_annotation(
+        &self,
+        observed_focus_owner: &str,
+        watch: Option<&crate::wayland::WaylandWatch>,
+    ) -> OverlayAnnotation {
+        let (step_id, text) = match self.current_step() {
+            Some(step) => (
+                Some(step.id),
+                format!(
+                    "{} — efecto esperado: {} — condición: {}",
+                    step.proposal,
+                    step.expected_effect,
+                    step.condition.describe()
+                ),
+            ),
+            None => (None, String::new()),
+        };
+        let wayland_coverage = match watch {
+            Some(w) if w.coverage_active() => "present".to_string(),
+            Some(w) => format!(
+                "absent:{}",
+                w.coverage_absent_reason()
+                    .unwrap_or_else(|| "no_consent".to_string())
+            ),
+            None => "absent:wayland_not_checked".to_string(),
+        };
+        OverlayAnnotation {
+            text,
+            step_id,
+            observed_focus_owner: observed_focus_owner.to_string(),
+            focus_owner_after: observed_focus_owner.to_string(),
+            steals_focus: false,
+            wayland_coverage,
+        }
+    }
+}
+
+/// Gesto humano que dispara la colaboración (BEG-131, AC#2): la
+/// pausa local de la guía, su consulta, o la revocación expresa.
+/// Cualquiera de los tres gana sobre lo pendiente; el registro
+/// declara cuál fue, jamás un genérico mudo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HumanGesture {
+    /// Pausa de la guía (`p` en el cliente local).
+    PauseKey,
+    /// Consulta de la guía (`?` en el cliente local).
+    QueryKey,
+    /// Revocación/intervención expresa sobre turno o delegación.
+    RevokeGesture,
+}
+
+impl HumanGesture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HumanGesture::PauseKey => "pause_key",
+            HumanGesture::QueryKey => "query_key",
+            HumanGesture::RevokeGesture => "revoke",
+        }
+    }
+}
+
+/// Resultado declarado de una intervención humana (BEG-131,
+/// AC#2): el gesto de la persona siempre gana sobre lo pendiente
+/// y queda registrado aquí, con lo ya enviado/despachado
+/// conservado como incierto — nunca presentado como cancelado,
+/// porque nadie lo deshace (vocabulario de BEG-022/BEG-024).
+#[derive(Clone, Debug)]
+pub struct HumanIntervention {
+    pub gesture: HumanGesture,
+    /// Siempre `true`: esta estructura solo se emite ante un
+    /// gesto humano ya ocurrido; lo pendiente no sobrevive.
+    pub human_wins: bool,
+    pub guide_paused: bool,
+    /// Había turno vivo y quedó revocado (sin efectos nuevos).
+    pub turn_cancelled: bool,
+    /// Ya había un efecto enviado sin reconciliar: sigue
+    /// declarado incierto en el hecho de devolución.
+    pub turn_uncertain_preserved: bool,
+    /// Hechos del turno para volcar en la evidencia, como hace
+    /// `serve` con el resto de operaciones de turno.
+    pub turn_events: Vec<crate::turn::TurnEvent>,
+    /// Había delegación pendiente sin despachar y murió.
+    pub delegate_cancelled: bool,
+    /// Ya despachada: el resultado quedó incierto declarado.
+    pub delegate_uncertain_preserved: bool,
+}
+
+impl HumanIntervention {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"gesture\":{},\"humanWins\":{},\"guidePaused\":{},\"turnCancelled\":{},\"turnUncertainPreserved\":{},\"delegateCancelled\":{},\"delegateUncertainPreserved\":{},\"cancelledBy\":\"human\"}}",
+            quoted(self.gesture.as_str()),
+            self.human_wins,
+            self.guide_paused,
+            self.turn_cancelled,
+            self.turn_uncertain_preserved,
+            self.delegate_cancelled,
+            self.delegate_uncertain_preserved,
+        )
+    }
+}
+
+/// Aplica un gesto humano sobre guía, turno y delegación
+/// (BEG-131, AC#2): pausa la guía y revoca lo pendiente de ambos
+/// arriendos reutilizando sus revocaciones ya entregadas.
+/// Lo no enviado/despachado se cancela; lo ya enviado (turno) o
+/// despachado (delegación) no se finge cancelado: queda incierto
+/// declarado en el registro y en los hechos devueltos.
+/// Idempotente en lo esencial: repetirla no resucita nada.
+pub fn human_intervention(
+    gesture: HumanGesture,
+    guide: &mut Guide,
+    turn: &mut crate::turn::TurnManager,
+    delegate: &mut crate::web_delegate::WebDelegateManager,
+    now: Instant,
+) -> HumanIntervention {
+    use crate::turn::StatusView;
+
+    // Turno (BEG-022): primero se lee si había arriendo vivo y si
+    // ya tenía un efecto incierto; luego se revoca por la vía
+    // humana ya existente (sin token: autoridad del propietario).
+    let (view, mut turn_events) = turn.status(now, 0);
+    let (turn_generation, turn_uncertain_preserved) = match &view {
+        StatusView::Active { generation, .. } => (Some(*generation), false),
+        StatusView::Uncertain { generation, .. } => (Some(*generation), true),
+        _ => (None, false),
+    };
+    let mut turn_cancelled = false;
+    if let Some(generation) = turn_generation {
+        if let Ok((_, events)) = turn.revoke(now, generation, None) {
+            turn_cancelled = true;
+            turn_events.extend(events);
+        }
+    }
+
+    // Delegación WebMCP (BEG-024): presente o concedida sin
+    // despachar muere revocada; ya despachada queda incierta
+    // declarada en su registro, sin reenvío posible.
+    let delegate_pending = delegate.pending_tool_name().is_some();
+    let _ = delegate.revoke(None);
+    let delegate_uncertain_preserved = delegate
+        .record()
+        .and_then(|rec| rec.outcome)
+        .map(|outcome| outcome == "uncertain")
+        .unwrap_or(false);
+    let delegate_cancelled = delegate_pending && !delegate_uncertain_preserved;
+
+    // Guía: la pausa congela la colaboración en el mismo paso
+    // (sin repetir órdenes); en estado terminal no hay nada que
+    // pausar y se declara `false` sin fingir lo contrario.
+    let guide_paused = guide.pause();
+
+    HumanIntervention {
+        gesture,
+        human_wins: true,
+        guide_paused,
+        turn_cancelled,
+        turn_uncertain_preserved,
+        turn_events,
+        delegate_cancelled,
+        delegate_uncertain_preserved,
+    }
+}
+
 /// Cuántas líneas acreditan la condición. Línea completa: una
 /// mención dentro de un error no cuenta.
 fn condition_count(condition: &Condition, lines: &[&str]) -> usize {
@@ -1108,6 +1527,10 @@ pub fn percent_encode(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::notice::{Certainty, EventKind, NoticeEvent, Origin};
+    use crate::turn::{BeginEffect, DeadReason, TurnEvent, TurnManager};
+    use crate::wayland::{Seal, WaylandWatch};
+    use crate::web_delegate::{DelegateError, WebDelegateManager};
+    use crate::webmcp::ToolEntry;
 
     const PROJ: &str = "/tmp/begira-guide-test/proyecto";
 
@@ -1812,6 +2235,305 @@ mod tests {
         assert_eq!(percent_decode("/tmp/%41"), "/tmp/A");
         assert_eq!(percent_decode("/tmp/%zz"), "/tmp/%zz");
         assert_eq!(percent_decode("/tmp/%"), "/tmp/%");
+    }
+
+    // ---- BEG-131: colaboración sin perder prioridad humana ----
+
+    fn delegate_entry() -> ToolEntry {
+        ToolEntry {
+            name: "exportar_png".to_string(),
+            kind: "imperative".to_string(),
+            origin: "https://app.example".to_string(),
+            frame: "principal".to_string(),
+            description: "Exporta v1".to_string(),
+            params: Vec::new(),
+            effects: vec!["consequential".to_string()],
+            effects_status: "declared".to_string(),
+            form_id: String::new(),
+            form_name: String::new(),
+            form_linked: false,
+            identity: "id-131".to_string(),
+            generation: 1,
+            invalid_reason: None,
+        }
+    }
+
+    #[test]
+    fn beg131_overlay_no_roba_el_foco_ni_toca_la_guia() {
+        let g = guide();
+        let before = g.view_now("pending", "awaiting_command");
+        let snapshot = (
+            g.cursor(),
+            before.step_index,
+            before.status,
+            before.hints_on_current,
+            before.history.len(),
+        );
+        // Patrón BEG-056: se anota con el foco observado y el foco
+        // observado es el mismo después; la guía ni se entera.
+        let ann = g.overlay_annotation("operador-terminal-1", None);
+        assert_eq!(ann.step_id, Some("confirm-folder"));
+        assert!(ann.text.contains("pwd"), "propuesta anotada: {}", ann.text);
+        assert_eq!(ann.observed_focus_owner, "operador-terminal-1");
+        assert_eq!(ann.focus_owner_after, "operador-terminal-1");
+        assert!(!ann.steals_focus);
+        let json = ann.to_json();
+        assert!(json.contains("\"stealsFocus\":false"), "{json}");
+        assert!(
+            json.contains("\"focusOwnerAfter\":\"operador-terminal-1\""),
+            "{json}"
+        );
+        let after = g.view_now("pending", "awaiting_command");
+        assert_eq!(
+            (
+                g.cursor(),
+                after.step_index,
+                after.status,
+                after.hints_on_current,
+                after.history.len()
+            ),
+            snapshot,
+            "anotar no evalúa, no avanza y no deja pista"
+        );
+        // Terminal: sin propuesta que anotar, tampoco roba foco.
+        let mut done = guide();
+        done.abandon();
+        let ann = done.overlay_annotation("otro-dueno", None);
+        assert_eq!(ann.step_id, None);
+        assert!(ann.text.is_empty());
+        assert_eq!(ann.focus_owner_after, "otro-dueno");
+        assert!(!ann.steals_focus);
+    }
+
+    #[test]
+    fn beg131_overlay_declara_cobertura_wayland_sin_fingirla() {
+        let g = guide();
+        // Sin vigilante: ausencia declarada, nunca «presente».
+        let ann = g.overlay_annotation("foco-x", None);
+        assert_eq!(ann.wayland_coverage, "absent:wayland_not_checked");
+        // Vigilante sin consentimiento (BEG-130): ausencia con motivo.
+        let watch = WaylandWatch::new();
+        let ann = g.overlay_annotation("foco-x", Some(&watch));
+        assert_eq!(ann.wayland_coverage, "absent:no_consent");
+        // Solo con grant vigente hay cobertura presente.
+        let mut watch = WaylandWatch::new();
+        assert!(watch.grant(Seal::new("sesion-1", "ventana-1")));
+        let ann = g.overlay_annotation("foco-x", Some(&watch));
+        assert_eq!(ann.wayland_coverage, "present");
+        watch.revoke("la persona retiro el permiso");
+        let ann = g.overlay_annotation("foco-x", Some(&watch));
+        assert_eq!(
+            ann.wayland_coverage,
+            "absent:revoked:la persona retiro el permiso"
+        );
+    }
+
+    #[test]
+    fn beg131_intervencion_humana_cancela_turno_y_delegacion_pendientes() {
+        let now = Instant::now();
+        let mut g = guide();
+        let mut turn = TurnManager::new("dest-1".to_string());
+        let granted = turn
+            .grant(now, "agente-a", "demo", 7, 7, Some(4242), 30_000)
+            .expect("concesión de turno")
+            .0;
+        let entry = delegate_entry();
+        let mut delegate = WebDelegateManager::new();
+        let pres = delegate
+            .present(&entry, "doc-1", "exportar el formulario")
+            .expect("presentación");
+        let dtok = delegate
+            .grant(&pres, true, 0, now)
+            .expect("concesión de delegación");
+
+        let rec = human_intervention(
+            HumanGesture::PauseKey,
+            &mut g,
+            &mut turn,
+            &mut delegate,
+            now,
+        );
+        assert!(rec.human_wins);
+        assert!(rec.guide_paused, "la guía quedó pausada: {rec:?}");
+        assert!(rec.turn_cancelled, "turno pendiente cancelado");
+        assert!(!rec.turn_uncertain_preserved);
+        assert!(rec.delegate_cancelled, "delegación pendiente cancelada");
+        assert!(!rec.delegate_uncertain_preserved);
+        let json = rec.to_json();
+        assert!(json.contains("\"humanWins\":true"), "{json}");
+        assert!(json.contains("\"cancelledBy\":\"human\""), "{json}");
+        assert!(json.contains("\"gesture\":\"pause_key\""), "{json}");
+        // La guía quedó congelada de verdad.
+        assert_eq!(g.view_now("x", "y").status, "paused");
+        // El turno revocado no admite efectos nuevos.
+        let refused = turn.begin_effect(
+            now,
+            &granted.token,
+            granted.generation,
+            "dest-1",
+            "demo",
+            7,
+            1,
+            3,
+            7,
+            Some(4242),
+        );
+        match refused {
+            Err(failure) => assert_eq!(failure.error.reason(), "turn_revoked"),
+            Ok(_) => panic!("sin turno revocado no hay efecto"),
+        }
+        // La delegación revocada no autoriza ningún despacho.
+        assert_eq!(
+            delegate.authorize(&dtok, Some(&entry), "doc-1", now),
+            Err(DelegateError::Revoked)
+        );
+        assert_eq!(
+            delegate.record().and_then(|r| r.outcome),
+            Some("revoked"),
+            "la cancelación queda en el registro, no en el aire"
+        );
+        assert_eq!(delegate.record().map(|r| r.executions_authorized), Some(0));
+    }
+
+    #[test]
+    fn beg131_intervencion_conserva_lo_ya_enviado_como_incierto_declarado() {
+        let now = Instant::now();
+        let mut g = guide();
+        let mut turn = TurnManager::new("dest-1".to_string());
+        let granted = turn
+            .grant(now, "agente-a", "demo", 7, 7, Some(4242), 30_000)
+            .expect("concesión de turno")
+            .0;
+        let (begun, _) = turn
+            .begin_effect(
+                now,
+                &granted.token,
+                granted.generation,
+                "dest-1",
+                "demo",
+                7,
+                1,
+                3,
+                7,
+                Some(4242),
+            )
+            .expect("efecto dentro del turno");
+        assert!(matches!(begun, BeginEffect::Proceed { seq: 1 }));
+        turn.complete_write(1, true);
+        let entry = delegate_entry();
+        let mut delegate = WebDelegateManager::new();
+        let pres = delegate
+            .present(&entry, "doc-1", "exportar el formulario")
+            .expect("presentación");
+        let dtok = delegate.grant(&pres, true, 0, now).expect("concesión");
+        delegate
+            .authorize(&dtok, Some(&entry), "doc-1", now)
+            .expect("despacho único ya ejecutado");
+
+        let rec = human_intervention(
+            HumanGesture::RevokeGesture,
+            &mut g,
+            &mut turn,
+            &mut delegate,
+            now,
+        );
+        assert!(rec.human_wins);
+        // Nada nuevo puede salir, pero lo ya enviado/despachado no
+        // se presenta como cancelado: queda incierto declarado.
+        assert!(rec.turn_cancelled);
+        assert!(
+            rec.turn_uncertain_preserved,
+            "efecto enviado sin reconciliar"
+        );
+        assert!(!rec.delegate_cancelled, "lo despachado no se deshace");
+        assert!(rec.delegate_uncertain_preserved);
+        assert_eq!(delegate.record().and_then(|r| r.outcome), Some("uncertain"));
+        assert!(
+            rec.turn_events.iter().any(|ev| matches!(
+                ev,
+                TurnEvent::Returned {
+                    reason: DeadReason::Revoked,
+                    uncertain_seq: Some(1),
+                    ..
+                }
+            )),
+            "hechos del turno: {:?}",
+            rec.turn_events
+        );
+        // Y un segundo despacho sigue bloqueado (no hay reenvío).
+        assert_eq!(
+            delegate.authorize(&dtok, Some(&entry), "doc-1", now),
+            Err(DelegateError::UncertainPending)
+        );
+    }
+
+    #[test]
+    fn beg131_canal_fisico_no_se_sustituye_en_silencio_por_mcp() {
+        use ChannelDecision::*;
+        use ChannelKind::*;
+        // Exigido físico y disponible: seleccionado tal cual.
+        let d = select_channel(Some(Physical), true, true, false);
+        assert_eq!(
+            d,
+            Selected {
+                required: Some(Physical),
+                actual: Physical
+            }
+        );
+        assert!(d.counts_as_required() && !d.substituted());
+        // Exigido físico, solo MCP, sin permiso de sustitución:
+        // denegado con motivo; jamás un «physical» fingido.
+        let d = select_channel(Some(Physical), false, true, false);
+        assert_eq!(
+            d,
+            Denied {
+                required: Some(Physical),
+                reason: "physical_required_mcp_only"
+            }
+        );
+        assert_eq!(d.actual(), None);
+        assert!(d
+            .to_json()
+            .contains("\"denialReason\":\"physical_required_mcp_only\""));
+        // Con permiso expreso: sustitución declarada que NO
+        // cuenta como canal físico.
+        let d = select_channel(Some(Physical), false, true, true);
+        assert_eq!(
+            d,
+            DeclaredSubstitution {
+                required: Physical,
+                actual: SemanticMcp
+            }
+        );
+        assert!(d.substituted() && !d.counts_as_required());
+        let json = d.to_json();
+        assert!(json.contains("\"required\":\"physical\""), "{json}");
+        assert!(json.contains("\"actual\":\"semantic_mcp\""), "{json}");
+        assert!(json.contains("\"countsAsRequired\":false"), "{json}");
+        // Sin ningún canal: denegación, tampoco silencio.
+        let d = select_channel(Some(Physical), false, false, true);
+        assert_eq!(
+            d,
+            Denied {
+                required: Some(Physical),
+                reason: "no_channel_available"
+            }
+        );
+        // Exigido semántico MCP y disponible: directo.
+        let d = select_channel(Some(SemanticMcp), false, true, false);
+        assert_eq!(
+            d,
+            Selected {
+                required: Some(SemanticMcp),
+                actual: SemanticMcp
+            }
+        );
+        // Sin exigencia: se declara el canal que se usará.
+        let d = select_channel(None, false, true, false);
+        assert_eq!(d.required(), None);
+        assert_eq!(d.actual(), Some(SemanticMcp));
+        assert!(d.counts_as_required());
+        assert!(d.to_json().contains("\"required\":null"), "{}", d.to_json());
     }
 
     #[test]
