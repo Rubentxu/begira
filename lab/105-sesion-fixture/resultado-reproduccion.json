@@ -2,7 +2,12 @@
   "schema_resultado": "begira.sesion-reproduccion/1",
   "modo": "puro-sin-navegador",
   "navegador_lanzado": false,
-  "declaracion": "reproducción pura desde el fixture versionado: sin navegador, sin red y sin subprocesos; se recomputa el veredicto de cada evento desde su payload y se contrasta con el registrado",
+  "declaracion": "reproducción pura desde el fixture versionado: sin navegador, sin red y sin subprocesos. Por evento se declara el nivel alcanzado: la validación de artefacto solo comprueba que los datos registrados son coherentes y nunca se presenta como reproducción de comportamiento; el replay semántico reutiliza las reglas de producción importadas (donde no son reutilizables sin extraerlas se declara no alcanzado); el replay funcional (BEG-026/BEG-058) queda fuera de alcance",
+  "niveles_definicion": {
+    "validacion_de_artefacto": "los datos registrados son coherentes entre sí; ninguna regla de producción se ejecuta y no es reproducción de comportamiento",
+    "replay_semantico": "las reglas de producción actuales, reutilizadas tal cual, producen el veredicto esperado ante los eventos originales",
+    "replay_funcional": "la aplicación/navegador real (BEG-026/BEG-058); fuera de alcance de este arnés puro"
+  },
   "fixture": {
     "fichero": "sesion-fixture.json",
     "ruta": "lab/105-sesion-fixture/sesion-fixture.json",
@@ -17,6 +22,11 @@
     "motivos": []
   },
   "eventos_ejecutados": 4,
+  "resumen_niveles": {
+    "validacion_de_artefacto": 1,
+    "replay_semantico": 3,
+    "replay_funcional": 0
+  },
   "eventos": [
     {
       "seq": 1,
@@ -37,9 +47,35 @@
           "estado": "ok",
           "aprobadas_declaradas": 53,
           "suma_ficheros_aprobadas": 53,
+          "ejecutadas_declaradas": 53,
+          "suma_ficheros_ejecutadas": 53,
+          "planificadas_declaradas": 53,
+          "suma_ficheros_planificadas": 53,
           "fallidas_declaradas": 0,
-          "suma_ficheros_fallidas": 0
+          "suma_ficheros_fallidas": 0,
+          "cruce_aprobadas_ejecutadas_planificadas": true
         }
+      },
+      "nivel_alcanzado": "validacion_de_artefacto",
+      "validacion_de_artefacto": {
+        "nivel": "validacion_de_artefacto",
+        "veredicto": "PASS",
+        "coincide": true,
+        "campo": null
+      },
+      "replay_semantico": {
+        "alcanzado": false,
+        "nivel": "replay_semantico",
+        "veredicto": null,
+        "campo": null,
+        "motivo": "la regla que emitió estado/veredicto vive inline en ejecutarNivel() de lab/042-puertas/run-puertas.mjs, sin exportar (main() se ejecuta al cargar el módulo) y acoplada a lanzar node --test/cargo: reutilizarla desde este arnés exigiría extraerla de producción, así que se declara no alcanzada en vez de simularla en Python. La puerta pura actual verde (verificar_beg105.sh, referencia) es el estado presente del repo, no un replay semántico de este fixture",
+        "criterio": "estado ok == ejecutadas==planificadas sin fallo real (ejecutarNivel)",
+        "regla_produccion": "lab/042-puertas/run-puertas.mjs: ejecutarNivel()"
+      },
+      "replay_funcional": {
+        "alcanzado": false,
+        "nivel": "replay_funcional",
+        "motivo": "replay funcional fuera de alcance en este arnés puro: exige la aplicación/navegador real de BEG-026/BEG-058"
       }
     },
     {
@@ -60,6 +96,33 @@
         "id": "finding-658820-1797583944292619291-0",
         "outcome": "no_evidence",
         "step_id": "confirm-folder"
+      },
+      "nivel_alcanzado": "replay_semantico",
+      "validacion_de_artefacto": {
+        "nivel": "validacion_de_artefacto",
+        "veredicto": "VALIDO",
+        "coincide": true,
+        "campo": null
+      },
+      "replay_semantico": {
+        "alcanzado": true,
+        "nivel": "replay_semantico",
+        "criterio": "actor/medio/gesto observados del hallazgo según la función del ejecutor BEG-058 (espejo de ObservedGesture::from_channel_str, src/uat.rs)",
+        "regla_produccion": "lab/026-regresion/run_regression.py: gesto_observado()",
+        "veredicto": "VALIDO",
+        "campo": null,
+        "detalle": {
+          "actor_observado": "operator",
+          "medio_observado": "terminal",
+          "gesto_observado": "teclado",
+          "motivo_modulo": null,
+          "limitacion_declarada": "validate_provenance_json (src/findings.rs, Rust) no se invoca desde este arnés puro sin binario ni subprocesos; su vía existente es `begira finding draft` (BEG-108). No simulada aquí"
+        }
+      },
+      "replay_funcional": {
+        "alcanzado": false,
+        "nivel": "replay_funcional",
+        "motivo": "replay funcional fuera de alcance en este arnés puro: exige la aplicación/navegador real de BEG-026/BEG-058"
       }
     },
     {
@@ -83,6 +146,30 @@
           "gesto": "teclado",
           "step_id": "confirm-folder"
         }
+      },
+      "nivel_alcanzado": "replay_semantico",
+      "validacion_de_artefacto": {
+        "nivel": "validacion_de_artefacto",
+        "veredicto": "VALIDO",
+        "coincide": true,
+        "campo": null
+      },
+      "replay_semantico": {
+        "alcanzado": true,
+        "nivel": "replay_semantico",
+        "criterio": "vínculo hallazgo↔escenario según la función que el main de run_regression.py ejecuta antes de importar Playwright o lanzar navegador (decide PENDIENTE vs ejecutar)",
+        "regla_produccion": "lab/026-regresion/run_regression.py: validar_vinculo()",
+        "veredicto": "VALIDO",
+        "campo": null,
+        "detalle": {
+          "compatible": true,
+          "motivos": []
+        }
+      },
+      "replay_funcional": {
+        "alcanzado": false,
+        "nivel": "replay_funcional",
+        "motivo": "replay funcional fuera de alcance en este arnés puro: exige la aplicación/navegador real de BEG-026/BEG-058"
       }
     },
     {
@@ -103,6 +190,31 @@
         "veredicto_fuente": "PASS",
         "checks": 11,
         "checks_ok": 11
+      },
+      "nivel_alcanzado": "replay_semantico",
+      "validacion_de_artefacto": {
+        "nivel": "validacion_de_artefacto",
+        "veredicto": "PASS",
+        "coincide": true,
+        "campo": null
+      },
+      "replay_semantico": {
+        "alcanzado": true,
+        "nivel": "replay_semantico",
+        "criterio": "vínculo hallazgo↔escenario embebido en el resultado, según validar_vinculo",
+        "regla_produccion": "lab/026-regresion/run_regression.py: validar_vinculo()",
+        "veredicto": "PASS",
+        "campo": null,
+        "detalle": {
+          "compatible": true,
+          "motivos": [],
+          "alcance": "solo el vínculo hallazgo↔escenario embebido; el veredicto PASS de las corridas con navegador (checks) es replay funcional BEG-026/BEG-058 y no se alcanza aquí"
+        }
+      },
+      "replay_funcional": {
+        "alcanzado": false,
+        "nivel": "replay_funcional",
+        "motivo": "replay funcional fuera de alcance en este arnés puro: exige la aplicación/navegador real de BEG-026/BEG-058"
       }
     }
   ],
@@ -113,22 +225,42 @@
     {
       "check": "evento 1 (puerta-pura-capturada): veredicto reproducido == registrado",
       "ok": true,
-      "detalle": "registrado=PASS reproducido=PASS"
+      "detalle": "registrado=PASS reproducido=PASS nivel=validacion_de_artefacto"
     },
     {
       "check": "evento 2 (hallazgo-exportado-beg058): veredicto reproducido == registrado",
       "ok": true,
-      "detalle": "registrado=VALIDO reproducido=VALIDO"
+      "detalle": "registrado=VALIDO reproducido=VALIDO nivel=replay_semantico"
     },
     {
       "check": "evento 3 (escenario-vinculado-beg058): veredicto reproducido == registrado",
       "ok": true,
-      "detalle": "registrado=VALIDO reproducido=VALIDO"
+      "detalle": "registrado=VALIDO reproducido=VALIDO nivel=replay_semantico"
     },
     {
       "check": "evento 4 (regresion-beg058): veredicto reproducido == registrado",
       "ok": true,
-      "detalle": "registrado=PASS reproducido=PASS"
+      "detalle": "registrado=PASS reproducido=PASS nivel=replay_semantico"
+    },
+    {
+      "check": "evento 1 (puerta-pura-capturada): nivel etiquetado honestamente (funcional nunca alcanzado aquí)",
+      "ok": true,
+      "detalle": "nivel_alcanzado=validacion_de_artefacto semantico_alcanzado=False"
+    },
+    {
+      "check": "evento 2 (hallazgo-exportado-beg058): nivel etiquetado honestamente (funcional nunca alcanzado aquí)",
+      "ok": true,
+      "detalle": "nivel_alcanzado=replay_semantico semantico_alcanzado=True"
+    },
+    {
+      "check": "evento 3 (escenario-vinculado-beg058): nivel etiquetado honestamente (funcional nunca alcanzado aquí)",
+      "ok": true,
+      "detalle": "nivel_alcanzado=replay_semantico semantico_alcanzado=True"
+    },
+    {
+      "check": "evento 4 (regresion-beg058): nivel etiquetado honestamente (funcional nunca alcanzado aquí)",
+      "ok": true,
+      "detalle": "nivel_alcanzado=replay_semantico semantico_alcanzado=True"
     }
   ]
 }
