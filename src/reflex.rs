@@ -45,6 +45,50 @@
 //! regla mutada cambia el resultado del replay igual que el
 //! del directo, como exige el replay semántico de BEG-114.
 //!
+//! Sesión continua (BEG-145): [`ContinuousSession`] es el
+//! arnés de sesión viva que integra este motor con la
+//! situación incremental de BEG-121, reutilizando los
+//! productores ya acreditados ([`crate::situation::SituationEvent`]
+//! con identidad BEG-120 y [`ReflexEvent`]) sin captura
+//! nueva (la captura continua real es BEG-146, fuera de
+//! alcance). Cada observación viva llega como un par
+//! [`LiveObservation`] que nombra la misma fuente, el mismo
+//! `seq` y el mismo sujeto en ambas representaciones; el par
+//! incoherente (fuente/`seq`/sujeto distintos, identidad no
+//! verificable o reloj regresado) se rechaza **antes** de
+//! tocar almacén alguno, contado en
+//! [`SessionCounters::inconsistent`]. La sesión aplica
+//! primero la situación y solo alimenta el motor cuando la
+//! aplicación devuelve `Applied`: un duplicado, una revisión
+//! tardía, un conflicto o un rechazo de situación nunca llega
+//! a Reflex (contado en
+//! [`SessionCounters::situation_not_applied`]), así que toda
+//! detección sale de hechos vigentes en la situación. Las
+//! transiciones de cobertura se declaran solo a través de la
+//! sesión (`declare_source` / `report_source_present` /
+//! `report_source_missing`), que las aplica a ambos almacenes
+//! y sincroniza la cobertura del motor desde el snapshot de
+//! situación ([`Engine::sync_coverage`]): no pueden divergir.
+//! Cada candidato emitido se devuelve atribuido en un
+//! [`AttributedCandidate`]: la evidencia del propio candidato
+//! (los `seq` de origen) más la `situation_revision` del
+//! almacén en el momento de la emisión. Detectar sigue siendo
+//! deducir: la atribución no verifica nada ni concede nada.
+//!
+//! Retenciones en sesión prolongada: la sesión no retiene
+//! historial de candidatos (se devuelven por ingesta o por
+//! avance); las cotas vigentes son las de ambos almacenes —
+//! situación (`MAX_*` de `situation.rs`, con `dropped_changes`
+//! y el horizonte `historia_incompleta` del delta) y motor
+//! (`pending_dropped`, `keys_evicted`, descarte contado)— y
+//! la sesión solo cuenta lo que cada almacén descartó o no
+//! aplicó. El coste de la monitorización se mide por seam:
+//! [`NanoClock`] inyectable ([`SystemNanoClock`] en
+//! producción, [`ManualNanoClock`] determinista en pruebas)
+//! acumula por etapa en [`ContinuousSession::cost`] —tiempo
+//! de aplicación en situación y de evaluación en el motor,
+//! con sus recuentos de ingestas alimentadas y avances—.
+//!
 //! Distinto de `wasmrules.rs`: aquello aloja analizadores
 //! WASM ajenos por el mundo WIT; esto es un DSL propio,
 //! determinista y sin ejecución de código ajeno. Sin disco y
@@ -55,12 +99,16 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 use crate::evidence::json_string;
 use crate::ontology::{
     basis_registration, BasisKind, BasisRef, Classified, ClassifiedEntry, ObservationLevel,
 };
-use crate::situation::{SituationSnapshot, SourceId, SourceStatus, SubjectKey};
+use crate::situation::{
+    ApplyOutcome, DeltaError, Situation, SituationCounters, SituationDelta, SituationEvent,
+    SituationSnapshot, SourceId, SourceStatus, SubjectKey,
+};
 
 /// Ventana máxima declarable por regla (1 h en ms monotónicos).
 pub const MAX_WINDOW_MS: u64 = 3_600_000;
@@ -1077,10 +1125,410 @@ pub fn replay(rules: Vec<Rule>, steps: &[ReplayStep]) -> Result<ReplayOutcome, &
     })
 }
 
+/// Fuente de tiempo monotónico en nanosegundos para medir el
+/// coste de la sesión continua por seam (BEG-145): producción
+/// usa [`SystemNanoClock`]; las pruebas usan
+/// [`ManualNanoClock`], cuyo paso por lectura hace la medida
+/// por etapa exactamente predecible.
+pub trait NanoClock {
+    fn now_ns(&self) -> u64;
+}
+
+/// Reloj de nanosegundos determinista para pruebas: cada
+/// lectura devuelve el valor actual y avanza `step_ns`. Con
+/// paso 0 es un reloj manual puro ([`ManualNanoClock::advance`]).
+#[derive(Debug)]
+pub struct ManualNanoClock {
+    now: Cell<u64>,
+    step_ns: u64,
+}
+
+impl ManualNanoClock {
+    pub fn new(start_ns: u64) -> Self {
+        Self {
+            now: Cell::new(start_ns),
+            step_ns: 0,
+        }
+    }
+
+    pub fn with_step(start_ns: u64, step_ns: u64) -> Self {
+        Self {
+            now: Cell::new(start_ns),
+            step_ns,
+        }
+    }
+
+    pub fn advance(&self, delta_ns: u64) {
+        self.now.set(self.now.get() + delta_ns);
+    }
+}
+
+impl NanoClock for ManualNanoClock {
+    fn now_ns(&self) -> u64 {
+        let value = self.now.get();
+        self.now.set(value + self.step_ns);
+        value
+    }
+}
+
+/// Reloj de nanosegundos de pared monotónica para producción:
+/// mide el coste real por etapa de la sesión.
+#[derive(Debug)]
+pub struct SystemNanoClock {
+    start: Instant,
+}
+
+impl SystemNanoClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemNanoClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NanoClock for SystemNanoClock {
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Observación viva de la sesión continua (BEG-145): el mismo
+/// hecho acreditado en las dos representaciones que consume
+/// la sesión —[`SituationEvent`] para la situación incremental
+/// y [`ReflexEvent`] para el motor—. Ambas han de nombrar la
+/// misma fuente, el mismo `seq` y el mismo sujeto (la clave
+/// del primero ha de ser el sujeto del segundo); si no, la
+/// sesión rechaza el par antes de aplicar nada.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveObservation {
+    pub situation: SituationEvent,
+    pub reflex: ReflexEvent,
+}
+
+/// Candidato de Reflex atribuido a la situación vigente en el
+/// momento de su emisión (BEG-145): la evidencia propia del
+/// candidato (los `seq` de los eventos que lo sostienen) más
+/// la revisión del almacén de situación a fecha de emisión.
+/// La atribución no cambia el nivel: sigue siendo un candidato
+/// deducido, nunca un hecho verificado.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributedCandidate {
+    pub candidate: Candidate,
+    pub situation_revision: u64,
+}
+
+impl AttributedCandidate {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"candidate\":{},\"situation_revision\":{}}}",
+            self.candidate.to_json(),
+            self.situation_revision
+        )
+    }
+}
+
+/// Resultado declarado de una ingesta en sesión continua.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IngestOutcome {
+    pub situation: ApplyOutcome,
+    pub candidates: Vec<AttributedCandidate>,
+}
+
+/// Contadores declarados de la sesión continua: todo par
+/// rechazado o no aplicado cuenta, además de los contadores
+/// propios de cada almacén ([`ReflexCounters`] y
+/// `SituationCounters`, accesibles por la sesión).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionCounters {
+    /// Ingestas intentadas.
+    pub observations: u64,
+    /// Pares incoherentes rechazados antes de aplicar nada
+    /// (fuente/`seq`/sujeto distintos, identidad no verificable
+    /// o reloj regresado).
+    pub inconsistent: u64,
+    /// Observaciones que la situación no aplicó (duplicado,
+    /// tardía, conflicto o rechazo) y por tanto nunca llegaron
+    /// al motor.
+    pub situation_not_applied: u64,
+    /// Errores del motor tras una aplicación ya hecha;
+    /// inalcanzables por construcción (los prechequeos los
+    /// descartan antes), contados si ocurrieran.
+    pub reflex_errors: u64,
+    /// Candidatos atribuidos devueltos (ingestas y avances).
+    pub emitted: u64,
+}
+
+impl SessionCounters {
+    pub fn to_json(self) -> String {
+        format!(
+            "{{\"observations\":{},\"inconsistent\":{},\"situation_not_applied\":{},\"reflex_errors\":{},\"emitted\":{}}}",
+            self.observations,
+            self.inconsistent,
+            self.situation_not_applied,
+            self.reflex_errors,
+            self.emitted
+        )
+    }
+}
+
+/// Coste acumulado de la monitorización continua, medido por
+/// el seam [`NanoClock`] y desglosado por etapa (BEG-145).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionCost {
+    /// Nanosegundos de aplicación en la situación.
+    pub situation_ns: u64,
+    /// Nanosegundos de evaluación en el motor (ingestas
+    /// alimentadas y avances de reloj).
+    pub reflex_ns: u64,
+    /// Ingestas que llegaron al motor (aplicadas en situación).
+    pub reflex_fed: u64,
+    /// Avances de reloj de sesión completados.
+    pub advances: u64,
+}
+
+impl SessionCost {
+    pub fn total_ns(&self) -> u64 {
+        self.situation_ns + self.reflex_ns
+    }
+
+    pub fn to_json(self) -> String {
+        format!(
+            "{{\"situation_ns\":{},\"reflex_ns\":{},\"total_ns\":{},\"reflex_fed\":{},\"advances\":{}}}",
+            self.situation_ns,
+            self.reflex_ns,
+            self.total_ns(),
+            self.reflex_fed,
+            self.advances
+        )
+    }
+}
+
+/// Sesión continua viva (BEG-145): posee un almacén de
+/// situación incremental y un motor de Reflex y los alimenta
+/// en orden —situación primero, motor después, solo con lo
+/// aplicado—. Ver la cabecera del módulo para el contrato
+/// completo (par coherente, cobertura única, atribución,
+/// retenciones y coste por seam).
+pub struct ContinuousSession {
+    situation: Situation,
+    engine: Engine,
+    clock: Box<dyn NanoClock>,
+    counters: SessionCounters,
+    cost: SessionCost,
+}
+
+impl ContinuousSession {
+    /// Sesión con el reloj de coste de producción
+    /// ([`SystemNanoClock`]).
+    pub fn new(rules: Vec<Rule>) -> Result<Self, &'static str> {
+        Self::with_clock(rules, Box::new(SystemNanoClock::new()))
+    }
+
+    /// Sesión con un seam de coste inyectable.
+    pub fn with_clock(rules: Vec<Rule>, clock: Box<dyn NanoClock>) -> Result<Self, &'static str> {
+        Ok(Self {
+            situation: Situation::new(),
+            engine: Engine::new(rules)?,
+            clock,
+            counters: SessionCounters::default(),
+            cost: SessionCost::default(),
+        })
+    }
+
+    /// Declara una fuente en ambos almacenes. Si la situación
+    /// la declara (`Applied`), la cobertura del motor se
+    /// sincroniza desde su snapshot; declarar una ya declarada
+    /// o por encima de la cota no toca el motor.
+    pub fn declare_source(&mut self, source: SourceId) -> ApplyOutcome {
+        let outcome = self.situation.declare_source(source);
+        if matches!(outcome, ApplyOutcome::Applied { .. }) {
+            self.engine.sync_coverage(&self.situation.snapshot());
+        }
+        outcome
+    }
+
+    /// Declara la vuelta de una fuente ausente en ambos
+    /// almacenes (la cobertura del motor se sincroniza desde
+    /// el snapshot de la situación). Una fuente no declarada
+    /// es error declarado, sin tocar almacén alguno.
+    pub fn report_source_present(
+        &mut self,
+        source: &SourceId,
+    ) -> Result<ApplyOutcome, &'static str> {
+        match self.situation.report_source_present(source) {
+            ApplyOutcome::Rejected(code) => Err(code),
+            outcome => {
+                if matches!(outcome, ApplyOutcome::Applied { .. }) {
+                    self.engine.sync_coverage(&self.situation.snapshot());
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Declara la pérdida de una fuente en ambos almacenes:
+    /// la situación retira lo afirmado solo por ella y la
+    /// cobertura del motor pasa a ausente desde el mismo
+    /// snapshot, así que lo que venza sin cobertura no emite.
+    pub fn report_source_missing(
+        &mut self,
+        source: &SourceId,
+    ) -> Result<ApplyOutcome, &'static str> {
+        match self.situation.report_source_missing(source) {
+            ApplyOutcome::Rejected(code) => Err(code),
+            outcome => {
+                if matches!(outcome, ApplyOutcome::Applied { .. }) {
+                    self.engine.sync_coverage(&self.situation.snapshot());
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    fn attribute(&mut self, candidates: Vec<Candidate>) -> Vec<AttributedCandidate> {
+        let revision = self.situation.revision();
+        let attributed: Vec<AttributedCandidate> = candidates
+            .into_iter()
+            .map(|candidate| AttributedCandidate {
+                candidate,
+                situation_revision: revision,
+            })
+            .collect();
+        self.counters.emitted += attributed.len() as u64;
+        attributed
+    }
+
+    /// Ingiere una observación viva. Orden cerrado:
+    /// prechequeo del par (misma fuente, mismo `seq`, sujeto =
+    /// clave de la identidad de situación, reloj no regresado;
+    /// el fallo no aplica nada), aplicación en la situación y,
+    /// solo si aplicó, evaluación en el motor con la revisión
+    /// resultante atribuida a cada candidato.
+    pub fn ingest(&mut self, observation: LiveObservation) -> Result<IngestOutcome, &'static str> {
+        self.counters.observations += 1;
+        let (sit_source, sit_seq, identity) = match &observation.situation {
+            SituationEvent::Entity(e) => (&e.source, e.seq, &e.subject),
+            SituationEvent::Relation(e) => (&e.source, e.seq, &e.from_subject),
+        };
+        if observation.reflex.source != *sit_source {
+            self.counters.inconsistent += 1;
+            return Err("fuente_no_coincide");
+        }
+        if observation.reflex.seq != sit_seq {
+            self.counters.inconsistent += 1;
+            return Err("seq_no_coincide");
+        }
+        match SubjectKey::from_identity(identity) {
+            Err(field) => {
+                self.counters.inconsistent += 1;
+                return Err(match field {
+                    "app_name" => "identidad_no_verificable:app_name",
+                    "window_id" => "identidad_no_verificable:window_id",
+                    _ => "identidad_no_verificable:generation",
+                });
+            }
+            Ok(key) if key != observation.reflex.subject => {
+                self.counters.inconsistent += 1;
+                return Err("sujeto_no_coincide");
+            }
+            Ok(_) => {}
+        }
+        if observation.reflex.at_ms < self.engine.now_ms() {
+            self.counters.inconsistent += 1;
+            return Err("reloj_no_monotono");
+        }
+        let t0 = self.clock.now_ns();
+        let outcome = self.situation.apply(observation.situation);
+        let t1 = self.clock.now_ns();
+        self.cost.situation_ns += t1.saturating_sub(t0);
+        if !matches!(outcome, ApplyOutcome::Applied { .. }) {
+            self.counters.situation_not_applied += 1;
+            return Ok(IngestOutcome {
+                situation: outcome,
+                candidates: Vec::new(),
+            });
+        }
+        match self.engine.on_event(observation.reflex) {
+            Err(code) => {
+                self.counters.reflex_errors += 1;
+                Err(code)
+            }
+            Ok(candidates) => {
+                let t2 = self.clock.now_ns();
+                self.cost.reflex_ns += t2.saturating_sub(t1);
+                self.cost.reflex_fed += 1;
+                let attributed = self.attribute(candidates);
+                Ok(IngestOutcome {
+                    situation: outcome,
+                    candidates: attributed,
+                })
+            }
+        }
+    }
+
+    /// Avanza el reloj del motor sin observación nueva (plazos
+    /// que vencen en silencio): los candidatos salen atribuidos
+    /// a la revisión vigente de la situación.
+    pub fn advance_to(&mut self, now_ms: u64) -> Result<Vec<AttributedCandidate>, &'static str> {
+        let t0 = self.clock.now_ns();
+        let candidates = self.engine.advance_to(now_ms)?;
+        let t1 = self.clock.now_ns();
+        self.cost.reflex_ns += t1.saturating_sub(t0);
+        self.cost.advances += 1;
+        Ok(self.attribute(candidates))
+    }
+
+    pub fn situation_revision(&self) -> u64 {
+        self.situation.revision()
+    }
+
+    pub fn situation_snapshot(&self) -> SituationSnapshot {
+        self.situation.snapshot()
+    }
+
+    /// Delta de situación retenido en la ventana acotada:
+    /// fuera de ella, `historia_incompleta` declarado.
+    pub fn situation_delta(&self, desde: u64) -> Result<SituationDelta, DeltaError> {
+        self.situation.delta(desde)
+    }
+
+    pub fn situation_counters(&self) -> SituationCounters {
+        self.situation.counters()
+    }
+
+    pub fn reflex_counters(&self) -> ReflexCounters {
+        self.engine.counters()
+    }
+
+    pub fn session_counters(&self) -> SessionCounters {
+        self.counters
+    }
+
+    /// Coste acumulado medido por el seam de reloj.
+    pub fn cost(&self) -> SessionCost {
+        self.cost
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.engine.now_ms()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.engine.pending_count()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::situation::Situation;
+    use crate::process::{ObservedIdentity, ProcessIdentity};
+    use crate::situation::{EntityEvent, EntityId, EntityKind, Situation};
 
     fn subject() -> SubjectKey {
         SubjectKey {
@@ -1551,5 +1999,468 @@ mod tests {
             .candidates
             .is_empty());
         assert_eq!(replay(mutated, &traced).unwrap().candidates.len(), 1);
+    }
+
+    // --- Sesión continua (BEG-145) ---
+
+    fn live_identity() -> ObservedIdentity {
+        ObservedIdentity::new(
+            Some("app".to_string()),
+            Some("w1".to_string()),
+            ProcessIdentity {
+                pid: 7,
+                start_ticks: Some(1),
+                scope: Some("/user.slice".to_string()),
+                uid: Some(1000),
+                cwd: Some(std::path::PathBuf::from("/work/app")),
+                exe: Some(std::path::PathBuf::from("/usr/bin/app")),
+            },
+        )
+    }
+
+    fn live(
+        seq: u64,
+        at_ms: u64,
+        revision: u64,
+        entity_id: &str,
+        kind: &str,
+        fields: Vec<(&str, Value)>,
+    ) -> LiveObservation {
+        LiveObservation {
+            situation: SituationEvent::Entity(EntityEvent {
+                source: feed(),
+                seq,
+                subject: live_identity(),
+                kind: EntityKind::new("operation").unwrap(),
+                id: EntityId::new(entity_id).unwrap(),
+                revision,
+                level: ObservationLevel::Observed,
+                basis: BasisRef::source("situation.feed"),
+            }),
+            reflex: evf(seq, at_ms, kind, fields),
+        }
+    }
+
+    fn new_session() -> ContinuousSession {
+        let mut session =
+            ContinuousSession::with_clock(builtin_rules(), Box::new(ManualNanoClock::new(0)))
+                .expect("sesión continua");
+        assert!(matches!(
+            session.declare_source(feed()),
+            ApplyOutcome::Applied { .. }
+        ));
+        session
+    }
+
+    #[test]
+    fn sesion_continua_detecta_con_evidencia_y_revision() {
+        // AC1: en una sesión viva, las tres reglas built-in
+        // detectan sobre la situación incremental y cada
+        // candidato sale atribuido a su evidencia y a la
+        // revisión de la situación en su emisión.
+        let mut session = new_session();
+        let mut all: Vec<AttributedCandidate> = Vec::new();
+        let op = |name: &str| vec![("operation", Value::Str(name.to_string()))];
+
+        // op1 termina a tiempo: sin detección.
+        let out = session
+            .ingest(live(1, 0, 1, "op1", "operation.started", op("op1")))
+            .unwrap();
+        assert!(matches!(out.situation, ApplyOutcome::Applied { .. }));
+        assert!(out.candidates.is_empty());
+        let out = session
+            .ingest(live(2, 100, 2, "op1", "operation.completed", op("op1")))
+            .unwrap();
+        assert!(out.candidates.is_empty());
+
+        // op2 no termina: al vencer el plazo emite, atribuido a
+        // la revisión vigente (declarar + 3 aplicaciones = 4).
+        let out = session
+            .ingest(live(3, 200, 3, "op2", "operation.started", op("op2")))
+            .unwrap();
+        assert!(out.candidates.is_empty());
+        let out = session.advance_to(2_200).unwrap();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].candidate.emit_kind, "operation_timeout");
+        assert_eq!(out[0].candidate.evidence.len(), 1);
+        assert_eq!(out[0].candidate.evidence[0].seq, 3);
+        assert_eq!(out[0].candidate.evidence[0].kind, "operation.started");
+        assert_eq!(out[0].situation_revision, 4);
+        assert_eq!(out[0].situation_revision, session.situation_revision());
+        all.extend(out);
+
+        // op3: error no surgido y cierre ok en la misma ingesta.
+        session
+            .ingest(live(
+                4,
+                2_300,
+                4,
+                "op3",
+                "operation.error",
+                vec![
+                    ("operation", Value::Str("op3".to_string())),
+                    ("surfaced", Value::Bool(false)),
+                ],
+            ))
+            .unwrap();
+        let out = session
+            .ingest(live(
+                5,
+                2_400,
+                5,
+                "op3",
+                "operation.completed",
+                vec![
+                    ("operation", Value::Str("op3".to_string())),
+                    ("outcome", Value::Str("ok".to_string())),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(out.situation, ApplyOutcome::Applied { revision: 6 });
+        assert_eq!(out.candidates.len(), 1, "{out:?}");
+        assert_eq!(out.candidates[0].candidate.emit_kind, "hidden_error");
+        assert_eq!(out.candidates[0].situation_revision, 6);
+        let seqs: Vec<u64> = out.candidates[0]
+            .candidate
+            .evidence
+            .iter()
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(seqs, vec![4, 5]);
+        all.extend(out.candidates);
+
+        // op4: tres fallos correlacionados emiten al umbral.
+        for (seq, at, rev) in [(6u64, 2_500u64, 6u64), (7, 2_600, 7), (8, 2_700, 8)] {
+            let out = session
+                .ingest(live(seq, at, rev, "op4", "operation.failed", op("op4")))
+                .unwrap();
+            if seq < 8 {
+                assert!(out.candidates.is_empty());
+            } else {
+                assert_eq!(out.candidates.len(), 1, "{out:?}");
+                assert_eq!(out.candidates[0].candidate.emit_kind, "repeated_failure");
+                let seqs: Vec<u64> = out.candidates[0]
+                    .candidate
+                    .evidence
+                    .iter()
+                    .map(|e| e.seq)
+                    .collect();
+                assert_eq!(seqs, vec![6, 7, 8]);
+                all.extend(out.candidates);
+            }
+        }
+
+        // op5: la fuente se pierde antes del plazo. La situación
+        // retira lo afirmado por ella y, sin cobertura, el plazo
+        // vence sin candidato (contado, jamás fabricado).
+        session
+            .ingest(live(9, 2_800, 9, "op5", "operation.started", op("op5")))
+            .unwrap();
+        assert!(matches!(
+            session.report_source_missing(&feed()),
+            Ok(ApplyOutcome::Applied { .. })
+        ));
+        let snap = session.situation_snapshot();
+        assert!(snap.entities.is_empty(), "{snap:?}");
+        assert_eq!(snap.source(&feed()).unwrap().status, SourceStatus::Missing);
+        assert!(session.advance_to(4_800).unwrap().is_empty());
+        assert_eq!(session.reflex_counters().expired_without_coverage, 1);
+
+        // La fuente vuelve y la misma espera, re-afirmada con
+        // revisión mayor, sí emite al vencer (con cobertura).
+        assert!(matches!(
+            session.report_source_present(&feed()),
+            Ok(ApplyOutcome::Applied { .. })
+        ));
+        session
+            .ingest(live(10, 4_900, 10, "op5", "operation.started", op("op5")))
+            .unwrap();
+        let out = session.advance_to(6_900).unwrap();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].candidate.emit_kind, "operation_timeout");
+        assert_eq!(out[0].candidate.evidence[0].seq, 10);
+        all.extend(out);
+
+        // Toda detección: deducida con base de regla, evidencia
+        // presente y revisiones de atribución monótonas.
+        assert_eq!(all.len(), 4);
+        let mut last_revision = 0;
+        for attributed in &all {
+            let cand = &attributed.candidate;
+            assert_eq!(cand.validate(), Ok(()));
+            assert_eq!(cand.level, ObservationLevel::Deduced);
+            assert!(!cand.evidence.is_empty());
+            assert!(attributed.situation_revision >= last_revision);
+            last_revision = attributed.situation_revision;
+            assert!(attributed.to_json().contains("\"situation_revision\""));
+        }
+        let counters = session.session_counters();
+        assert_eq!(counters.observations, 10);
+        assert_eq!(counters.inconsistent, 0);
+        assert_eq!(counters.situation_not_applied, 0);
+        assert_eq!(counters.reflex_errors, 0);
+        assert_eq!(counters.emitted, 4);
+        assert_eq!(session.reflex_counters().candidates_emitted, 4);
+    }
+
+    #[test]
+    fn sesion_rechaza_pares_incoherentes_y_no_aplicados() {
+        // El par incoherente se rechaza antes de aplicar nada;
+        // lo que la situación no aplica nunca llega al motor.
+        let mut session = new_session();
+        let base_revision = session.situation_revision();
+        assert_eq!(base_revision, 1);
+
+        let mut bad = live(
+            1,
+            0,
+            1,
+            "op1",
+            "operation.started",
+            vec![("operation", Value::Str("op1".into()))],
+        );
+        bad.reflex.seq = 99;
+        assert_eq!(session.ingest(bad), Err("seq_no_coincide"));
+
+        let mut bad = live(
+            1,
+            0,
+            1,
+            "op1",
+            "operation.started",
+            vec![("operation", Value::Str("op1".into()))],
+        );
+        bad.reflex.subject.pid = 8;
+        assert_eq!(session.ingest(bad), Err("sujeto_no_coincide"));
+
+        let mut bad = live(
+            1,
+            0,
+            1,
+            "op1",
+            "operation.started",
+            vec![("operation", Value::Str("op1".into()))],
+        );
+        bad.reflex.source = SourceId::new("otra").unwrap();
+        assert_eq!(session.ingest(bad), Err("fuente_no_coincide"));
+
+        // Nada se aplicó en ningún almacén.
+        assert_eq!(session.situation_revision(), base_revision);
+        assert_eq!(session.reflex_counters().events_seen, 0);
+        assert_eq!(session.session_counters().inconsistent, 3);
+
+        let started = live(
+            1,
+            0,
+            1,
+            "op1",
+            "operation.started",
+            vec![("operation", Value::Str("op1".into()))],
+        );
+        let out = session.ingest(started.clone()).unwrap();
+        assert!(matches!(out.situation, ApplyOutcome::Applied { .. }));
+        assert_eq!(session.reflex_counters().events_applied, 1);
+
+        // Reentrega exacta: duplicado en situación, el motor ni
+        // la ve (sin doble conteo de `seq` en Reflex).
+        let out = session.ingest(started).unwrap();
+        assert_eq!(out.situation, ApplyOutcome::Duplicate);
+        assert!(out.candidates.is_empty());
+        assert_eq!(session.reflex_counters().events_applied, 1);
+
+        session
+            .ingest(live(
+                2,
+                100,
+                2,
+                "op1",
+                "operation.completed",
+                vec![("operation", Value::Str("op1".into()))],
+            ))
+            .unwrap();
+        // Revisión tardía del sujeto con `seq` fresco: tampoco
+        // llega al motor.
+        let out = session
+            .ingest(live(
+                3,
+                200,
+                1,
+                "op1",
+                "operation.failed",
+                vec![("operation", Value::Str("op1".into()))],
+            ))
+            .unwrap();
+        assert_eq!(out.situation, ApplyOutcome::StaleRevision);
+        assert_eq!(session.reflex_counters().events_applied, 2);
+
+        // Reloj regresado tras un avance: el prechequeo lo
+        // rechaza antes de aplicar en situación.
+        session.advance_to(10_000).unwrap();
+        let revision_before = session.situation_revision();
+        assert_eq!(
+            session.ingest(live(
+                4,
+                5,
+                3,
+                "op1",
+                "operation.started",
+                vec![("operation", Value::Str("op1".into()))],
+            )),
+            Err("reloj_no_monotono")
+        );
+        assert_eq!(session.situation_revision(), revision_before);
+
+        let counters = session.session_counters();
+        assert_eq!(counters.observations, 8);
+        assert_eq!(counters.inconsistent, 4);
+        assert_eq!(counters.situation_not_applied, 2);
+        assert_eq!(counters.reflex_errors, 0);
+        assert_eq!(counters.emitted, 0);
+    }
+
+    #[test]
+    fn sesion_prolongada_respeta_retenciones_y_declara_desartes() {
+        // AC2: 800 observaciones seguidas ejercitan las cotas
+        // vigentes de ambos almacenes; cada descarte queda
+        // contado y el delta fuera de ventana se declara.
+        let mut session = new_session();
+
+        // Fase 1: 200 esperas en el mismo instante; la cota por
+        // regla de la espera es 128 pendientes.
+        for i in 1..=200u64 {
+            let name = format!("op-{i:03}");
+            let out = session
+                .ingest(live(
+                    i,
+                    0,
+                    i,
+                    &name,
+                    "operation.started",
+                    vec![("operation", Value::Str(name.clone()))],
+                ))
+                .unwrap();
+            assert!(matches!(out.situation, ApplyOutcome::Applied { .. }));
+        }
+        assert_eq!(session.pending_count(), 128);
+        assert_eq!(session.reflex_counters().pending_dropped, 72);
+
+        // Al vencer con cobertura emiten los 128 retenidos; los
+        // 72 descartados no emiten jamás y su descarte ya contó.
+        let out = session.advance_to(2_000).unwrap();
+        assert_eq!(out.len(), 128);
+        assert!(out
+            .iter()
+            .all(|a| a.candidate.emit_kind == "operation_timeout"));
+        assert!(out
+            .iter()
+            .all(|a| a.situation_revision == session.situation_revision()));
+        assert_eq!(session.pending_count(), 0);
+
+        // Fase 2: 600 fallos correlacionados. La regla emite al
+        // primer umbral y el cooldown suprime el resto (199).
+        for j in 0..600u64 {
+            let seq = 201 + j;
+            let out = session
+                .ingest(live(
+                    seq,
+                    2_000 + j,
+                    seq,
+                    "current",
+                    "operation.failed",
+                    vec![("operation", Value::Str("bulk".into()))],
+                ))
+                .unwrap();
+            assert!(
+                matches!(out.situation, ApplyOutcome::Applied { .. }),
+                "{out:?}"
+            );
+        }
+        assert_eq!(session.reflex_counters().cooldown_suppressed, 199);
+        assert_eq!(session.reflex_counters().candidates_emitted, 129);
+
+        // Situación: 1 cambio de declaración + 2 por aplicación
+        // (800) = 1601 cambios; la ventana retiene 1024 y
+        // `dropped_changes` declara los 577 rotados. El cambio
+        // 577 de la cronología lleva la revisión 289.
+        assert_eq!(session.situation_counters().dropped_changes, 577);
+        assert_eq!(
+            session.situation_delta(0),
+            Err(DeltaError::HistoryIncomplete {
+                earliest_available: 289
+            })
+        );
+        assert!(session.situation_delta(289).is_ok());
+        let snap = session.situation_snapshot();
+        assert_eq!(snap.entities.len(), 201);
+        assert_eq!(snap.revision, session.situation_revision());
+
+        let counters = session.session_counters();
+        assert_eq!(counters.observations, 800);
+        assert_eq!(counters.inconsistent, 0);
+        assert_eq!(counters.situation_not_applied, 0);
+        assert_eq!(counters.emitted, 129);
+        assert_eq!(session.pending_count(), 0);
+    }
+
+    #[test]
+    fn coste_de_sesion_medido_por_seam() {
+        // AC3: el seam determinista atribuye el coste por etapa
+        // de forma exacta; el reloj de producción mide de verdad.
+        let mut session = ContinuousSession::with_clock(
+            builtin_rules(),
+            Box::new(ManualNanoClock::with_step(0, 100)),
+        )
+        .expect("sesión con seam");
+        session.declare_source(feed());
+        let op = |name: &str| vec![("operation", Value::Str(name.to_string()))];
+        session
+            .ingest(live(1, 0, 1, "op1", "operation.started", op("op1")))
+            .unwrap();
+        session
+            .ingest(live(2, 100, 2, "op1", "operation.completed", op("op1")))
+            .unwrap();
+        for (seq, at, rev) in [(3u64, 200u64, 3u64), (4, 300, 4), (5, 400, 5)] {
+            session
+                .ingest(live(seq, at, rev, "op2", "operation.failed", op("op2")))
+                .unwrap();
+        }
+        // 5 ingestas alimentadas: 100 ns por etapa y lectura.
+        let cost = session.cost();
+        assert_eq!(cost.situation_ns, 500);
+        assert_eq!(cost.reflex_ns, 500);
+        assert_eq!(cost.total_ns(), 1_000);
+        assert_eq!(cost.reflex_fed, 5);
+        assert_eq!(cost.advances, 0);
+        assert!(cost.to_json().contains("\"total_ns\":1000"));
+
+        session.advance_to(10_000).unwrap();
+        let cost = session.cost();
+        assert_eq!(cost.reflex_ns, 600);
+        assert_eq!(cost.advances, 1);
+
+        // El reloj de producción es monotónico y la sesión por
+        // defecto acumula coste real > 0 al alimentarse.
+        let clock = SystemNanoClock::new();
+        let first = clock.now_ns();
+        assert!(clock.now_ns() >= first);
+        let mut session = ContinuousSession::new(builtin_rules()).expect("sesión");
+        session.declare_source(feed());
+        for i in 1..=20u64 {
+            let name = format!("op-{i:02}");
+            session
+                .ingest(live(
+                    i,
+                    0,
+                    i,
+                    &name,
+                    "operation.started",
+                    vec![("operation", Value::Str(name.clone()))],
+                ))
+                .unwrap();
+        }
+        let cost = session.cost();
+        assert_eq!(cost.reflex_fed, 20);
+        assert!(cost.total_ns() > 0, "{cost:?}");
+        assert_eq!(cost.total_ns(), cost.situation_ns + cost.reflex_ns);
     }
 }
