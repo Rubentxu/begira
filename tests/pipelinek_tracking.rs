@@ -733,3 +733,308 @@ fn extracto_desconexion_en_segunda_pagina_no_inventa() {
     let _ = std::fs::remove_file(&console_path);
     let _ = std::fs::remove_file(&fake);
 }
+
+// ---------------------------------------------------------------------------
+// BEG-076: reanudar sin perder mensajes. El cursor persistido solo
+// cubre ordinales emitidos contiguos: un corte en la segunda
+// página, el límite de 50 líneas o un fallo al escribir no pueden
+// acreditar lo no entregado; la concatenación de extractos debe
+// reproducir los ordinales de origen 0..=1100 sin huecos.
+// ---------------------------------------------------------------------------
+
+/// Extrae las cadenas del array `"lines":[...]` de un extracto
+/// (los textos de prueba no contienen comillas ni barras).
+fn excerpt_lines(json: &str) -> Vec<String> {
+    let Some(start) = json.find("\"lines\":[") else {
+        return Vec::new();
+    };
+    let rest = &json[start + "\"lines\":[".len()..];
+    let mut out = Vec::new();
+    let mut chars = rest.chars().peekable();
+    loop {
+        match chars.next() {
+            Some('"') => {
+                let mut s = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(esc) = chars.next() {
+                                s.push(esc);
+                            }
+                        }
+                        other => s.push(other),
+                    }
+                }
+                out.push(s);
+            }
+            Some(']') | None => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn expected_1101() -> Vec<String> {
+    (0..=1100u64)
+        .map(|n| {
+            if n == 1025 {
+                "BEG051-ERROR-1025".to_string()
+            } else {
+                format!("linea-{n}")
+            }
+        })
+        .collect()
+}
+
+fn console_1101(tag: &str, op: &str) -> PathBuf {
+    let owned: Vec<(String, u64, String)> = (0..=1100u64)
+        .map(|n| {
+            let text = if n == 1025 {
+                "BEG051-ERROR-1025".to_string()
+            } else {
+                format!("linea-{n}")
+            };
+            (op.to_string(), n, text)
+        })
+        .collect();
+    let refs: Vec<(&str, u64, &str)> = owned
+        .iter()
+        .map(|(o, n, t)| (o.as_str(), *n, t.as_str()))
+        .collect();
+    console_frames_file(tag, &refs)
+}
+
+#[test]
+fn extracto_truncado_continua_sin_perder_la_cola() {
+    // BEG-076 AC#2: con 1.101 líneas y el límite por defecto (50)
+    // el primer extracto emite 50 y acredita solo esas (cursor
+    // 49); la continuación entrega el resto. La concatenación
+    // reproduce los ordinales de origen sin huecos.
+    let op = format!("{RUN_FAIL}-s0-0");
+    let console_path = console_1101("console-beg076-truncado.jsonl", &op);
+    let fake = fake_paginado_bin();
+    let state = tmp_path("state-beg076-truncado.json");
+    let events = fixture("pipelinek-fail.jsonl");
+    let envs: &[(&str, &str)] = &[
+        ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+        ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+    ];
+    let expected = expected_1101();
+
+    let first = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op, &[]),
+        envs,
+    );
+    assert_eq!(first.status.code(), Some(0), "stderr: {}", stderr(&first));
+    let first_json = stdout(&first);
+    let first_lines = excerpt_lines(&first_json);
+    assert_eq!(first_lines.len(), 50, "{first_json}");
+    assert_eq!(&first_lines[..], &expected[..50]);
+    assert!(first_json.contains("\"truncated\":true"), "{first_json}");
+    assert!(
+        first_json.contains("\"console_cursor\":49"),
+        "solo lo emitido contiguo queda acreditado: {first_json}"
+    );
+    assert!(
+        first_json.contains("\"console_emitted_from\":0"),
+        "{first_json}"
+    );
+    assert!(
+        first_json.contains("\"console_emitted_to\":49"),
+        "{first_json}"
+    );
+    let saved = std::fs::read_to_string(&state).unwrap();
+    assert!(saved.contains("\"cc_0_ord\":49"), "estado: {saved}");
+
+    let second = run_env_str(
+        &excerpt_args(
+            state.to_str().unwrap(),
+            fake.to_str().unwrap(),
+            &op,
+            &["--max-lines", "2000", "--max-bytes", "1048576"],
+        ),
+        envs,
+    );
+    assert_eq!(second.status.code(), Some(0), "stderr: {}", stderr(&second));
+    let second_json = stdout(&second);
+    let second_lines = excerpt_lines(&second_json);
+    let mut concat = first_lines;
+    concat.extend(second_lines);
+    assert_eq!(concat, expected, "0..=1100 sin huecos ni repeticiones");
+    assert_eq!(
+        concat
+            .iter()
+            .filter(|l| l.as_str() == "BEG051-ERROR-1025")
+            .count(),
+        1
+    );
+    assert!(
+        second_json.contains("\"console_cursor\":1100"),
+        "{second_json}"
+    );
+    assert!(
+        second_json.contains("\"uncertain_replay_from\":null"),
+        "sin repetición incierta que declarar: {second_json}"
+    );
+
+    let third = run_env_str(
+        &excerpt_args(
+            state.to_str().unwrap(),
+            fake.to_str().unwrap(),
+            &op,
+            &["--max-lines", "2000", "--max-bytes", "1048576"],
+        ),
+        envs,
+    );
+    assert_eq!(third.status.code(), Some(0), "stderr: {}", stderr(&third));
+    assert!(
+        stdout(&third).contains("\"lines\":[]"),
+        "nada pendiente tras completar: {}",
+        stdout(&third)
+    );
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&console_path);
+    let _ = std::fs::remove_file(&fake);
+}
+
+#[test]
+fn extracto_corte_en_segunda_pagina_reanuda_sin_huecos() {
+    // BEG-076 AC#3: la segunda página se corta tras 3 frames. El
+    // cursor persistido no puede acreditar esos ordinales (antes
+    // guardaba 1026 sin entregar nada); el reinicio relee desde
+    // el principio y la concatenación cubre 0..=1100.
+    let op = format!("{RUN_FAIL}-s0-0");
+    let console_path = console_1101("console-beg076-corte.jsonl", &op);
+    let fake = fake_paginado_bin();
+    let state = tmp_path("state-beg076-corte.json");
+    let events = fixture("pipelinek-fail.jsonl");
+    let ample = ["--max-lines", "2000", "--max-bytes", "1048576"];
+
+    let cut = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op, &ample),
+        &[
+            ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+            ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+            ("BEG051_FAKE_DISCONNECT2", "1"),
+        ],
+    );
+    assert_eq!(cut.status.code(), Some(1), "stderr: {}", stderr(&cut));
+    assert!(
+        stderr(&cut).contains("no se entrega extracto"),
+        "motivo explícito: {}",
+        stderr(&cut)
+    );
+    assert!(
+        !stdout(&cut).contains("\"lines\""),
+        "nada emitido en el corte: {}",
+        stdout(&cut)
+    );
+    let saved = std::fs::read_to_string(&state).unwrap();
+    assert!(
+        !saved.contains("\"cc_0_ord\""),
+        "el cursor no acredita lo cortado: {saved}"
+    );
+
+    let retry = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op, &ample),
+        &[
+            ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+            ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(retry.status.code(), Some(0), "stderr: {}", stderr(&retry));
+    let retry_json = stdout(&retry);
+    let lines = excerpt_lines(&retry_json);
+    assert_eq!(lines, expected_1101(), "0..=1100 sin huecos");
+    assert!(
+        retry_json.contains("\"console_cursor\":1100"),
+        "{retry_json}"
+    );
+    assert!(
+        retry_json.contains("\"console_cursor_before\":null"),
+        "se reanuda desde el ordinal 0: {retry_json}"
+    );
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&console_path);
+    let _ = std::fs::remove_file(&fake);
+}
+
+#[test]
+fn extracto_fallo_al_escribir_no_avanza_e_identifica_la_repeticion() {
+    // BEG-076 AC#1/3 + DoD (fallo al escribir): stdout a
+    // /dev/full. La emisión falla, el cursor no avanza y el
+    // rango queda en `pending`; la siguiente invocación emite
+    // desde el mismo sitio y lo declara en
+    // `uncertain_replay_*`, sin mezclarlo en silencio.
+    let op = format!("{RUN_FAIL}-s0-0");
+    let console_path = console_1101("console-beg076-full.jsonl", &op);
+    let fake = fake_paginado_bin();
+    let state = tmp_path("state-beg076-full.json");
+    let events = fixture("pipelinek-fail.jsonl");
+    let envs: &[(&str, &str)] = &[
+        ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+        ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+    ];
+
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full disponible para simular el fallo de escritura");
+    let mut cmd = Command::new(bin());
+    cmd.args(excerpt_args(
+        state.to_str().unwrap(),
+        fake.to_str().unwrap(),
+        &op,
+        &[],
+    ))
+    .envs(envs.iter().map(|(k, v)| (*k, *v)))
+    .stdout(dev_full)
+    .stderr(std::process::Stdio::piped());
+    let failed = cmd.status().unwrap();
+    assert_eq!(failed.code(), Some(1), "la emisión fallida se declara");
+
+    let saved = std::fs::read_to_string(&state).unwrap();
+    assert!(
+        !saved.contains("\"cc_0_ord\""),
+        "el cursor no avanzó sin escritura confirmada: {saved}"
+    );
+    assert!(saved.contains("\"pending_from\":0"), "pending: {saved}");
+    assert!(saved.contains("\"pending_to\":49"), "pending: {saved}");
+
+    let retry = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op, &[]),
+        envs,
+    );
+    assert_eq!(retry.status.code(), Some(0), "stderr: {}", stderr(&retry));
+    let retry_json = stdout(&retry);
+    assert_eq!(excerpt_lines(&retry_json), expected_1101()[..50]);
+    assert!(
+        retry_json.contains("\"uncertain_replay_from\":0"),
+        "la repetición queda identificada: {retry_json}"
+    );
+    assert!(
+        retry_json.contains("\"uncertain_replay_to\":49"),
+        "{retry_json}"
+    );
+    assert!(retry_json.contains("\"console_cursor\":49"), "{retry_json}");
+
+    // Y la continuación cierra el recorrido completo sin huecos:
+    // lo entregado por las invocaciones sanas es 0..=1100.
+    let rest = run_env_str(
+        &excerpt_args(
+            state.to_str().unwrap(),
+            fake.to_str().unwrap(),
+            &op,
+            &["--max-lines", "2000", "--max-bytes", "1048576"],
+        ),
+        envs,
+    );
+    assert_eq!(rest.status.code(), Some(0), "stderr: {}", stderr(&rest));
+    let mut concat = excerpt_lines(&retry_json);
+    concat.extend(excerpt_lines(&stdout(&rest)));
+    assert_eq!(concat, expected_1101(), "0..=1100 sin huecos");
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&console_path);
+    let _ = std::fs::remove_file(&fake);
+}

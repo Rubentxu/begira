@@ -3364,13 +3364,29 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
             // fabrica uno desde los eventos, y el resultado sigue
             // saliendo del RunFinished ya leído).
             let page_arg = pipelinek::CONSOLE_PAGE_FRAMES.to_string();
-            let mut builder =
-                pipelinek::ExcerptBuilder::new(parsed.max_lines, parsed.max_bytes);
+            // BEG-076: foto de los cursores persistidos antes de
+            // leer nada. Solo se acredita lo que esta invocación
+            // emita de forma contigua y escriba bien; un corte o un
+            // fallo de escritura revierte a esta foto, y lo emitido
+            // sin confirmar queda declarado en `pending`.
+            let cursor_snapshot = tracker.console_snapshot();
+            let loaded_pending = tracker
+                .pending_console()
+                .filter(|(op, _, _)| *op == operation)
+                .map(|(_, from, to)| (from, to));
+            let mut builder = pipelinek::ExcerptBuilder::with_expected_first(
+                parsed.max_lines,
+                parsed.max_bytes,
+                console_cursor_before.map(|c| c + 1),
+            );
             let mut console_pages: u64 = 0;
             let mut page_error: Option<String> = None;
             loop {
                 console_pages += 1;
-                let cursor_before_page = tracker.console_cursor_for(&operation);
+                // La paginación sigue la marca de **lectura** de
+                // esta invocación (BEG-076); el cursor persistido
+                // solo se mueve al confirmar la emisión.
+                let cursor_before_page = tracker.console_read_cursor_for(&operation);
                 let mut argv: Vec<String> = vec![
                     "console".into(),
                     "--control-dir".into(),
@@ -3420,7 +3436,7 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
                     // Página corta: no hay más frames de la operación.
                     break;
                 }
-                let cursor_after_page = tracker.console_cursor_for(&operation);
+                let cursor_after_page = tracker.console_read_cursor_for(&operation);
                 let advanced = match (cursor_before_page, cursor_after_page) {
                     (None, Some(_)) => true,
                     (Some(a), Some(b)) => b > a,
@@ -3437,6 +3453,11 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
             }
             if let Some(motive) = page_error {
                 eprintln!("begira pipelinek excerpt: {motive}");
+                // BEG-076: nada se emitió — el cursor persistido
+                // vuelve a la foto anterior al corte (los frames
+                // de la página cortada no quedan acreditados) y
+                // la reanudación los relee desde ahí.
+                tracker.restore_console_snapshot(&cursor_snapshot);
                 let _ = pipelinek_save(&state_path, &tracker);
                 return 1;
             }
@@ -3459,9 +3480,23 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
                 Some(n) => n.to_string(),
                 None => "null".to_string(),
             };
-            let console_after = match tracker.console_cursor_for(&operation) {
+            // BEG-076: el cursor que este extracto acredita es el
+            // último ordinal emitido de forma **contigua**; lo
+            // leído más allá (cola truncada o tras un hueco) no se
+            // acredita y se releerá — declarado en `pending`.
+            let console_after = match excerpt.contiguous_until.or(console_cursor_before) {
                 Some(n) => n.to_string(),
                 None => "null".to_string(),
+            };
+            let opt_u64 = |v: Option<u64>| match v {
+                Some(n) => n.to_string(),
+                None => "null".to_string(),
+            };
+            let emitted_from = opt_u64(excerpt.first_emitted);
+            let emitted_to = opt_u64(excerpt.last_emitted);
+            let (uncertain_from, uncertain_to) = match loaded_pending {
+                Some((from, to)) => (from.to_string(), to.to_string()),
+                None => ("null".to_string(), "null".to_string()),
             };
             let step_json = match tracker.failed_step() {
                 Some(s) => format!(
@@ -3481,8 +3516,8 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
                 ),
                 None => "null".to_string(),
             };
-            println!(
-                "{{\"run_id\":{},\"operation\":{},\"state\":\"{state}\",\"outcome\":{outcome},\"outcome_raw\":{outcome_raw},\"console_reader_exit\":{},\"console_pages\":{},\"events_cursor_before\":{events_cursor_before},\"events_cursor\":{},\"console_cursor_before\":{console_before},\"console_cursor\":{console_after},\"frames_new\":{},\"lines\":[{}],\"truncated\":{},\"failed_step\":{step_json}}}",
+            let json_line = format!(
+                "{{\"run_id\":{},\"operation\":{},\"state\":\"{state}\",\"outcome\":{outcome},\"outcome_raw\":{outcome_raw},\"console_reader_exit\":{},\"console_pages\":{},\"events_cursor_before\":{events_cursor_before},\"events_cursor\":{},\"console_cursor_before\":{console_before},\"console_cursor\":{console_after},\"frames_new\":{},\"lines\":[{}],\"truncated\":{},\"console_emitted_from\":{emitted_from},\"console_emitted_to\":{emitted_to},\"uncertain_replay_from\":{uncertain_from},\"uncertain_replay_to\":{uncertain_to},\"failed_step\":{step_json}}}",
                 evidence::json_string(&parsed.run_id),
                 evidence::json_string(&operation),
                 console_exit.unwrap_or(-1),
@@ -3492,10 +3527,58 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
                 lines_json.join(","),
                 excerpt.truncated,
             );
+            // BEG-076: confirmar en dos pasos. Antes de emitir se
+            // persiste el rango como `pending` (con el cursor aún
+            // en la foto anterior); la emisión se escribe con
+            // comprobación de error —un fallo al escribir no
+            // avanza el cursor— y solo tras escribir bien se
+            // persiste el avance contiguo, dejando en `pending`
+            // únicamente la cola emitida sin acreditar (hueco).
+            if let (Some(from), Some(to)) = (excerpt.first_emitted, excerpt.last_emitted) {
+                tracker.restore_console_snapshot(&cursor_snapshot);
+                tracker.set_pending_console(Some((operation.clone(), from, to)));
+                if let Err(e) = pipelinek_save(&state_path, &tracker) {
+                    eprintln!(
+                        "begira pipelinek excerpt: no se pudo guardar el estado antes \
+                         de emitir: {e}; no se entrega extracto"
+                    );
+                    return 1;
+                }
+            }
+            {
+                use std::io::Write as _;
+                let mut stdout = std::io::stdout().lock();
+                let written = writeln!(stdout, "{json_line}").and_then(|()| stdout.flush());
+                if let Err(e) = written {
+                    eprintln!(
+                        "begira pipelinek excerpt: no se pudo emitir el extracto \
+                         ({e}); el cursor de consola no avanzó y lo ya escrito \
+                         puede repetirse al reanudar"
+                    );
+                    return 1;
+                }
+            }
+            tracker.restore_console_snapshot(&cursor_snapshot);
+            if let Some(watermark) = excerpt.contiguous_until {
+                tracker.set_console_cursor_for(&operation, watermark);
+            }
+            if excerpt.first_emitted.is_some() {
+                let pending_after = match (excerpt.contiguous_until, excerpt.last_emitted) {
+                    (Some(w), Some(l)) if l > w => Some((operation.clone(), w + 1, l)),
+                    (None, Some(l)) => {
+                        Some((operation.clone(), excerpt.first_emitted.unwrap(), l))
+                    }
+                    _ => None,
+                };
+                tracker.set_pending_console(pending_after);
+            }
             match pipelinek_save(&state_path, &tracker) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("begira pipelinek excerpt: no se pudo guardar el estado: {e}");
+                    eprintln!(
+                        "begira pipelinek excerpt: no se pudo guardar el estado: {e}; \
+                         las líneas ya emitidas pueden repetirse al reanudar"
+                    );
                     1
                 }
             }
