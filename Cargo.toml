@@ -9,11 +9,29 @@ license = "MIT"
 name = "begira"
 path = "src/main.rs"
 
-# Perfiles de compilación (BEG-068): la distribución ordinaria incluye
-# el analizador WASM (feature por defecto). El camino ligero
-# (--no-default-features) compila y testea sin wasmtime/cranelift: el
-# analizador se degrada a un error declarado y sus pruebas se omiten
-# expresamente en ese perfil.
+# Perfiles de producto (BEG-068; separación explícita en BEG-098):
+#
+# - distribución (perfil por defecto): incluye el analizador WASM
+#   (`wasm-analyzer` activada por defecto, con wasmtime/cranelift).
+#   Sus pruebas exclusivas —el motor de `src/wasmrules.rs` y el
+#   oráculo `clipping_engine_check`— solo existen en este perfil
+#   (`#[cfg(feature = "wasm-analyzer")]` / `cfg(all(test, feature))`)
+#   y se omiten expresamente en el ligero: nunca pasan en silencio.
+# - ligero (`--no-default-features`): compila y testea sin
+#   wasmtime/cranelift; el analizador se degrada al error tipado
+#   declarado `engine_unavailable` (probado en ese perfil) y el
+#   resto de la suite —incluidas las pruebas sin entorno (lógicas
+#   puras) y las de socket/PTY— es la misma que en distribución.
+#
+# Ambos perfiles se verifican con el Rust fijado en
+# `rust-toolchain.toml` y `--locked` sobre este `Cargo.lock`
+# versionado. Antes de lanzar la suite, `lab/098-prevalidacion/
+# prevalidar.py` comprueba una sola vez el socket temporal, la PTY
+# y las dependencias: lo que falte se informa bloqueado con su
+# causa (sin marcar éxito) y las pruebas independientes corren
+# igualmente. Inventario `--list`, tiempos frío/caliente y
+# conciliación de bloqueadas y exclusivas de distribución:
+# `BEG-098-VERIFICACION.md` en la raíz del repo.
 [features]
 default = ["wasm-analyzer"]
 wasm-analyzer = ["dep:wasmtime"]

@@ -1,0 +1,199 @@
+{
+  "estado": "ok",
+  "equipo": {
+    "hostname": "bazzite-rubentxu",
+    "sistema": "Linux 7.3.6-ogc4.1.fc45.x86_64 x86_64",
+    "cpu": "Intel(R) Xeon(R) CPU E5-2682 v4 @ 2.50GHz",
+    "cores": 64
+  },
+  "binario": "/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-098/target/debug/begira",
+  "prevalidacion": {
+    "capacidades": {
+      "dependencias": {
+        "ok": true,
+        "causa": null,
+        "detalle": {
+          "binario": "/var/mnt/DiscoAgentic/Proyectos/10-rust/Begira/.worktrees/beg-098/target/debug/begira",
+          "hijo": "/bin/sh -c \u2026"
+        }
+      },
+      "pty": {
+        "ok": true,
+        "causa": null,
+        "detalle": {
+          "terminal": "/dev/pts/11"
+        }
+      },
+      "socket_temporal": {
+        "ok": true,
+        "causa": null,
+        "detalle": {
+          "ruta_sonda": "/tmp/beg098-pre-2244282.sock"
+        }
+      }
+    },
+    "ok": true
+  },
+  "metodologia": {
+    "hijo": "/bin/sh -c 'while IFS= read -r l; do printf 'RESP::%s\\n' \"$l\"; done'",
+    "operacion": "entrada sintetica escrita -> respuesta unica observada (comparacion principal, mismo punto final: control en el maestro de su PTY; acompanada en el flujo de salida del supervisor; ruta separada: acompanada en GET /screen)",
+    "calentamiento_pares": 10,
+    "pares_medir": 100,
+    "orden": "compensado AB/BA por par (tambien en calentamiento)",
+    "p95": "percentil 95 por rango mas cercano",
+    "pausa_entre_consultas_screen_ms": 1.0,
+    "consultas_pantalla_por_medicion_acompanada": 1.0,
+    "fallos_control": 0,
+    "fallos_acompanada": 0,
+    "fallos_acompanada_pantalla": 0,
+    "fallos_calentamiento": {
+      "control": 0,
+      "acompanada_flujo": 0,
+      "acompanada_pantalla": 0
+    }
+  },
+  "muestras": {
+    "control": {
+      "solicitadas": 100,
+      "entregadas": 100,
+      "fallos": 0
+    },
+    "acompanada_flujo": {
+      "solicitadas": 100,
+      "entregadas": 100,
+      "fallos": 0
+    },
+    "acompanada_pantalla": {
+      "solicitadas": 100,
+      "entregadas": 100,
+      "fallos": 0
+    }
+  },
+  "control_sin_begira": {
+    "p95_ms": 0.09675999899627641,
+    "media_ms": 0.05394462998083327,
+    "min_ms": 0.022091000573709607,
+    "max_ms": 0.1182609994430095,
+    "n": 100,
+    "rss_kb_inicio": 4188,
+    "rss_kb_fin": 4192,
+    "cpu_pct_aprox_hijo": 0.0,
+    "nota": "sin supervisor: passthrough por PTY directa; CPU/RSS son del hijo"
+  },
+  "acompanada_begira_pty": {
+    "p95_ms": 0.5835549964103848,
+    "media_ms": 0.4956856000353582,
+    "min_ms": 0.40714500210015103,
+    "max_ms": 0.6707860011374578,
+    "n": 100,
+    "rss_kb_inicio_supervisor": 16976,
+    "rss_kb_fin_supervisor": 17108,
+    "cpu_pct_aprox_supervisor": 106.97708346617357,
+    "resumen_presion": {
+      "pressure": {
+        "revision": "begira.presion/1",
+        "origin_wait": {
+          "total_ms": 2.181,
+          "max_ms": 0.036,
+          "samples": 110
+        },
+        "evaluation": {
+          "total_ms": 3.46,
+          "max_ms": 0.071,
+          "samples": 110
+        },
+        "tool_calls": {
+          "count": 0,
+          "total_ms": 0.0
+        },
+        "model": {
+          "count": 0,
+          "total_ms": 0.0,
+          "note": "sin inferencia en el proceso local; solo atribuci\u00f3n externa expl\u00edcita"
+        },
+        "queue": {
+          "pending": 0,
+          "in_flight": 0,
+          "buffered_bytes": 0,
+          "capacity": 256,
+          "max_buffered_bytes": 262144,
+          "max_pending_seen": 1,
+          "offered": 110,
+          "offered_bytes": 1760,
+          "coalesced": 0,
+          "dropped_overflow": 0,
+          "dropped_bytes": 0,
+          "delivered": 110,
+          "delivered_bytes": 1760,
+          "applied_bytes": 1760,
+          "in_flight_bytes": 0,
+          "resync_epoch": 0,
+          "dropped_since_resync": 0,
+          "paused_sources": [],
+          "queued_sources": [
+            "pty"
+          ]
+        }
+      },
+      "dropped": {
+        "evidence_facts": 0,
+        "evidence_bytes": 0,
+        "evidence_marks": 0,
+        "notice_events": 0,
+        "domain_operations": 0,
+        "domain_facts": 0,
+        "domain_unattributed": 0,
+        "domain_violations": 0,
+        "domain_instances": 0,
+        "otlp_attributes": 0,
+        "otlp_events": 0,
+        "otlp_fields": 0
+      },
+      "tickers": [
+        {
+          "name": "notice-silence",
+          "wakes": 0,
+          "blocking": true
+        },
+        {
+          "name": "accept-loop",
+          "wakes": 111,
+          "blocking": true
+        }
+      ],
+      "flush_timeouts": 0
+    },
+    "perdidas_evidencia": {
+      "dropped_facts": 0,
+      "dropped_bytes": 0,
+      "dropped_marks": 0
+    }
+  },
+  "acompanada_pantalla_screen": {
+    "p95_ms": 0.5716979940189049,
+    "media_ms": 0.4831770505552413,
+    "min_ms": 0.3978669992648065,
+    "max_ms": 0.6588100004591979,
+    "n": 100,
+    "nota": "misma escritura que la ruta de flujo; su coste de consulta va aparte"
+  },
+  "coste_consulta_screen": {
+    "p95_ms": 0.5631490057567134,
+    "media_ms": 0.47168698016321287,
+    "min_ms": 0.38802299968665466,
+    "max_ms": 0.6484980040113442,
+    "n": 100,
+    "nota": "duracion de cada GET /screen durante la fase medida (ms)"
+  },
+  "comparacion": {
+    "delta_p95_ms": 0.48679499741410837,
+    "sobrecoste_p95_pct": 503.09528985509974,
+    "delta_p95_screen_ms": 0.47493799502262846,
+    "sobrecoste_p95_screen_pct": 490.8412566652728,
+    "umbral_absoluto_ms": 150.0,
+    "umbral_relativo_pct": 5.0,
+    "p95_acompanada_supera_150ms": false,
+    "sobrecoste_supera_5pct": true
+  },
+  "segundos_medicion": 0.05608677864074707
+}
