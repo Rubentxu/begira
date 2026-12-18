@@ -1628,7 +1628,7 @@
         "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
         "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
       ],
-      "nota": "Módulo del crate (BEG-134): contrato Predictor agnóstico con baseline EWMA/CUSUM real sobre series de presión/latencia (pressure.rs BEG-031/125) y entidades con revisión (situación BEG-121); predicciones deducidas con horizonte, incertidumbre y revisión, abstención por deriva CUSUM, revisión vieja descartada y error medido contra la observación posterior archivado. Lo compila el binario `begira`; sus pruebas propias son unitarias Rust (`predict::`), no de la suite Node."
+      "nota": "Módulo del crate (BEG-134): contrato Predictor agnóstico con baseline EWMA/CUSUM real sobre series de presión/latencia (pressure.rs BEG-031/125) y entidades con revisión (situación BEG-121); predicciones deducidas con horizonte, incertidumbre y revisión, abstención por deriva CUSUM, revisión vieja descartada y error medido contra la observación posterior archivado. BEG-135 añade el doble JEPA etiquetado (predict.jepa-double@v1) tras el mismo contrato: comparativa por sesiones con el mismo arnés de error, latencia p95 medida, criterio de adopción falsable en código y JEPA real NOT_RUN por componente; sin el stub el núcleo sigue igual. Lo compila el binario `begira`; sus pruebas propias son unitarias Rust (`predict::`), no de la suite Node."
     },
     "src/serve.rs": {
       "pruebas": [

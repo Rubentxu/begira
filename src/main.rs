@@ -2480,8 +2480,13 @@ fn cmd_voice(args: &[String]) -> i32 {
 /// la sonda misma pudo declararse.
 fn cmd_predict(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
-        eprintln!("uso: begira predict [--probe]  (sonda de prediccion EWMA/CUSUM; sin modelo externo)");
+        eprintln!("uso: begira predict [--probe|--jepa]  (sonda de prediccion EWMA/CUSUM; --jepa: comparativa con el doble JEPA etiquetado, modelo real NOT_RUN; sin modelo externo)");
         return 2;
+    }
+    if args.iter().any(|a| a == "--jepa") {
+        let report = predict::probe_jepa_comparison();
+        println!("{}", predict::render_jepa_comparison_json(&report));
+        return 0;
     }
     let report = predict::probe_baseline();
     println!("{}", predict::render_probe_json(&report));
