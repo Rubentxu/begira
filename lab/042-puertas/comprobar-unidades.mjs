@@ -12,6 +12,9 @@
 //   3. EJECUCIÓN sola: el proceso crudo de UNA prueba real del nivel
 //      puro → salida TAP y registro de coste crudos, sin veredicto
 //      (eso lo decide la evaluación).
+//   4. SUITE CONTRACTUAL sola (BEG-154): superficie declarada de los
+//      cuatro proveedores + autoprueba sintética, sin sonda. Prueba
+//      la suite común, no acredita a ningún proveedor.
 //
 // Uso: node lab/042-puertas/comprobar-unidades.mjs
 // También accesible desde la puerta: run-puertas.mjs --comprobar-unidades
@@ -30,6 +33,10 @@ import { huellaCorrida, mismaHuella } from "./huella.mjs";
 import {
   construirCoste, evaluarNivel, nivelNoEjecutado, parsearTap,
 } from "./evaluar.mjs";
+import {
+  ejecutarSuite, evaluarObservacion, extraerSuperficieContratos,
+  observacionesSinteticas, veredictoFamilia,
+} from "./suite-contractual.mjs";
 
 const LAB = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(LAB, "..", "..");
@@ -258,9 +265,50 @@ console.log("unidad ejecucion (crudo de una prueba real, sin veredicto):");
     "huella distinta: se redescubre, nunca se reusa en silencio");
 }
 
+// ── 4. Suite contractual BEG-154 sola (sin acreditar proveedores) ──
+// Ejercita la suite común sin sonda ni binario: superficie declarada
+// extraída de las fuentes, autoprueba sintética (conforme + violante)
+// y la mecánica AC2 (un doble jamás pone el real en PASS). Un
+// proveedor nuevo se cubre con su observación normalizada, sin
+// tocar la suite: aquí se demuestra con un id no registrado.
+console.log("unidad suite contractual (superficie + autoprueba, sin sonda):");
+{
+  const informe = ejecutarSuite({ raiz: ROOT, conSonda: false, autoprueba: true });
+  comprobar(informe.resumen.veredicto === "PASS",
+    `suite sin sonda en PASS (es ${informe.resumen.veredicto})`);
+  comprobar(informe.autoprueba?.veredicto === "PASS",
+    "autoprueba sintética conforme/violante cuadra");
+  for (const familia of ["decision", "perception", "predict", "voice"]) {
+    comprobar(informe.familias[familia].veredicto.contrato_declarado === "PASS",
+      `${familia}: contrato declarado en PASS desde las fuentes`);
+    comprobar(informe.familias[familia].veredicto.real === "NOT_RUN",
+      `${familia}: sin ejercicio real el veredicto real es NOT_RUN, nunca PASS`);
+  }
+  comprobar(informe.familias.decision.veredicto.doble === "NOT_RUN",
+    "decision sin sonda CLI: doble NOT_RUN declarado (su ejercicio es la capa Rust)");
+  const superficie = extraerSuperficieContratos(ROOT);
+  const { violante } = observacionesSinteticas(superficie);
+  const checksViolante = evaluarObservacion("predict", superficie, violante);
+  const idsFail = checksViolante.filter((c) => c.estado === "FAIL").map((c) => c.id);
+  comprobar(idsFail.includes("candidatos-deducidos") && idsFail.includes("doble-no-es-real")
+    && idsFail.includes("coste-doble-no-es-real"),
+  `violante detectado en las tres guardas AC2 (hay [${idsFail.join(", ")}])`);
+  comprobar(veredictoFamilia(checksViolante, [violante]).real === "NOT_RUN",
+    "AC2: ni el violante más listo pone el real en PASS");
+  const desconocido = {
+    capa: "sintetico", familia: "predict",
+    proveedores: [{ id: "nuevo-doble", version: 1, tipo: "doble", base: "predict.nuevo-doble@v1", realEstado: "NOT_RUN" }],
+    candidatos: [], abstenciones: [], descartes: [],
+    coste: { dobleDeclarado: true, latenciaRealMs: null }, evidenciaRealEjercida: false,
+  };
+  const checksNuevo = evaluarObservacion("predict", superficie, desconocido);
+  comprobar(checksNuevo.some((c) => c.id === "bases-registradas" && c.estado === "FAIL"),
+    "proveedor nuevo con base no registrada: FAIL de registro sin tocar la suite");
+}
+
 if (fallos > 0) {
   console.log(`comprobar-unidades: ${fallos} comprobación(es) fallida(s)`);
   process.exit(1);
 }
-console.log("comprobar-unidades: selección, evaluación y ejecución cuadran por separado");
+console.log("comprobar-unidades: selección, evaluación, ejecución y suite contractual cuadran por separado");
 process.exit(0);

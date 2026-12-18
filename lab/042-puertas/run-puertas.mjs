@@ -12,6 +12,7 @@
 //   node lab/042-puertas/run-puertas.mjs --ficheros <a,b>   BEG-110: impacto sobre ficheros explícitos (rutas del repo)
 //   node lab/042-puertas/run-puertas.mjs --ficheros <a> --solo-seleccion   BEG-110: solo listar, sin ejecutar
 //   node lab/042-puertas/run-puertas.mjs --comprobar-unidades   BEG-115: ejercita selección/evaluación/ejecución por separado
+//   node lab/042-puertas/suite-contractual.mjs [--autoprueba] [--bin <ruta>]  BEG-154: suite contractual común de proveedores (no es un nivel más)
 //
 // Composición (BEG-115): este archivo es solo el orquestador; la
 // lógica vive en tres unidades con contratos explícitos:
@@ -27,6 +28,14 @@
 //     TAP, atribución por fichero, consumo de costes, veredictos de
 //     conteo, coste agregado e informe Markdown). No ejecuta nada.
 // comprobar-unidades.mjs ejercita cada unidad por separado.
+//   - suite-contractual.mjs — SUITE CONTRACTUAL (BEG-154): las
+//     comprobaciones comunes de los proveedores (decisión,
+//     percepción, predicción, voz) escritas una sola vez y
+//     aplicadas a cualquier proveedor real o doble mediante
+//     adaptadores finos por familia. No forma parte de la corrida
+//     por niveles ni añade casos a puertas.json: presupuestos e
+//     impacto BEG-110 intactos. Su contrato público (entradas,
+//     salidas, capas y la garantía doble≠real) vive en su cabecera.
 //
 // Qué hace cada corrida (sin cambios funcionales respecto a antes de
 // la separación; ver BEG-115-VERIFICACION.md):
