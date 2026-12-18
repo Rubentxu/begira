@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { comprobarManifiestoProduccion } from "./produccion-intacta.mjs";
 
 const EXT = fileURLToPath(new URL("../", import.meta.url));
 
@@ -667,10 +668,8 @@ test("zoom BEG-092 AC3: variar solo el zoom no convierte ni desconierte un token
 });
 
 test("producción intacta: manifiesto sin debugger ni host_permissions", () => {
-  const manifest = JSON.parse(readFileSync(`${EXT}manifest.json`, "utf8"));
-  const perms = manifest.permissions || [];
-  assert.ok(!perms.includes("debugger"), "sin permiso debugger en la pestaña cotidiana");
-  assert.equal(manifest.host_permissions, undefined);
+  // BEG-118/G2: aserción de manifiesto en el artefacto compartido.
+  comprobarManifiestoProduccion(EXT);
   const content = readFileSync(`${EXT}content.js`, "utf8");
   assert.ok(!content.includes("style-inspect"), "content.js de producción no carga la inspección QA");
 });
