@@ -22,6 +22,15 @@
 //! directo en el búfer de salida, sin la `String` intermedia por
 //! cadena o clave que cada copia hacía con `json_string`. La
 //! salida es byte a byte la misma (ver tests de corpus).
+//!
+//! BEG-095: `parse_string` recorre cada segmento plano una sola
+//! vez. Antes validaba con `from_utf8` todo el resto del documento
+//! por cada carácter ordinario, así que parsear una captura de
+//! pantalla costaba el cuadrado del tamaño. Ahora el segmento
+//! entre escapes se valida y se copia una vez (cada byte pertenece
+//! a exactamente un segmento) y el contrato de escapes y errores
+//! es el mismo: la entrada es `&str`, luego todo segmento es
+//! UTF-8 válido, y toda entrada inválida sigue dando `Err(())`.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
@@ -238,20 +247,40 @@ fn parse_number(b: &[u8], pos: &mut usize) -> Result<Json, ()> {
     text.parse::<f64>().map(Json::Num).map_err(|_| ())
 }
 
+/// Copia al destino el segmento plano `b[start..end]` de una
+/// cadena (el texto entre la comilla de apertura o un escape y la
+/// comilla de cierre o el siguiente escape), validándolo como
+/// UTF-8 una sola vez. Los segmentos de una cadena particionan
+/// su contenido: cada byte se valida y se copia exactamente una
+/// vez a lo largo de todo el parseo (BEG-095).
+fn push_segment(out: &mut String, b: &[u8], start: usize, end: usize) -> Result<(), ()> {
+    if start < end {
+        out.push_str(std::str::from_utf8(&b[start..end]).map_err(|_| ())?);
+    }
+    Ok(())
+}
+
 fn parse_string(b: &[u8], pos: &mut usize) -> Result<String, ()> {
     if b.get(*pos) != Some(&b'"') {
         return Err(());
     }
     *pos += 1;
     let mut out = String::new();
+    // Inicio del segmento plano pendiente de copiar. Todo byte
+    // desde la apertura ya pertenece o bien a este segmento o
+    // bien a uno ya copiado al procesar un escape; ninguno se
+    // vuelve a examinar como carácter.
+    let mut segment_start = *pos;
     loop {
         let c = *b.get(*pos).ok_or(())?;
         match c {
             b'"' => {
+                push_segment(&mut out, b, segment_start, *pos)?;
                 *pos += 1;
                 return Ok(out);
             }
             b'\\' => {
+                push_segment(&mut out, b, segment_start, *pos)?;
                 *pos += 1;
                 let esc = *b.get(*pos).ok_or(())?;
                 *pos += 1;
@@ -281,14 +310,15 @@ fn parse_string(b: &[u8], pos: &mut usize) -> Result<String, ()> {
                     }
                     _ => return Err(()),
                 }
+                segment_start = *pos;
             }
             0x00..=0x1f => return Err(()),
             _ => {
-                // Copia un carácter UTF-8 completo.
-                let rest = std::str::from_utf8(&b[*pos..]).map_err(|_| ())?;
-                let ch = rest.chars().next().ok_or(())?;
-                out.push(ch);
-                *pos += ch.len_utf8();
+                // Byte ordinario (incluidos los de continuación
+                // UTF-8, que nunca son `"`/`\`/control): queda
+                // dentro del segmento en curso y se validará y
+                // copiará solo al cerrar el segmento.
+                *pos += 1;
             }
         }
     }
@@ -494,5 +524,72 @@ mod tests {
         assert!(parse_json("\"a\u{1}b\"").is_err());
         assert!(parse_json("{\"a\":1} resto").is_err());
         assert!(parse_json("").is_err());
+    }
+
+    #[test]
+    fn corpus_cadena_por_segmentos_una_pasada() {
+        // BEG-095: los segmentos planos entre escapes (incluidos
+        // los vacíos entre escapes consecutivos y el unicode junto
+        // a cada borde) componen la misma cadena que el lector
+        // anterior, carácter a carácter.
+        assert_eq!(
+            parse_json("\"ñ€\\n🎉\\\"\\\\\"").unwrap(),
+            Json::Str("ñ€\n🎉\"\\".into())
+        );
+        assert_eq!(
+            parse_json(r#""\n\n\t€\u0061🎉""#).unwrap(),
+            Json::Str("\n\n\t€a🎉".into())
+        );
+        assert_eq!(parse_json("\"\"").unwrap(), Json::Str(String::new()));
+        assert_eq!(parse_json(r#""ab\"""#).unwrap(), Json::Str("ab\"".into()));
+        // Una cadena larga de pantalla (unicode + escapes en cada
+        // repetición) sobrevive a render→parse→render byte a byte,
+        // y el documento continúa tras ella: clave y valor largos
+        // no desplazan lo que sigue.
+        let unit = "ñandú € 🎉 \"comilla\" \\ barra\ttab café — ";
+        let mut larga = String::new();
+        while larga.len() < 70_000 {
+            larga.push_str(unit);
+        }
+        let texto = render(&Json::Obj(vec![
+            (larga.clone(), Json::Str(larga.clone())),
+            (
+                "despues".into(),
+                Json::Arr(vec![Json::Num(1.0), Json::Num(2.0)]),
+            ),
+        ]));
+        let parsed = parse_json(&texto).unwrap();
+        assert_eq!(render(&parsed), texto);
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj_get_str(obj, "despues"), None);
+        assert_eq!(
+            obj_get(obj, "despues"),
+            Some(&Json::Arr(vec![Json::Num(1.0), Json::Num(2.0)]))
+        );
+        assert_eq!(obj_get(obj, &larga), Some(&Json::Str(larga.clone())));
+    }
+
+    #[test]
+    fn corpus_errores_tras_segmento_largo() {
+        // BEG-095: los errores no dependen de que el segmento ya
+        // copiado sea largo o unicode: control crudo, escape
+        // inválido, `\u` incompleto o surrogate tras un segmento
+        // siguen siendo `Err(())`, igual que sin segmento previo.
+        let prefijo = "ñandú € 🎉 ".repeat(200);
+        assert!(parse_json(&format!("\"{prefijo}\u{1}\"")).is_err());
+        assert!(parse_json(&format!("\"{prefijo}\t\"")).is_err());
+        assert!(parse_json(&format!(r#""{prefijo}\x""#)).is_err());
+        assert!(parse_json(&format!(r#""{prefijo}\u12""#)).is_err());
+        assert!(parse_json(&format!(r#""{prefijo}\u12xz""#)).is_err());
+        assert!(parse_json(&format!(r#""{prefijo}\ud800""#)).is_err());
+        assert!(parse_json(&format!(r#""{prefijo}\ud83d\ude00""#)).is_err());
+        assert!(parse_json(&format!("\"{prefijo}")).is_err());
+        assert!(parse_json(&format!(r#""{prefijo}\""#)).is_err());
+        // Y el mismo prefijo bien cerrado sí parsea.
+        let bien = format!("\"{prefijo}fin\"");
+        assert_eq!(
+            parse_json(&bien).unwrap(),
+            Json::Str(format!("{prefijo}fin"))
+        );
     }
 }
