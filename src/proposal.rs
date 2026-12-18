@@ -1961,7 +1961,7 @@ impl ProposalStore {
     /// mostrarse o entregarse —el entrante puede divergir tras
     /// fusionar (p. ej. llega solo B y lo persistido sigue
     /// siendo A+B)—. Quien guarde varios en lote y necesite el
-    /// estado definitivo de todos debe recargar con [`get`]
+    /// estado definitivo de todos debe recargar con `get`
     /// tras el lote, porque un guardado posterior puede marcar
     /// a un hermano ya guardado como «otra versión».
     pub fn save(&self, draft: &DraftProposal) -> Result<DraftProposal, ProposalError> {
