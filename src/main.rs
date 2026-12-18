@@ -92,6 +92,8 @@ mod turn;
 mod uat;
 mod wasmrules;
 mod web_delegate;
+#[allow(dead_code)] // motor puro consumido por tests; el borde PipeWire real es paso siguiente declarado
+mod wayland;
 mod webmcp;
 
 use std::path::PathBuf;
@@ -125,7 +127,7 @@ fn main() {
             if native_messaging_invocation(&args) {
                 tabhost::run_stdio()
             } else {
-                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|help> ... (begira help para detalle)");
+                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|help> ... (begira help para detalle)");
                 2
             }
         }
@@ -163,6 +165,9 @@ fn main() {
         // camino de teclas a la PTY, revalidado antes de cada efecto).
         Some("turn") => cmd_turn(&args[1..]),
         Some("screen") => cmd_screen(&args[1..]),
+        // BEG-130: sonda real del portal Wayland (sin pedir captura);
+        // sin portal queda cobertura ausente declarada en el JSON.
+        Some("wayland") => cmd_wayland(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
         // BEG-016: adaptador de lectura de PipelineK (explicar el
@@ -2397,6 +2402,25 @@ fn cmd_discard(args: &[String]) -> i32 {
             );
             1
         }
+    }
+}
+
+/// `begira wayland` (BEG-130): sonda acotada del portal de escritorio
+/// de esta sesión. No pide captura ni consentimiento: si el portal
+/// falta o no responde, el JSON declara la cobertura ausente con su
+/// motivo (salida 1); si responde, declara presencia sin fingir frame
+/// capturado (salida 0).
+fn cmd_wayland(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
+        eprintln!("uso: begira wayland [--probe]  (sonda del portal Wayland; sin captura)");
+        return 2;
+    }
+    let probe = wayland::probe_portal();
+    println!("{}", wayland::render_probe_json(&probe));
+    if probe.coverage == "present" {
+        0
+    } else {
+        1
     }
 }
 
