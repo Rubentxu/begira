@@ -11,8 +11,8 @@
 // Qué hace:
 // - Antes de ejecutar cada nivel, DESCUBRE los nombres reales de los
 //   casos que registra cada fichero del nivel y los compara con el
-//   manifiesto extension/tests/puertas.json (42 puros + 16 de
-//   integración = 58): el conjunto descubierto de un fichero debe
+//   manifiesto extension/tests/puertas.json (46 puros + 16 de
+//   integración = 62): el conjunto descubierto de un fichero debe
 //   ser exactamente la unión puro+integración declarada para ese
 //   fichero, y el disco no debe tener ficheros *.test.mjs fuera del
 //   manifiesto. Cualquier diferencia —caso añadido, renombrado o
@@ -272,7 +272,8 @@ function cargarManifiesto() {
       throw new Error(`manifiesto: nivel ${nivel} declara ${m.niveles[nivel].esperadas} pero lista ${suma}`);
     }
   }
-  if (vistos.size !== 58) throw new Error(`manifiesto: la unión debe ser 58 casos y es ${vistos.size}`);
+  const totalEsperado = m.niveles.puro.esperadas + m.niveles.integracion.esperadas;
+  if (vistos.size !== totalEsperado) throw new Error(`manifiesto: la unión debe ser ${totalEsperado} casos y es ${vistos.size}`);
   return m;
 }
 
@@ -468,7 +469,7 @@ function unaCorrida(manifiesto, comp, numCorrida) {
       sin_host_forzado: SIN_HOST,
     },
     union: {
-      casos_node_unicos: 58,
+      casos_node_unicos: manifiesto.niveles.puro.esperadas + manifiesto.niveles.integracion.esperadas,
       puro_planificados: manifiesto.niveles.puro.esperadas,
       integracion_planificados: manifiesto.niveles.integracion.esperadas,
     },

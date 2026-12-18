@@ -25,10 +25,15 @@
 //   elemento y declaran propiedades relevantes o variables.
 //
 // Clasificación de token (AC2): una desviación solo es defecto
-// si hay referencia aplicable explícita (opts.referenceApplicable
-// o atributo data-token-reference en la propia página) y valor
-// esperado declarado. Sin referencia aplicable es propuesta de
-// diseño, jamás error; una preferencia nunca es un defecto.
+// si hay referencia identificable (aplicable y con nombre:
+// opts.referenceApplicable más opts.reference, o atributo
+// data-token-reference en la propia página) y valor esperado
+// declarado que no equivale al medido. Sin referencia
+// identificable es propuesta de diseño, jamás error; sin
+// medida (tomada o esperada) queda pendiente. 20px y 1.25rem
+// equivalen con raíz de 16px cuando la propiedad es escalable
+// y el contexto lo permite. La desigualdad comparable registra
+// regla, variante, dimensión y contexto.
 //
 // Evidencia visual (AC3): opcional y acotada al rect del elemento
 // (margen acotado por opts.margin, tope 64px). Si la región
@@ -170,11 +175,90 @@
     return str(v).toLowerCase();
   }
 
-  // Clasificación de desviación de token (pura, AC2). Defecto solo
-  // con referencia aplicable explícita y valor esperado declarado
-  // que no coincide. Sin referencia: propuesta de diseño. Con
-  // coincidencia: conforme. Una preferencia sin referencia jamás
-  // es defecto.
+  // Dimensión de diseño de una propiedad: escala tipográfica,
+  // ancho u horizontal, densidad (espaciado y bloque). null
+  // cuando no es una longitud escalable (font-weight, color,
+  // opacity…): ahí no cabe equivalencia de unidades.
+  function dimensionOfProperty(property) {
+    var p = str(property).toLowerCase();
+    if (p === "font-size" || p === "line-height" || p === "letter-spacing" || p === "word-spacing") return "escala";
+    if (p === "width" || p === "min-width" || p === "max-width" || p === "flex-basis"
+      || p === "inline-size" || p === "min-inline-size" || p === "max-inline-size") return "ancho";
+    if (p === "height" || p === "min-height" || p === "max-height"
+      || p === "block-size" || p === "min-block-size" || p === "max-block-size") return "densidad";
+    if (p === "margin" || p === "padding" || p === "gap" || p === "row-gap" || p === "column-gap"
+      || p === "inset" || p === "top" || p === "right" || p === "bottom" || p === "left") return "densidad";
+    if (/^(?:margin|padding|scroll-margin|scroll-padding)-/.test(p)) return "densidad";
+    if (/^inset-/.test(p)) return "densidad";
+    if (p.indexOf("border-") === 0 && /(?:width|radius)$/.test(p)) return "densidad";
+    return null;
+  }
+
+  function parseLengthValue(v) {
+    var m = str(v).toLowerCase().match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(px|rem|em|%)?$/);
+    if (!m) return null;
+    return { value: parseFloat(m[1]), unit: m[2] || "" };
+  }
+
+  // Base de conversión válida (>0); null si no sirve. Acepta
+  // número o texto tipo "16"/"16px".
+  function validBase(v) {
+    if (v == null || v === "") return null;
+    var n = parseFloat(str(v));
+    return isFinite(n) && n > 0 ? n : null;
+  }
+
+  // Equivalencia de longitudes más allá del texto: px↔rem con
+  // la raíz declarada (16px si nadie la declara; raíz inválida,
+  // sin conversión), em solo con base em explícita (depende del
+  // padre, no de la raíz). % y sin unidad no convierten a px:
+  // un line-height sin unidad es multiplicador, no longitud.
+  // Solo en propiedades escalables.
+  function lengthsEquivalent(expected, actual, property, rootPx, emBasePx) {
+    if (!dimensionOfProperty(property)) return false;
+    var e = parseLengthValue(expected);
+    var a = parseLengthValue(actual);
+    if (!e || !a) return false;
+    function toPx(x) {
+      if (x.unit === "px") return x.value;
+      if (x.unit === "rem") return rootPx != null ? x.value * rootPx : null;
+      if (x.unit === "em") return emBasePx != null ? x.value * emBasePx : null;
+      return null;
+    }
+    if (e.value === 0 && a.value === 0 && e.unit !== "%" && a.unit !== "%") return true;
+    if (e.unit === "" && a.unit === "") return Math.abs(e.value - a.value) <= 1e-9;
+    var ep = toPx(e);
+    var ap = toPx(a);
+    if (ep == null || ap == null) return false;
+    return Math.abs(ep - ap) <= 0.01;
+  }
+
+  // Contexto observado, distinguido: escala (visualViewport),
+  // ancho (innerWidth) y densidad (devicePixelRatio). Acepta
+  // las claves en español o los nombres de geometry.scale.
+  function tokenContextOf(spec) {
+    var c = (spec && spec.context) || {};
+    function numOrNull(v) {
+      if (v == null || v === "") return null;
+      var n = parseFloat(str(v));
+      return isFinite(n) ? n : null;
+    }
+    return {
+      escala: numOrNull(c.escala != null ? c.escala : c.visualViewportScale),
+      ancho: numOrNull(c.ancho != null ? c.ancho : c.innerWidth),
+      densidad: numOrNull(c.densidad != null ? c.densidad : c.devicePixelRatio),
+    };
+  }
+
+  // Clasificación de desviación de token (pura, AC2). Matriz:
+  // sin medida tomada, o sin valor esperado con referencia
+  // identificable: "pending", jamás defecto. Sin referencia
+  // identificable (no aplicable o sin nombre): propuesta de
+  // diseño, jamás defecto. Con referencia identificable y
+  // equivalencia (texto o px/rem según raíz, propiedad y
+  // contexto): conforme. Desigualdad comparable con referencia
+  // identificable: defecto registrando regla, variante,
+  // dimensión (escala/ancho/densidad) y contexto observado.
   function classifyTokenDeviation(input) {
     var spec = input || {};
     var property = str(spec.property || "");
@@ -182,37 +266,48 @@
     var actual = str(spec.actual == null ? "" : spec.actual);
     var applicable = spec.referenceApplicable === true;
     var reference = str(spec.reference || "");
-    if (!applicable || !expected) {
+    var ruleInput = spec.rule != null ? spec.rule : spec.selector;
+    var rule = ruleInput && typeof ruleInput === "object" ? str(ruleInput.selector || "") : str(ruleInput || "");
+    var variant = str(spec.variant || "");
+    var dimensionInput = str(spec.dimension || "").toLowerCase();
+    var dimension = dimensionInput === "escala" || dimensionInput === "ancho" || dimensionInput === "densidad"
+      ? dimensionInput : dimensionOfProperty(property);
+    var context = tokenContextOf(spec);
+    var rootInput = spec.rootFontSize != null ? spec.rootFontSize
+      : (spec.rootFontSizePx != null ? spec.rootFontSizePx : spec.rootFontPx);
+    var rootPx = rootInput == null ? 16 : validBase(rootInput);
+    var emBasePx = spec.emBasePx != null ? validBase(spec.emBasePx) : null;
+
+    function result(classification, isDefect, reason) {
       return {
         property: property,
         expected: expected || null,
         actual: actual || null,
-        classification: "design-proposal",
-        isDefect: false,
-        reason: "sin-referencia-aplicable",
+        classification: classification,
+        isDefect: isDefect,
+        reason: reason,
         reference: reference || null,
+        rule: rule || null,
+        variant: variant || null,
+        dimension: dimension,
+        context: context,
       };
     }
+
+    if (!actual) return result("pending", false, "sin-medida");
+    var identifiable = applicable && reference !== "";
+    if (!identifiable) {
+      return result("design-proposal", false,
+        applicable ? "sin-referencia-identificable" : "sin-referencia-aplicable");
+    }
+    if (!expected) return result("pending", false, "sin-medida");
     if (normalizeValue(expected) === normalizeValue(actual)) {
-      return {
-        property: property,
-        expected: expected,
-        actual: actual,
-        classification: "conforming",
-        isDefect: false,
-        reason: "coincide-con-la-referencia",
-        reference: reference || null,
-      };
+      return result("conforming", false, "coincide-con-la-referencia");
     }
-    return {
-      property: property,
-      expected: expected,
-      actual: actual,
-      classification: "token-defect",
-      isDefect: true,
-      reason: "desvia-de-la-referencia-aplicable",
-      reference: reference || null,
-    };
+    if (lengthsEquivalent(expected, actual, property, rootPx, emBasePx)) {
+      return result("conforming", false, "equivalente-con-la-referencia");
+    }
+    return result("token-defect", true, "desvia-de-la-referencia-aplicable");
   }
 
   // Decisión de evidencia visual (pura, AC3). Sin petición:
@@ -592,6 +687,19 @@
       referenceApplicable = true;
       if (!reference) reference = dataAttrs["data-token-reference"];
     }
+    var variantValue = str(attr(variantNode || el, "data-variant")) || null;
+    var rootFontSize = options.rootFontSize != null ? options.rootFontSize : options.rootFontSizePx;
+    if (rootFontSize == null) {
+      var rootStyle = null;
+      try { rootStyle = computedOf(doc, doc && doc.documentElement); } catch (e) { rootStyle = null; }
+      var rootComputedSize = camelOf(rootStyle, "fontSize") || propOf(rootStyle, "font-size");
+      if (rootComputedSize) rootFontSize = rootComputedSize;
+    }
+    var tokenRule = null;
+    for (var ri = 0; ri < winnable.rules.length && !tokenRule; ri++) {
+      var decls = winnable.rules[ri] && winnable.rules[ri].declarations;
+      if (decls && decls["font-size"]) tokenRule = winnable.rules[ri].selector;
+    }
     var token = null;
     if (expected || reference) {
       token = classifyTokenDeviation({
@@ -600,6 +708,10 @@
         actual: fontSize,
         referenceApplicable: referenceApplicable,
         reference: reference,
+        rule: tokenRule,
+        variant: variantValue,
+        rootFontSize: rootFontSize,
+        context: { escala: visualScale, ancho: innerWidth, densidad: dpr },
       });
     }
 
@@ -629,7 +741,7 @@
         display: camelOf(computed, "display") || propOf(computed, "display"),
       },
       font: fontInfo(doc, computed),
-      variant: str(attr(variantNode || el, "data-variant")) || null,
+      variant: variantValue,
       component: str(attr(componentNode || el, "data-component")) || null,
       theme: (function () {
         var t = themeOf(doc, el, view);
