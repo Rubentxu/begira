@@ -62,6 +62,21 @@
 //!   identidad: `sequence` ≤ cursor de eventos) no dispara un
 //!   segundo aviso: la deduplicación es por cursor, no por tiempo.
 //!
+//! **BEG-051 (paginación de consola).** El verbo `console --frames`
+//! sirve una página de frames por llamada: sin `--frame-limit`
+//! explícito el productor entrega su primera página (1024 frames,
+//! medido con PipelineK 0.103.0: token `out-frame-ord-v1:<ordinal>`
+//! por stderr al llenarla) y el error que vive tras ese millar
+//! nunca se lee si el lector se queda en la primera pasada. El
+//! extracto pide páginas siguientes con `--after-ordinal` desde el
+//! último ordinal aceptado **de esa operación** (exclusivo en el
+//! productor): el registro 1025 llega una sola vez (un reenvío del
+//! límite es `Duplicate` por cursor, no un segundo aviso) y una
+//! página completa sin avance declara su motivo en vez de girar
+//! en vacío. Los cursores de consola son **por operación**: los
+//! frames de otro paso no mueven ni consumen el cursor de este,
+//! lleguen en el orden que lleguen.
+//!
 //! Este módulo es el núcleo puro (parseo mínimo acotado a los campos
 //! necesarios, solo std) más el estado persistido y los lanzadores
 //! de los verbos de lectura. No relanza jobs del usuario ni escribe
@@ -75,6 +90,7 @@
 //! de por medio (declarado en su lugar: el código del lector es el
 //! «éxito visible» y el `RunFinished` es la confirmación).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 #[cfg(unix)]
@@ -92,6 +108,10 @@ pub const DEFAULT_EVENT_LIMIT: u64 = 10_000;
 /// Extracto por defecto bajo demanda: líneas y bytes totales.
 pub const DEFAULT_EXCERPT_LINES: usize = 50;
 pub const DEFAULT_EXCERPT_BYTES: usize = 8 * 1024;
+/// Frames por página al leer la consola de un paso (BEG-051): el
+/// tamaño de la primera página del productor, pedido explícito con
+/// `--frame-limit` y continuado con `--after-ordinal`.
+pub const CONSOLE_PAGE_FRAMES: usize = 1024;
 
 #[derive(Debug)]
 pub enum PipelinekError {
@@ -554,12 +574,22 @@ pub struct Tracker {
     run_id: String,
     events_cursor: u64,
     last_event_id: Option<String>,
-    console_cursor: Option<u64>,
+    /// Cursor de consola **por operación** (BEG-051): los ordinales
+    /// de cada paso son independientes; la clave vacía es para
+    /// frames sin `operation`. Solo crece con las operaciones del
+    /// run seguido (una entrada por paso leído).
+    console_cursors: BTreeMap<String, u64>,
+    /// Cursor de consola de un estado persistido por la versión
+    /// anterior (una sola clave global): se aplica como cursor
+    /// inicial de cualquier operación hasta el primer frame
+    /// aceptado, que ya guarda su cursor por operación.
+    legacy_console_cursor: Option<u64>,
     terminal: Option<Terminal>,
     interrupted: bool,
     reader_exit: Option<i32>,
     notices: u64,
     foreign_events: u64,
+    foreign_console_frames: u64,
     malformed_lines: u64,
     extra_terminals: u64,
     failed_step_events: u64,
@@ -572,12 +602,14 @@ impl Tracker {
             run_id: run_id.into(),
             events_cursor: 0,
             last_event_id: None,
-            console_cursor: None,
+            console_cursors: BTreeMap::new(),
+            legacy_console_cursor: None,
             terminal: None,
             interrupted: false,
             reader_exit: None,
             notices: 0,
             foreign_events: 0,
+            foreign_console_frames: 0,
             malformed_lines: 0,
             extra_terminals: 0,
             failed_step_events: 0,
@@ -599,8 +631,29 @@ impl Tracker {
 
     /// Cursor de consola (AC#2): último `ordinal` entregado. Es
     /// independiente del de eventos y este no lo toca jamás.
+    /// Vista heredada de un solo cursor: el de los frames sin
+    /// operación, o el único que haya si solo se leyó una
+    /// operación; con varias operaciones no hay un solo cursor
+    /// honesto y esto devuelve `None` (usar `console_cursor_for`).
     pub fn console_cursor(&self) -> Option<u64> {
-        self.console_cursor
+        if let Some(v) = self.console_cursors.get("") {
+            return Some(*v);
+        }
+        if self.console_cursors.len() == 1 {
+            return self.console_cursors.values().next().copied();
+        }
+        self.legacy_console_cursor
+    }
+
+    /// Cursor de consola de una operación (BEG-051): último
+    /// `ordinal` aceptado de ese paso, desde el que la siguiente
+    /// página se pide con `--after-ordinal`. Sin cursor propio
+    /// aplica el heredado de un estado antiguo, si lo hay.
+    pub fn console_cursor_for(&self, operation: &str) -> Option<u64> {
+        self.console_cursors
+            .get(operation)
+            .copied()
+            .or(self.legacy_console_cursor)
     }
 
     pub fn terminal(&self) -> Option<&Terminal> {
@@ -691,18 +744,48 @@ impl Tracker {
     }
 
     /// Alimenta un frame de consola. Devuelve el frame solo si es
-    /// nuevo respecto al cursor de consola; jamás toca el de eventos.
+    /// nuevo respecto al cursor de consola **de su operación**;
+    /// jamás toca el de eventos. Los frames de pasos distintos
+    /// (en cualquier orden de llegada) no se confunden entre sí.
+    #[allow(dead_code)]
     pub fn feed_console_line(&mut self, line: &str) -> ConsoleFeed {
+        self.feed_console_line_inner(line, None)
+    }
+
+    /// Alimenta un frame de consola de la operación pedida en un
+    /// extracto (BEG-051): un frame con `operation` declarada y
+    /// distinta es `Foreign` — contado y apartado, sin aceptar,
+    /// para que pedir ese otro paso después no lo haya perdido.
+    /// Un frame sin `operation` se entiende de la pedida.
+    pub fn feed_console_line_for(&mut self, line: &str, operation: &str) -> ConsoleFeed {
+        self.feed_console_line_inner(line, Some(operation))
+    }
+
+    fn feed_console_line_inner(&mut self, line: &str, expected: Option<&str>) -> ConsoleFeed {
         let Some(frame) = parse_console_line(line) else {
             self.malformed_lines += 1;
             return ConsoleFeed::Malformed;
         };
-        if let Some(cursor) = self.console_cursor {
+        if let (Some(want), Some(got)) = (expected, frame.operation.as_deref()) {
+            if got != want {
+                self.foreign_console_frames += 1;
+                return ConsoleFeed::Foreign;
+            }
+        }
+        let key = frame
+            .operation
+            .clone()
+            .or_else(|| expected.map(str::to_string))
+            .unwrap_or_default();
+        if let Some(cursor) = self.console_cursor_for(&key) {
             if frame.ordinal <= cursor {
                 return ConsoleFeed::Duplicate;
             }
         }
-        self.console_cursor = Some(frame.ordinal);
+        self.console_cursors.insert(key, frame.ordinal);
+        // El cursor heredado ya quedó sustituido por el propio de
+        // esta operación: no debe aplicarse a las demás.
+        self.legacy_console_cursor = None;
         ConsoleFeed::New(frame)
     }
 
@@ -726,7 +809,7 @@ impl Tracker {
             Some(code) => code.to_string(),
             None => "null".to_string(),
         };
-        let console_cursor = match self.console_cursor {
+        let console_cursor = match self.console_cursor() {
             Some(n) => n.to_string(),
             None => "null".to_string(),
         };
@@ -739,12 +822,13 @@ impl Tracker {
             None => "null".to_string(),
         };
         format!(
-            "{{\"run_id\":{},\"state\":\"{state}\",\"outcome\":{outcome_json},\"outcome_raw\":{raw_json},\"outcome_source\":{term_source},\"reader_exit\":{reader_exit},\"source\":{},\"events_cursor\":{},\"console_cursor\":{console_cursor},\"last_event_id\":{last_event_id},\"notices\":{},\"foreign_events\":{},\"malformed_lines\":{},\"extra_terminals\":{},\"failed_step_events\":{},\"failed_step\":{failed_step},\"interrupted\":{}}}",
+            "{{\"run_id\":{},\"state\":\"{state}\",\"outcome\":{outcome_json},\"outcome_raw\":{raw_json},\"outcome_source\":{term_source},\"reader_exit\":{reader_exit},\"source\":{},\"events_cursor\":{},\"console_cursor\":{console_cursor},\"last_event_id\":{last_event_id},\"notices\":{},\"foreign_events\":{},\"foreign_console_frames\":{},\"malformed_lines\":{},\"extra_terminals\":{},\"failed_step_events\":{},\"failed_step\":{failed_step},\"interrupted\":{}}}",
             json_string(&self.run_id),
             json_string(source),
             self.events_cursor,
             self.notices,
             self.foreign_events,
+            self.foreign_console_frames,
             self.malformed_lines,
             self.extra_terminals,
             self.failed_step_events,
@@ -753,10 +837,13 @@ impl Tracker {
     }
 }
 
-/// Un frame de consola de un paso: texto por canal con su ordinal.
+/// Un frame de consola de un paso: texto por canal con su ordinal
+/// y su `operation` declarada (la identidad del paso, BEG-051),
+/// si el productor la trae.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsoleFrame {
     pub channel: String,
+    pub operation: Option<String>,
     pub ordinal: u64,
     pub text: String,
 }
@@ -766,6 +853,9 @@ pub struct ConsoleFrame {
 pub enum ConsoleFeed {
     New(ConsoleFrame),
     Duplicate,
+    /// De otra operación que la pedida en un extracto: contado y
+    /// apartado, sin aceptar (no consume su cursor ni este).
+    Foreign,
     Malformed,
 }
 
@@ -776,6 +866,7 @@ pub fn parse_console_line(line: &str) -> Option<ConsoleFrame> {
     let fields = top_level_fields(line)?;
     Some(ConsoleFrame {
         channel: field_str(&fields, "channel")?.to_string(),
+        operation: field_str(&fields, "operation").map(str::to_string),
         ordinal: field_u64(&fields, "ordinal")?,
         text: field_str(&fields, "text")?.to_string(),
     })
@@ -835,11 +926,43 @@ pub struct Excerpt {
     pub frames_seen: u64,
 }
 
+#[allow(dead_code)]
 pub fn depurar_extracto(frames: &[ConsoleFrame], max_lines: usize, max_bytes: usize) -> Excerpt {
-    let mut lines: Vec<String> = Vec::new();
-    let mut bytes = 0usize;
-    let mut truncated = false;
+    let mut builder = ExcerptBuilder::new(max_lines, max_bytes);
     for frame in frames {
+        builder.push_frame(frame);
+    }
+    builder.finish()
+}
+
+/// Constructor incremental del extracto (BEG-051, AC#3): aplica los
+/// límites de líneas y bytes **durante** la lectura, frame a
+/// frame, sin retener los frames entrantes. Lo que no cabe se
+/// cuenta como `truncated` y se descarta; `frames_seen` sigue
+/// contando todo frame nuevo empujado.
+pub struct ExcerptBuilder {
+    max_lines: usize,
+    max_bytes: usize,
+    lines: Vec<String>,
+    bytes: usize,
+    truncated: bool,
+    frames_seen: u64,
+}
+
+impl ExcerptBuilder {
+    pub fn new(max_lines: usize, max_bytes: usize) -> Self {
+        ExcerptBuilder {
+            max_lines,
+            max_bytes,
+            lines: Vec::new(),
+            bytes: 0,
+            truncated: false,
+            frames_seen: 0,
+        }
+    }
+
+    pub fn push_frame(&mut self, frame: &ConsoleFrame) {
+        self.frames_seen += 1;
         let text = depurar_texto(&frame.text);
         let mut parts: Vec<&str> = text.split('\n').collect();
         // Un texto que acaba en `\n` deja un segmento vacío espurio
@@ -849,18 +972,21 @@ pub fn depurar_extracto(frames: &[ConsoleFrame], max_lines: usize, max_bytes: us
         }
         for raw_line in parts {
             let line = raw_line.trim_end_matches('\r').to_string();
-            if lines.len() >= max_lines || bytes + line.len() > max_bytes {
-                truncated = true;
+            if self.lines.len() >= self.max_lines || self.bytes + line.len() > self.max_bytes {
+                self.truncated = true;
                 continue;
             }
-            bytes += line.len();
-            lines.push(line);
+            self.bytes += line.len();
+            self.lines.push(line);
         }
     }
-    Excerpt {
-        lines,
-        truncated,
-        frames_seen: frames.len() as u64,
+
+    pub fn finish(self) -> Excerpt {
+        Excerpt {
+            lines: self.lines,
+            truncated: self.truncated,
+            frames_seen: self.frames_seen,
+        }
     }
 }
 
@@ -897,10 +1023,20 @@ pub fn notice_json(run_id: &str, event: &ParsedEvent) -> String {
 
 /// Guarda el estado del tracker en `path` (crea/sobrescribe, `0600`).
 pub fn save_state(path: &Path, tracker: &Tracker) -> Result<()> {
-    let console_cursor = match tracker.console_cursor {
+    // Vista heredada de un solo cursor (compat con estados de la
+    // versión anterior) más un cursor por operación `cc_<i>_*`
+    // (BEG-051): al cargar, los `cc_*` mandan si están.
+    let console_cursor = match tracker.console_cursor() {
         Some(n) => n.to_string(),
         None => "-1".to_string(),
     };
+    let mut cc_fields = String::new();
+    for (i, (op, ordinal)) in tracker.console_cursors.iter().enumerate() {
+        cc_fields.push_str(&format!(
+            ",\"cc_{i}_op\":{},\"cc_{i}_ord\":{ordinal}",
+            json_string(op)
+        ));
+    }
     let outcome_raw = match &tracker.terminal {
         Some(t) => json_string(&t.outcome_raw),
         None => "null".to_string(),
@@ -936,7 +1072,7 @@ pub fn save_state(path: &Path, tracker: &Tracker) -> Result<()> {
         None => "null".to_string(),
     };
     let content = format!(
-        "{{\"version\":1,\"run_id\":{},\"events_cursor\":{},\"console_cursor\":{console_cursor},\"last_event_id\":{last_event_id},\"outcome_raw\":{outcome_raw},\"fs_stage\":{fs_stage},\"fs_step\":{fs_step},\"fs_name\":{fs_name},\"fs_type\":{fs_type},\"fs_kind\":{fs_kind},\"fs_message\":{fs_message},\"fs_op\":{fs_op}}}\n",
+        "{{\"version\":1,\"run_id\":{},\"events_cursor\":{},\"console_cursor\":{console_cursor},\"last_event_id\":{last_event_id},\"outcome_raw\":{outcome_raw},\"fs_stage\":{fs_stage},\"fs_step\":{fs_step},\"fs_name\":{fs_name},\"fs_type\":{fs_type},\"fs_kind\":{fs_kind},\"fs_message\":{fs_message},\"fs_op\":{fs_op}{cc_fields}}}\n",
         json_string(&tracker.run_id),
         tracker.events_cursor,
     );
@@ -971,10 +1107,26 @@ pub fn load_state(path: &Path, run_id: &str) -> Result<Tracker> {
     }
     let mut tracker = Tracker::new(run_id.to_string());
     tracker.events_cursor = field_u64(&fields, "events_cursor").unwrap_or(0);
-    tracker.console_cursor = match field_i64(&fields, "console_cursor") {
-        Some(n) if n >= 0 => Some(n as u64),
-        _ => None,
-    };
+    // Cursores por operación (BEG-051) si el estado los trae; si
+    // solo trae el cursor global heredado, queda como respaldo
+    // inicial de cualquier operación (ver `legacy_console_cursor`).
+    let mut cc_index = 0usize;
+    loop {
+        let op_key = format!("cc_{cc_index}_op");
+        let Some(op) = field_str(&fields, &op_key) else {
+            break;
+        };
+        if let Some(ordinal) = field_u64(&fields, &format!("cc_{cc_index}_ord")) {
+            tracker.console_cursors.insert(op.to_string(), ordinal);
+        }
+        cc_index += 1;
+    }
+    if tracker.console_cursors.is_empty() {
+        tracker.legacy_console_cursor = match field_i64(&fields, "console_cursor") {
+            Some(n) if n >= 0 => Some(n as u64),
+            _ => None,
+        };
+    }
     tracker.last_event_id = field_str(&fields, "last_event_id").map(str::to_string);
     if let Some(raw) = field_str(&fields, "outcome_raw") {
         tracker.terminal = Some(Terminal {
@@ -1220,11 +1372,13 @@ mod tests {
         let frames = vec![
             ConsoleFrame {
                 channel: "stdout".into(),
+                operation: None,
                 ordinal: 0,
                 text: "línea uno\nlínea dos\n".into(),
             },
             ConsoleFrame {
                 channel: "stderr".into(),
+                operation: None,
                 ordinal: 1,
                 text: "error aquí\n".into(),
             },
@@ -1286,5 +1440,169 @@ mod tests {
         let no_seq = "{\"runId\":\"7c3d526b-a8ce-4e23-9032-eff96062fd00\",\"kind\":\"RunFinished\",\"outcome\":\"success\"}";
         assert!(matches!(t.feed_line(no_seq), Feed::Malformed));
         assert!(t.terminal().is_none());
+    }
+
+    fn frame_line(operation: &str, ordinal: u64, text: &str) -> String {
+        format!(
+            "{{\"type\":\"output\",\"channel\":\"stdout\",\"operation\":\"{operation}\",\"ordinal\":{ordinal},\"text\":\"{text}\\n\"}}"
+        )
+    }
+
+    #[test]
+    fn cursores_de_consola_por_operacion_en_orden_inverso() {
+        // BEG-051: los pasos llegan en orden inverso (s0-1 antes
+        // que s0-0) y cada uno trae sus ordinales desde 0: ningún
+        // cursor consume el del otro paso.
+        let mut t = Tracker::new(RUN_FAIL);
+        for n in 0..=1u64 {
+            assert!(matches!(
+                t.feed_console_line(&frame_line("op-b", n, "b")),
+                ConsoleFeed::New(_)
+            ));
+        }
+        for n in 0..=2u64 {
+            assert!(matches!(
+                t.feed_console_line(&frame_line("op-a", n, "a")),
+                ConsoleFeed::New(_)
+            ));
+        }
+        assert_eq!(t.console_cursor_for("op-b"), Some(1));
+        assert_eq!(t.console_cursor_for("op-a"), Some(2));
+        // Reenvío del límite de una operación: duplicado solo ahí.
+        assert!(matches!(
+            t.feed_console_line(&frame_line("op-a", 2, "a")),
+            ConsoleFeed::Duplicate
+        ));
+        assert!(matches!(
+            t.feed_console_line(&frame_line("op-b", 2, "b")),
+            ConsoleFeed::New(_)
+        ));
+        assert_eq!(t.console_cursor_for("op-a"), Some(2));
+        assert_eq!(t.console_cursor_for("op-b"), Some(2));
+    }
+
+    #[test]
+    fn extracto_aparta_frames_de_otra_operacion_sin_aceptarlos() {
+        // BEG-051: en un extracto, el frame de otro paso es
+        // Foreign (no aceptado): pedir ese paso después lo lee
+        // entero, porque su cursor no avanzó.
+        let mut t = Tracker::new(RUN_FAIL);
+        assert!(matches!(
+            t.feed_console_line_for(&frame_line("op-b", 0, "b"), "op-a"),
+            ConsoleFeed::Foreign
+        ));
+        assert_eq!(t.console_cursor_for("op-b"), None);
+        assert!(matches!(
+            t.feed_console_line_for(&frame_line("op-a", 0, "a"), "op-a"),
+            ConsoleFeed::New(_)
+        ));
+        assert!(matches!(
+            t.feed_console_line_for(&frame_line("op-b", 0, "b"), "op-b"),
+            ConsoleFeed::New(_)
+        ));
+        let explanation = t.explanation("pipelinek-events-typed");
+        assert!(
+            explanation.contains("\"foreign_console_frames\":1"),
+            "{explanation}"
+        );
+    }
+
+    #[test]
+    fn constructor_de_extracto_respeta_cotas_durante_la_lectura() {
+        // BEG-051 AC#3: el constructor aplica límites al construir,
+        // sin retener frames: líneas y bytes nunca sobrepasan la
+        // cota, el corte se declara y los frames se cuentan todos.
+        let mut builder = ExcerptBuilder::new(3, 10);
+        for n in 0..20u64 {
+            builder.push_frame(&ConsoleFrame {
+                channel: "stdout".into(),
+                operation: None,
+                ordinal: n,
+                text: format!("línea-{n}-con-texto\n"),
+            });
+        }
+        let excerpt = builder.finish();
+        assert_eq!(excerpt.frames_seen, 20);
+        assert!(excerpt.lines.len() <= 3, "{:?}", excerpt.lines);
+        let total_bytes: usize = excerpt.lines.iter().map(|l| l.len()).sum();
+        assert!(total_bytes <= 10, "{total_bytes}");
+        assert!(excerpt.truncated);
+    }
+
+    #[test]
+    fn estado_persistido_conserva_cursores_por_operacion() {
+        // BEG-051: al reanudar, cada paso conserva su propio
+        // cursor; uno repasado no repite frames y el otro sigue
+        // donde iba.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "begira-pipelinek-ops-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let mut t = Tracker::new(RUN_FAIL);
+        assert!(matches!(
+            t.feed_console_line(&frame_line("op-b", 5, "b")),
+            ConsoleFeed::New(_)
+        ));
+        assert!(matches!(
+            t.feed_console_line(&frame_line("op-a", 9, "a")),
+            ConsoleFeed::New(_)
+        ));
+        save_state(&path, &t).unwrap();
+        let resumed = load_state(&path, RUN_FAIL).unwrap();
+        assert_eq!(resumed.console_cursor_for("op-b"), Some(5));
+        assert_eq!(resumed.console_cursor_for("op-a"), Some(9));
+        let mut resumed = resumed;
+        assert!(matches!(
+            resumed.feed_console_line(&frame_line("op-a", 9, "a")),
+            ConsoleFeed::Duplicate
+        ));
+        assert!(matches!(
+            resumed.feed_console_line(&frame_line("op-b", 6, "b")),
+            ConsoleFeed::New(_)
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn estado_antiguo_solo_global_sigue_siendo_cursor_inicial() {
+        // BEG-051: un estado de la versión anterior trae un único
+        // `console_cursor`: se honra como cursor inicial y el
+        // primer frame aceptado ya guarda el suyo por operación.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "begira-pipelinek-legacy-{}-{nanos}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"version\":1,\"run_id\":\"{RUN_FAIL}\",\"events_cursor\":0,\"console_cursor\":4,\"last_event_id\":null,\"outcome_raw\":null,\"fs_stage\":null,\"fs_step\":-1,\"fs_name\":null,\"fs_type\":null,\"fs_kind\":null,\"fs_message\":null,\"fs_op\":null}}\n"
+            ),
+        )
+        .unwrap();
+        let mut t = load_state(&path, RUN_FAIL).unwrap();
+        assert_eq!(t.console_cursor_for("op-a"), Some(4));
+        assert!(matches!(
+            t.feed_console_line(&frame_line("op-a", 4, "a")),
+            ConsoleFeed::Duplicate
+        ));
+        assert!(matches!(
+            t.feed_console_line(&frame_line("op-a", 5, "a")),
+            ConsoleFeed::New(_)
+        ));
+        assert_eq!(t.console_cursor_for("op-a"), Some(5));
+        assert_eq!(
+            t.console_cursor_for("op-b"),
+            None,
+            "el cursor heredado no se aplica a otros pasos tras aceptar"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
