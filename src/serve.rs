@@ -2,7 +2,9 @@
 //! y el socket Unix de solo lectura que permite vigilar su espera.
 //!
 //! Garantías:
-//! - El hijo recibe stdin nulo (nadie puede enviarle teclas por aquí),
+//! - El hijo recibe stdin nulo (nadie puede enviarle teclas por aquí;
+//!   única excepción: el tecleo humano local designado de BEG-055
+//!   ante un stdin propio terminal con `--pty`),
 //!   stdout/stderr heredados (la salida no se guarda ni se publica).
 //! - Ninguna respuesta incluye argv, stdin ni entorno del hijo.
 //! - La ventana de evidencia (BEG-005) solo guarda metadatos de las
@@ -66,7 +68,7 @@
 //! pide nueva aprobación. El informe distingue la versión de
 //! Begira de la de la aplicación (`app_version=`, declarada).
 //!
-//! El turno revocable (BEG-022, `turn.rs`) es el único camino de
+//! El turno revocable (BEG-022, `turn.rs`) es el camino delegado de
 //! escritura de teclas a la PTY: un arriendo único y caducable
 //! ligado a (destino, acción prevista, revisión de pantalla,
 //! vencimiento, generación), revalidado antes de cada efecto. Sin
@@ -74,6 +76,21 @@
 //! hechos de control (concesión, efecto incierto, reconciliación,
 //! devolución) entran en la ventana de evidencia (BEG-005) solo
 //! como metadatos; las teclas en sí nunca se registran.
+//!
+//! El tecleo humano local (BEG-055) es el segundo y último camino:
+//! cuando el stdin propio de este proceso es una terminal, un hilo
+//! designado del supervisor lee ahí las teclas de la persona y las
+//! escribe en la PTY elegida. Ningún cliente de lectura puede usar
+//! este camino (no hay ruta para ello: los observadores jamás
+//! escriben). Cada intervención revoca primero cualquier arriendo
+//! delegado pendiente —concedido sin enviar o incierto sin
+//! reconciliar— en el vocabulario de turnos, y revalida el grupo en
+//! primer plano en el acto de escribir: si el programa al frente
+//! cambió desde que se leyó el trozo, el trozo se cancela y no se
+//! entrega al programa nuevo. Lo tecleado queda fuera de pantalla,
+//! replay y evidencia (solo metadatos: longitud y primer plano); la
+//! persona recibe la salida por el stdout heredado, como hasta
+//! ahora.
 //!
 //! El adaptador OBI (BEG-030, `obi.rs`) también vive aquí: la
 //! declaración explícita del servicio objetivo (`--obi-service`)
@@ -163,8 +180,8 @@ use crate::pressure::{Coalesce, PressureQueue, SourceKind};
 use crate::pty::PtyHandle;
 use crate::screen::{render_diff_json, render_snapshot_json, Diff, Screen};
 use crate::turn::{
-    decode_payload, valid_id, valid_token_format, BeginEffect, DeadReason, TurnError,
-    TurnEvent, TurnManager, DEFAULT_TTL_MS, MAX_TTL_MS, MIN_TTL_MS,
+    decode_payload, valid_id, valid_token_format, BeginEffect, DeadReason, StatusView,
+    TurnError, TurnEvent, TurnManager, DEFAULT_TTL_MS, MAX_TTL_MS, MIN_TTL_MS,
 };
 use crate::uat::{
     parse_evidence_list, CaseOptions, Channel, EvidenceKind, HelpKind, UatRun,
@@ -474,8 +491,13 @@ impl Inner {
         if !valid_id(holder) || !valid_id(action) {
             return Self::turn_bad_request();
         }
+        // BEG-055: revisión y primer plano se leen con el candado del
+        // turno tomado, en el mismo acto que concede: el acuse de
+        // primer plano nombra al programa vigente al conceder, sin
+        // ventana entre la lectura y la captura.
+        let mut turn = self.turn.lock().unwrap();
         let (current_rev, fg) = self.turn_context();
-        let result = self.turn.lock().unwrap().grant(
+        let result = turn.grant(
             Instant::now(),
             holder,
             action,
@@ -540,11 +562,15 @@ impl Inner {
         let Some(handle) = self.pty.lock().unwrap().clone() else {
             return Self::turn_not_pty();
         };
-        let (current_rev, fg) = self.turn_context();
         // El candado del turno se mantiene durante la escritura: es
         // breve (≤512 bytes) y serializa concesión/efecto/revocación
         // entre sí, sin bloquear al resto de rutas.
         let mut turn = self.turn.lock().unwrap();
+        // BEG-055: revisión y primer plano se leen ya con el candado
+        // tomado, en el acto de revalidar. Con el candado libre, un
+        // cambio de programa entre la lectura y la validación habría
+        // dejado pasar un envío dirigido al programa anterior.
+        let (current_rev, fg) = self.turn_context();
         let begun = turn.begin_effect(
             Instant::now(),
             token,
@@ -582,6 +608,40 @@ impl Inner {
                 )
             }
             BeginEffect::Proceed { seq } => {
+                // BEG-055: revalidación exacta del primer plano en el
+                // acto de escribir, todavía con el candado tomado y
+                // antes de tocar el máster. Si el programa al frente
+                // cambió desde la validación de `begin_effect`, el
+                // envío pendiente se cancela aquí: el turno muere por
+                // `foreground_changed` y no se escribe una sola tecla
+                // al programa nuevo (nada incierto que repetir: la
+                // respuesta lo dice y el titular concede otro arriendo
+                // sobre el programa vigente para seguir).
+                let (expected_fg, mut status_events) =
+                    match turn.status(Instant::now(), current_rev) {
+                        (
+                            StatusView::Active { fg_pgrp, .. }
+                            | StatusView::Uncertain { fg_pgrp, .. },
+                            status_events,
+                        ) => (Some(fg_pgrp), status_events),
+                        (_, status_events) => (None, status_events),
+                    };
+                events.append(&mut status_events);
+                let fg_now = handle.foreground_pgrp();
+                if fg_now.is_none() || fg_now != expected_fg {
+                    events.extend(turn.terminate_session(DeadReason::ForegroundChanged));
+                    drop(turn);
+                    return self.turn_error(
+                        match fg_now {
+                            Some(current_fg) => TurnError::ForegroundChanged {
+                                current_fg,
+                                expected_fg: expected_fg.unwrap_or(0),
+                            },
+                            None => TurnError::ForegroundUnknown,
+                        },
+                        events,
+                    );
+                }
                 let written = handle.write_input(&payload).is_ok();
                 events.extend(turn.complete_write(seq, written));
                 drop(turn);
@@ -706,6 +766,94 @@ impl Inner {
                 (200, "OK", view.to_json())
             }
             Err(f) => self.turn_error(f.error, f.events),
+        }
+    }
+
+    /// Anota un hecho del tecleo humano local (BEG-055) como
+    /// metadato del operador: longitud y primer plano, jamás las
+    /// teclas. La evidencia que ve un observador no contiene la
+    /// entrada de la persona.
+    fn record_human(&self, kind: &str, detail: &str) {
+        let mut evidence = self.evidence.lock().unwrap();
+        let _ = evidence.record(Source::Supervisor, Actor::Operator, kind, detail);
+    }
+
+    /// Escribe un trozo tecleado por la persona en la terminal
+    /// local (BEG-055), el único escritor humano designado: ningún
+    /// cliente de lectura llega hasta aquí. Orden garantizado:
+    /// 1. revoca cualquier arriendo delegado pendiente (activo sin
+    ///    enviar o incierto sin reconciliar) en el vocabulario de
+    ///    turnos, antes de que pueda producirse otro efecto
+    ///    delegado —ese arriendo muere y su titular deberá conceder
+    ///    otro revalidando destino, acción, revisión y primer
+    ///    plano; un efecto incierto jamás se repite—;
+    /// 2. revalida el grupo en primer plano en el acto: si difiere
+    ///    del capturado al leer el trozo (o no se puede leer), el
+    ///    trozo se cancela y no se entrega al programa nuevo;
+    /// 3. solo entonces escribe en el máster.
+    fn human_write(&self, bytes: &[u8], fg_at_read: Option<i32>) -> HumanOutcome {
+        if matches!(self.snapshot(), SessionState::Finished(_)) {
+            return HumanOutcome::Closed;
+        }
+        let Some(handle) = self.pty.lock().unwrap().clone() else {
+            return HumanOutcome::Closed;
+        };
+        // 1. Intervención: lo delegado pendiente muere antes de
+        // escribir (y antes del siguiente efecto delegado, que
+        // encontrará la generación muerta).
+        let revoked_pending = {
+            let mut turn = self.turn.lock().unwrap();
+            let now = Instant::now();
+            let (view, mut events) = turn.status(now, self.turn_context().0);
+            let pending_generation = match &view {
+                StatusView::Active { generation, .. }
+                | StatusView::Uncertain { generation, .. } => Some(*generation),
+                _ => None,
+            };
+            let mut revoked = false;
+            if let Some(generation) = pending_generation {
+                match turn.revoke(now, generation, None) {
+                    Ok((_, revoke_events)) => {
+                        events.extend(revoke_events);
+                        revoked = true;
+                    }
+                    Err(f) => events.extend(f.events),
+                }
+            }
+            drop(turn);
+            self.record_turn_events(events);
+            revoked
+        };
+        // 2. Primer plano exacto en el acto de escribir.
+        let fg_now = handle.foreground_pgrp();
+        if fg_at_read.is_none() || fg_now.is_none() || fg_now != fg_at_read {
+            self.record_human(
+                "human_input_cancelled",
+                &format!(
+                    "len={} reason=foreground_changed revoked_pending={revoked_pending}",
+                    bytes.len()
+                ),
+            );
+            return HumanOutcome::CancelledForeground;
+        }
+        let fg = fg_now.expect("comprobado arriba");
+        // 3. Escritura al máster de la sesión elegida.
+        match handle.write_input(bytes) {
+            Ok(()) => {
+                self.record_human(
+                    "human_input",
+                    &format!(
+                        "len={} fg={fg} revoked_pending={revoked_pending}",
+                        bytes.len()
+                    ),
+                );
+                HumanOutcome::Written {
+                    len: bytes.len(),
+                    fg,
+                    revoked_pending,
+                }
+            }
+            Err(_) => HumanOutcome::WriteFailed,
         }
     }
 
@@ -1854,6 +2002,54 @@ impl Inner {
     }
 }
 
+/// Resultado de escribir un trozo tecleado por la persona
+/// (BEG-055): escrito tal cual, cancelado por cambio de primer
+/// plano, fallo de escritura al máster o sesión ya cerrada.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HumanOutcome {
+    Written {
+        len: usize,
+        fg: i32,
+        revoked_pending: bool,
+    },
+    CancelledForeground,
+    WriteFailed,
+    Closed,
+}
+
+/// Bucle del escritor humano designado (BEG-055): lee trozos del
+/// `reader` propio del proceso (su stdin cuando es una terminal;
+/// en las pruebas, un par de socket desechable) y los entrega a
+/// [`Inner::human_write`], que revoca lo delegado pendiente y
+/// revalida el primer plano antes de escribir. Termina al EOF del
+/// lector, al terminar la sesión o al revocarla; un trozo cancelado
+/// por cambio de programa no detiene el bucle (la persona sigue
+/// tecleando, ya sobre el programa nuevo). Nunca recibe de cliente
+/// alguno: no hay ruta hacia este bucle.
+fn human_input_loop<R: Read>(inner: Arc<Inner>, mut reader: R) {
+    let mut buf = [0u8; 256];
+    loop {
+        if matches!(inner.snapshot(), SessionState::Finished(_)) || inner.is_revoked() {
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let fg_at_read = inner
+                    .pty
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|h| h.foreground_pgrp());
+                match inner.human_write(&buf[..n], fg_at_read) {
+                    HumanOutcome::Closed => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Decrementa el contador de manejadores activos al salir de ámbito.
 struct ActiveGuard(Arc<AtomicUsize>);
 impl Drop for ActiveGuard {
@@ -2029,6 +2225,18 @@ pub fn run(
             let outcome = handle_arc.wait();
             waiter_inner.finish(outcome);
         });
+        // BEG-055: escritor humano designado. Solo si el stdin propio
+        // de este proceso es una terminal (la persona ante `begira
+        // run --pty` o ante un `serve` directo en su terminal): el
+        // hilo lee de ahí —jamás del socket— y cada trozo revoca lo
+        // delegado pendiente antes de escribir a esta misma PTY. Con
+        // stdin no terminal (tuberías, pruebas) no se lee nada.
+        if crate::pty::is_terminal(0) {
+            let human_inner = Arc::clone(&inner);
+            std::thread::spawn(move || {
+                human_input_loop(human_inner, std::io::stdin());
+            });
+        }
     } else {
         // Hijo: stdin nulo siempre; su salida va a la terminal heredada.
         let mut child = Command::new(&cmd[0])
@@ -2788,5 +2996,325 @@ mod tests {
         let body = inner.screen_body(None);
         assert!(body.contains("\"up_to_date\":true"), "reanudada y aplicada: {body}");
         assert!(body.contains("retenido"), "incorporada: {body}");
+    }
+
+    /// Extrae un campo cadena `"campo":"valor"` de un JSON de prueba.
+    fn json_str_field(body: &str, field: &str) -> String {
+        let patron = format!("\"{field}\":\"");
+        let pos = body.find(&patron).expect("campo presente") + patron.len();
+        let resto = &body[pos..];
+        resto[..resto.find('"').expect("cierre del campo")].to_string()
+    }
+
+    /// Extrae un campo entero `"campo":N` de un JSON de prueba.
+    fn json_u64_field(body: &str, field: &str) -> u64 {
+        let patron = format!("\"{field}\":");
+        let pos = body.find(&patron).expect("campo presente") + patron.len();
+        let resto = &body[pos..];
+        let fin = resto
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(resto.len());
+        resto[..fin].parse().expect("entero del campo")
+    }
+
+    fn screen_gen(inner: &Inner) -> u64 {
+        inner.screen.as_ref().unwrap().lock().unwrap().gen()
+    }
+
+    /// Lanza `cmd` en una PTY real cableada a la presión de `inner`
+    /// (la pantalla se aplica a mano con `apply_next`, como el
+    /// consumidor de `run`).
+    fn spawn_test_pty(inner: &Arc<Inner>, cmd: &[String]) -> Arc<PtyHandle> {
+        let sink_pressure = Arc::clone(&inner.pressure);
+        let handle = crate::pty::spawn(cmd, 80, 24, move |bytes| {
+            let _ = sink_pressure.offer(
+                SourceKind::Pty,
+                "pty-stream",
+                bytes.to_vec(),
+                Coalesce::Append,
+            );
+        })
+        .expect("PTY desechable de prueba");
+        let arc = Arc::new(handle);
+        *inner.pty.lock().unwrap() = Some(Arc::clone(&arc));
+        arc
+    }
+
+    /// Espera hasta que la pantalla aplicada contenga `needle`
+    /// (aplicando entregas como el consumidor real).
+    fn wait_screen(inner: &Inner, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while apply_next(inner) {}
+            if inner.screen_body(None).contains(needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout esperando {needle:?} en pantalla"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn turn_grant_ok(inner: &Inner, holder: &str) -> (String, u64, String, i32) {
+        while apply_next(inner) {}
+        let rev = screen_gen(inner);
+        let (status, _, body) = inner.turn_grant(&format!(
+            "?holder={holder}&action=enviar&rev={rev}&ttl_ms=30000"
+        ));
+        assert_eq!(status, 200, "concesión: {body}");
+        (
+            json_str_field(&body, "token"),
+            json_u64_field(&body, "generation"),
+            json_str_field(&body, "destination"),
+            json_u64_field(&body, "fg_pgrp") as i32,
+        )
+    }
+
+    fn turn_effect_call(
+        inner: &Inner,
+        token: &str,
+        generation: u64,
+        destination: &str,
+        seq: u64,
+        data: &str,
+    ) -> (u16, String) {
+        while apply_next(inner) {}
+        let rev = screen_gen(inner);
+        let encoded = crate::guide::percent_encode(data);
+        let (status, _, body) = inner.turn_effect(&format!(
+            "?token={token}&generation={generation}&destination={destination}&action=enviar&rev={rev}&seq={seq}&data={encoded}"
+        ));
+        (status, body)
+    }
+
+    #[test]
+    fn tecleo_humano_dos_escritores_revoca_lo_pendiente_y_no_ecoa() {
+        // BEG-055 DoD sobre una PTY desechable real: escritor humano
+        // designado (bucle sobre un lector propio, como el stdin del
+        // supervisor) frente a un cliente de lectura que intenta
+        // escribir por el camino delegado sin arriendo válido.
+        // La intervención humana revoca lo delegado pendiente —primero
+        // un arriendo concedido sin enviar, luego un efecto incierto
+        // sin reconciliar— y nada de lo tecleado (ni humano ni el
+        // intento del lector) aparece en pantalla ni en la evidencia
+        // que ve un observador; el hijo sí recibe las líneas válidas.
+        let inner = test_inner("humano055");
+        let script = "printf 'LISTO\\n'; \
+                      IFS= read -r l1; printf 'len1=%s\\n' \"${#l1}\"; \
+                      IFS= read -r l2; printf 'len2=%s\\n' \"${#l2}\"; \
+                      IFS= read -r l3; printf 'len3=%s\\n' \"${#l3}\"; \
+                      sleep 2";
+        let handle = spawn_test_pty(
+            &inner,
+            &["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+        );
+        wait_screen(&inner, "LISTO");
+
+        // Lector del humano designado: un par de socket local hace las
+        // veces del stdin propio del supervisor (en producción, el
+        // hilo lee del fd 0; ningún cliente llega a este bucle).
+        let (mut human_tx, human_rx) = UnixStream::pair().unwrap();
+        let loop_inner = Arc::clone(&inner);
+        let loop_thread = std::thread::spawn(move || {
+            human_input_loop(loop_inner, human_rx);
+        });
+
+        // Segundo escritor: un cliente de lectura intenta un efecto
+        // delegado sin token válido. Debe fallar sin escribir nada.
+        let (status, body) = turn_effect_call(
+            &inner,
+            "deadbeefdeadbeef",
+            1,
+            "destino-ajeno",
+            1,
+            "DELEGADOX\n",
+        );
+        assert_ne!(status, 200, "efecto sin arriendo: {body}");
+
+        // Delegado con arriendo concedido pero aún sin enviar: queda
+        // pendiente. El acuse nombra el primer plano exacto (el hijo).
+        let (token, generation, destination, fg) = turn_grant_ok(&inner, "delegado");
+        assert_eq!(fg, handle.pid(), "acuse exacto del primer plano");
+
+        // Intervención humana: escribe su línea y deja recibo solo
+        // como metadato. El arriendo pendiente muere revocado antes
+        // de que pudiera enviarse después de ella.
+        human_tx.write_all(b"SECRETOHUMANO\n").unwrap();
+        wait_screen(&inner, "len1=13");
+        let (_, _, status_body) = inner.turn_status();
+        assert!(
+            status_body.contains("\"dead_reason\":\"revoked\""),
+            "pendiente revocado al intervenir: {status_body}"
+        );
+
+        // El titular anterior comprueba destino/acción vigentes: su
+        // generación murió; reintentar el efecto es rechazado y sus
+        // teclas no llegan al hijo (la línea 2 será la válida).
+        let (status, body) =
+            turn_effect_call(&inner, &token, generation, &destination, 1, "DELEGADOX\n");
+        assert_ne!(status, 200, "efecto de generación revocada: {body}");
+        assert!(
+            body.contains("turn_revoked") || body.contains("stale_generation"),
+            "rechazo declarado: {body}"
+        );
+
+        // Turno nuevo y efecto delegado válido: queda incierto.
+        let (token2, generation2, destination2, fg2) = turn_grant_ok(&inner, "delegado");
+        assert_eq!(fg2, handle.pid());
+        let (status, body) =
+            turn_effect_call(&inner, &token2, generation2, &destination2, 1, "TERCERA\n");
+        assert_eq!(status, 200, "efecto válido: {body}");
+        assert!(body.contains("\"effect\":\"written\""), "{body}");
+        wait_screen(&inner, "len2=7");
+
+        // Segunda intervención, ahora con el efecto incierto sin
+        // reconciliar: se invalida antes de escribir lo humano, y el
+        // incierto jamás se repite (ni reenvío ni reconciliación
+        // tardía acreditan nada sobre la generación muerta).
+        human_tx.write_all(b"cuarta\n").unwrap();
+        wait_screen(&inner, "len3=6");
+        let mate = inner.freeze_mark().to_json();
+        assert!(
+            mate.contains("uncertain_seq=1"),
+            "incierto registrado al revocar: {mate}"
+        );
+        let (status, body) =
+            turn_effect_call(&inner, &token2, generation2, &destination2, 1, "REPETIDA\n");
+        assert_ne!(status, 200, "repetición del incierto: {body}");
+        while apply_next(&inner) {}
+        let (status, _, body) = inner.turn_reconcile(&format!(
+            "?token={token2}&generation={generation2}&seq=1&verdict=applied"
+        ));
+        assert_ne!(status, 200, "reconciliar un incierto muerto: {body}");
+
+        // Ausencia de eco: la pantalla del observador muestra solo los
+        // efectos (longitudes), jamás ninguna línea tecleada.
+        while apply_next(&inner) {}
+        let screen = inner.screen_body(None);
+        for needle in ["len1=13", "len2=7", "len3=6"] {
+            assert!(screen.contains(needle), "falta {needle}: {screen}");
+        }
+        for secret in ["SECRETOHUMANO", "TERCERA", "DELEGADOX", "REPETIDA", "cuarta"] {
+            assert!(!screen.contains(secret), "eco a observadores: {secret}");
+        }
+        // La evidencia tampoco registra contenido: solo metadatos de
+        // turno y del tecleo (longitud y primer plano).
+        let mate = inner.freeze_mark().to_json();
+        assert!(mate.contains("human_input"), "hecho humano: {mate}");
+        assert!(mate.contains("len=14"), "longitud sin contenido: {mate}");
+        for secret in ["SECRETOHUMANO", "TERCERA", "DELEGADOX", "REPETIDA"] {
+            assert!(!mate.contains(secret), "fuga a evidencia: {secret}");
+        }
+        // El intento del lector nunca fue una escritura: ningún hecho
+        // humano lo ampara y su texto no llegó al hijo (len1/len2/len3
+        // son exactamente las líneas válidas, en orden).
+
+        drop(human_tx);
+        handle.kill(crate::pty::SIGKILL);
+        let _ = loop_thread.join();
+    }
+
+    #[test]
+    fn cambio_de_programa_cancela_el_envio_pendiente_con_acuse_exacto() {
+        // BEG-055 AC#3 sobre una PTY desechable: el turno se concede
+        // ligado al programa inicial; cuando un auxiliar pasa a
+        // primer plano, el envío pendiente se cancela sin escribir
+        // una tecla al programa nuevo y el acuse nombra ambos
+        // grupos exactos (vigente y esperado).
+        let dir = std::env::temp_dir().join(format!(
+            "begira-beg055fg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let go = dir.join("go");
+        let helper_script = dir.join("helper.py");
+        std::fs::write(
+            &helper_script,
+            "import os, signal, sys, time\n\
+             signal.signal(signal.SIGTTOU, signal.SIG_IGN)\n\
+             pid = os.fork()\n\
+             if pid == 0:\n\
+             \x20   while not os.path.exists(sys.argv[1]):\n\
+             \x20       time.sleep(0.02)\n\
+             \x20   os.setpgid(0, 0)\n\
+             \x20   os.tcsetpgrp(0, os.getpgrp())\n\
+             \x20   print('FGHELPER-ACTIVE', flush=True)\n\
+             \x20   line = sys.stdin.buffer.readline()\n\
+             \x20   print('FGHELPER-GOT:' + line.decode(errors='replace').strip(), flush=True)\n\
+             \x20   os._exit(0)\n\
+             print('PARENT-READY', flush=True)\n\
+             os.waitpid(pid, 0)\n\
+             print('PARENT-DONE', flush=True)\n",
+        )
+        .unwrap();
+        let inner = test_inner("fg055");
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "exec python3 {} {}",
+                helper_script.display(),
+                go.display()
+            ),
+        ];
+        let handle = spawn_test_pty(&inner, &cmd);
+        wait_screen(&inner, "PARENT-READY");
+        assert_eq!(
+            handle.foreground_pgrp(),
+            Some(handle.pid()),
+            "el padre es el primer plano inicial"
+        );
+
+        // Concesión ligada al padre: acuse exacto de su grupo.
+        let (token, generation, destination, fg) = turn_grant_ok(&inner, "delegado");
+        assert_eq!(fg, handle.pid(), "acuse de concesión: fg={fg}");
+
+        // El auxiliar pasa a primer plano; el acuse vigente debe
+        // nombrarlo a él, no al padre.
+        std::fs::write(&go, b"si").unwrap();
+        wait_screen(&inner, "FGHELPER-ACTIVE");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let helper_fg = loop {
+            if let Some(fg) = handle.foreground_pgrp() {
+                if fg != handle.pid() {
+                    break fg;
+                }
+            }
+            assert!(Instant::now() < deadline, "el auxiliar no llegó al frente");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        // El envío pendiente, dirigido al padre, se cancela: 409 con
+        // ambos grupos exactos y cero teclas al programa nuevo.
+        let (status, body) =
+            turn_effect_call(&inner, &token, generation, &destination, 1, "ALPROGRAMANUEVO\n");
+        assert_eq!(status, 409, "envío tras el cambio: {body}");
+        assert!(
+            body.contains(&format!("\"fg_pgrp\":{helper_fg}")),
+            "acuse del vigente ({helper_fg}): {body}"
+        );
+        assert!(
+            body.contains(&format!("\"expected_fg_pgrp\":{}", handle.pid())),
+            "acuse del esperado: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        while apply_next(&inner) {}
+        let screen = inner.screen_body(None);
+        assert!(
+            !screen.contains("FGHELPER-GOT"),
+            "nada llegó al programa nuevo: {screen}"
+        );
+        assert!(!screen.contains("ALPROGRAMANUEVO"), "sin eco: {screen}");
+        let (_, _, status_body) = inner.turn_status();
+        assert!(
+            status_body.contains("\"dead_reason\":\"foreground_changed\""),
+            "turno muerto por el cambio: {status_body}"
+        );
+
+        handle.kill(crate::pty::SIGKILL);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
