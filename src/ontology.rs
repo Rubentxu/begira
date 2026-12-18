@@ -280,6 +280,9 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     reg(BasisKind::Rule, "reflex.operation_timeout", "regla Reflex: operación iniciada sin completar correlacionado dentro de la ventana declarada, solo con cobertura presente de la fuente"),
     reg(BasisKind::Rule, "reflex.hidden_error", "regla Reflex: error no surgido seguido, correlacionado y dentro de ventana, de un cierre declarado en éxito"),
     reg(BasisKind::Rule, "reflex.repeated_failure", "regla Reflex: repetición correlacionada de fallos que alcanza el umbral dentro de la ventana declarada"),
+    // decision: decisiones probabilisticas tipadas (BEG-127); el registro es cerrado por proveedor y version, como en BEG-112: un proveedor sin fila no produce candidatos.
+    reg(BasisKind::Rule, "decision.simulated@v1", "regla DecisionProvider: salida probabilistica deducida del proveedor simulado version 1, con distribucion, version, revision, TTL y coste declarados (o calibracion desconocida honestamente declarada); nunca hecho verificado ni permiso de actuacion"),
+    reg(BasisKind::Rule, "decision.local-deterministic@v1", "regla DecisionProvider: salida probabilistica deducida del proveedor local determinista version 1, con distribucion, version, revision, TTL declarados, coste cero y calibracion desconocida; nunca hecho verificado ni permiso de actuacion"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -744,6 +747,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "clipping_engine_check", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — oráculo de equivalencia entre motores solo para tests; no es productor en tiempo de ejecución" },
     AdapterInventory { adapter: "clipping", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — regla pura única de recorte con veredicto tipado propio; no es una observación de adaptador" },
     AdapterInventory { adapter: "correlation", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de hechos BEG-015 (aceptado no es confirmado) con vocabulario propio; adopción diferida, BEG-112 no lo obliga" },
+    AdapterInventory { adapter: "decision", coverage: Coverage::AbsentDeclared, note: "decisión BEG-127: absent_declared — contrato DecisionProvider agnóstico para decisiones probabilísticas tipadas con candidatos deducidos (bases decision.* registradas por proveedor y versión); no emite observaciones de adaptador, emite candidatos propios ya validados contra el registro" },
     AdapterInventory { adapter: "evidence", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ventana de evidencia en memoria con Source tipado propio; infraestructura de hechos, no exportación clasificada" },
     AdapterInventory { adapter: "findings", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — informe y persistencia de hallazgos desde fragmentos cerrados; no emite observaciones de adaptador" },
     AdapterInventory { adapter: "guide", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — máquina local de pasos de la guía; estado de sesión, no observación de un adaptador externo" },
@@ -1030,7 +1034,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 43);
+        assert_eq!(ADAPTER_INVENTORY.len(), 44);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1048,7 +1052,8 @@ mod tests {
                     || row.note.contains("decisión BEG-121")
                     || row.note.contains("decisión BEG-122")
                     || row.note.contains("decisión BEG-124")
-                    || row.note.contains("decisión BEG-126"),
+                    || row.note.contains("decisión BEG-126")
+                    || row.note.contains("decisión BEG-127"),
                 "{row:?}"
             );
             match row.coverage {
