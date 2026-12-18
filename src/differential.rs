@@ -1024,6 +1024,7 @@ mod tests {
             errors_truncated: 0,
             identity_unverifiable: None,
             situation: situation.snapshot(),
+            attention: None,
         };
         let capsule = capsule_build(CapsuleInputs {
             health: &health,
