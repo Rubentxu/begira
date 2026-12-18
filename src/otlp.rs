@@ -64,6 +64,23 @@
 //!   La explicación expone conteos por procedencia y el
 //!   solapamiento OBI∩SDK fusionado; la duración explicada sigue
 //!   siendo la unión medida, sin doble conteo.
+//! - **Recencia, identidad por servicio y ausencia explícita**
+//!   (BEG-073): cada muestra OBI almacenada fecha su llegada al
+//!   endpoint autorizado; el estado distingue última muestra,
+//!   origen verificado y disponibilidad (nunca sondeada: sin
+//!   entrega dentro de la ventana declarada es desconocida, y
+//!   una muestra antigua no acredita presencia). La
+//!   reconciliación OBI∩SDK solo fusiona tramos del **mismo**
+//!   servicio: un segundo servicio en la misma traza se declara
+//!   aparte (`services`, `other_service_span_count`,
+//!   `mixed_services`) y jamás aporta al solapamiento del
+//!   objetivo ni refresca su última muestra; la deduplicación
+//!   del mismo servicio se conserva (unión medida). Si al
+//!   consultar una operación del servicio objetivo la
+//!   disponibilidad es desconocida, la explicación —que sigue
+//!   devolviendo lo ya ingerido— añade a sus motivos de
+//!   parcialidad de BEG-064 el `obi_producer_availability_unknown`
+//!   y el bloque `obi_coverage`, sin inventar vocabulario nuevo.
 //! - **Listado barato e instantáneas** (BEG-064): el listado
 //!   ordinario (`GET /v1/traces`) no construye la explicación
 //!   completa ni examina pares de tramos: usa totales mantenidos
@@ -659,9 +676,14 @@ pub struct StoreCounters {
     pair_examinations: AtomicU64,
 }
 
+/// Reloj del almacén (ms Unix): fecha la llegada de las
+/// muestras OBI y la edad al consultar (BEG-073). El de
+/// producción es el reloj del sistema; los tests inyectan uno
+/// controlable para aging determinista sin esperas reales.
+pub type StoreClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// Almacén de trazas saneadas, en memoria. Agrupa solo por
 /// `traceId` explícito; nunca por tiempo.
-#[derive(Default)]
 pub struct TraceStore {
     traces: HashMap<String, TraceData>,
     /// IDs en orden de primera aparición (para expulsar la traza
@@ -674,6 +696,22 @@ pub struct TraceStore {
     obi_config: ObiConfig,
     obi_counters: ObiCounters,
     counters: Arc<StoreCounters>,
+    clock: StoreClock,
+}
+
+impl Default for TraceStore {
+    fn default() -> Self {
+        Self {
+            traces: HashMap::new(),
+            order: Vec::new(),
+            evicted_traces: 0,
+            dropped_total: DropCounters::default(),
+            obi_config: ObiConfig::default(),
+            obi_counters: ObiCounters::default(),
+            counters: Arc::new(StoreCounters::default()),
+            clock: Arc::new(crate::obi::now_unix_ms),
+        }
+    }
 }
 
 /// Vista del enlace a una operación de BEG-015 ya resuelta por el
@@ -718,15 +756,67 @@ impl TraceStore {
         }
     }
 
-    /// Estado del adaptador OBI (BEG-030): configurado o no,
-    /// productor separado detectado por evidencia de entrega,
+    /// Almacén con ámbito OBI y reloj inyectado (BEG-073):
+    /// producción usa el reloj del sistema; los tests avanzan
+    /// un reloj falso para envejecer la última muestra sin
+    /// esperas reales.
+    pub fn new_with_obi_and_clock(config: ObiConfig, clock: StoreClock) -> Self {
+        Self {
+            obi_config: config,
+            clock,
+            ..Self::default()
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        (self.clock)()
+    }
+
+    /// Estado del adaptador OBI (BEG-030/BEG-073): configurado
+    /// o no, última muestra fechada, origen verificado,
+    /// disponibilidad derivada de la entrega reciente,
     /// contadores de aceptadas y omitidas.
     pub fn obi_status_json(&self) -> String {
-        crate::obi::status_json(&self.obi_config, &self.obi_counters)
+        crate::obi::status_json_at(&self.obi_config, &self.obi_counters, self.now_ms())
     }
 
     fn obi_summary_json(&self) -> String {
-        crate::obi::summary_json(&self.obi_config, &self.obi_counters)
+        crate::obi::summary_json_at(&self.obi_config, &self.obi_counters, self.now_ms())
+    }
+
+    /// Cobertura OBI para una instantánea en el instante
+    /// actual (BEG-073): disponibilidad y última muestra del
+    /// objetivo, para que detalle y listado coincidan.
+    fn obi_coverage_now(
+        &self,
+        spans: &[SanitizedSpan],
+    ) -> (
+        Option<String>,
+        &'static str,
+        bool,
+        Option<u64>,
+        Option<u64>,
+        bool,
+    ) {
+        let now_ms = self.now_ms();
+        let availability =
+            crate::obi::availability_of(&self.obi_config, &self.obi_counters, now_ms);
+        let target = self.obi_config.target_service().map(str::to_string);
+        let has_target_span = match &target {
+            Some(t) => spans.iter().any(|s| s.service.as_deref() == Some(t.as_str())),
+            None => false,
+        };
+        let availability_unknown = self.obi_config.is_configured()
+            && has_target_span
+            && availability != crate::obi::ObiAvailability::RecentlyObserved;
+        (
+            target,
+            availability.as_str(),
+            crate::obi::origin_verified_of(&self.obi_counters),
+            self.obi_counters.last_accepted_unix_ms,
+            crate::obi::last_sample_age_ms(&self.obi_counters, now_ms),
+            availability_unknown,
+        )
     }
 
     pub fn dropped_total(&self) -> DropCounters {
@@ -888,6 +978,9 @@ impl TraceStore {
         report: &mut IngestReport,
         obi_omitted_by_trace: &mut HashMap<String, u64>,
     ) {
+        // Llegada de este tramo al endpoint autorizado
+        // (BEG-073): fecha la última muestra OBI si se almacena.
+        let arrival_ms = self.now_ms();
         let mut counters = DropCounters::default();
         // Campos desconocidos y metadatos fuera de la lista cerrada.
         if let Json::Obj(members) = span {
@@ -1151,10 +1244,13 @@ impl TraceStore {
         trace.spans.push(sanitized);
         report.accepted += 1;
         if provenance == Provenance::Obi {
-            // Evidencia de detección del productor separado
-            // (BEG-030): solo cuenta lo efectivamente almacenado.
+            // Evidencia del productor separado (BEG-030/BEG-073):
+            // solo cuenta lo efectivamente almacenado, y fecha la
+            // última muestra con su llegada al endpoint autorizado.
+            // Las omitidas de otro servicio jamás mueven la fecha.
             report.obi_accepted += 1;
             self.obi_counters.accepted += 1;
+            self.obi_counters.last_accepted_unix_ms = Some(arrival_ms);
         }
         if !report.trace_ids.contains(&trace_id) {
             report.trace_ids.push(trace_id);
@@ -1351,6 +1447,7 @@ fn base_partial_reasons(
     root_count: usize,
     no_spans: bool,
     link_target_missing: bool,
+    obi_availability_unknown: bool,
 ) -> Vec<&'static str> {
     let mut reasons: Vec<&'static str> = hints.to_vec();
     if missing_parent {
@@ -1367,6 +1464,13 @@ fn base_partial_reasons(
     }
     if link_target_missing {
         push_reason(&mut reasons, "link_target_missing");
+    }
+    if obi_availability_unknown {
+        // BEG-073: la operación del servicio objetivo sigue
+        // consultable, pero sin entrega OBI reciente su
+        // disponibilidad es desconocida; se declara con el
+        // mismo mecanismo de motivos, no con un canal aparte.
+        push_reason(&mut reasons, "obi_producer_availability_unknown");
     }
     reasons
 }
@@ -1478,6 +1582,31 @@ pub struct LinkView {
     target_present: bool,
 }
 
+/// Conteo por procedencia de un solo servicio (BEG-073): la
+/// identidad que separa servicios en la misma consulta.
+/// `service: None` = tramos sin `service.name` conservado.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceProvenanceSummary {
+    pub service: Option<String>,
+    pub obi: usize,
+    pub sdk: usize,
+    pub unknown: usize,
+}
+
+impl ServiceProvenanceSummary {
+    fn to_json(&self) -> String {
+        let service = self
+            .service
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string());
+        format!(
+            "{{\"service\":{},\"obi\":{},\"sdk\":{},\"unknown\":{}}}",
+            service, self.obi, self.sdk, self.unknown
+        )
+    }
+}
+
 /// Explicación completa de una traza, lista para serializar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Explanation {
@@ -1514,6 +1643,34 @@ pub struct Explanation {
     /// la omisión es la política de ámbito, no una pérdida del
     /// productor dentro del ámbito permitido.
     pub obi_out_of_scope_omitted: u64,
+    /// Desglose por servicio (BEG-073): un segundo servicio en
+    /// la misma traza no se mezcla en los conteos del objetivo;
+    /// ordenado por servicio (`None` primero).
+    pub services: Vec<ServiceProvenanceSummary>,
+    /// Tramos conservados cuyo servicio no es el objetivo
+    /// declarado (BEG-073); 0 sin declaración OBI. Declarados,
+    /// jamás fusionados en el solapamiento del objetivo.
+    pub other_service_span_count: usize,
+    /// ¿La traza mezcla más de un servicio (BEG-073)?
+    pub mixed_services: bool,
+    /// Disponibilidad del productor OBI al consultar
+    /// (BEG-073): nunca sondeada; sin entrega reciente es
+    /// desconocida aunque la muestra histórica exista.
+    pub obi_availability: &'static str,
+    /// ¿Hubo origen verificado alguna vez (BEG-073)?
+    pub obi_origin_verified: bool,
+    /// Servicio objetivo OBI declarado, si lo hay (BEG-073).
+    pub obi_target_service: Option<String>,
+    /// Llegada de la última muestra OBI en ámbito (BEG-073).
+    pub obi_last_sample_at_unix_ms: Option<u64>,
+    /// Edad de esa muestra al consultar (BEG-073).
+    pub obi_last_sample_age_ms: Option<u64>,
+}
+
+fn opt_u64_json(value: Option<u64>) -> String {
+    value
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string())
 }
 
 impl Explanation {
@@ -1523,6 +1680,26 @@ impl Explanation {
 
     fn longest_json(&self) -> String {
         segment_longest_json(&self.longest)
+    }
+
+    /// Cobertura OBI al consultar (BEG-073): la ausencia del
+    /// productor queda explícita junto a la operación, que
+    /// sigue devolviendo todo lo ya ingerido.
+    fn obi_coverage_json(&self) -> String {
+        let target = self
+            .obi_target_service
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string());
+        format!(
+            "{{\"target_service\":{},\"availability\":{},\"origin_verified\":{},\"last_sample_at_unix_ms\":{},\"last_sample_age_ms\":{},\"freshness_window_ms\":{}}}",
+            target,
+            json_string(self.obi_availability),
+            self.obi_origin_verified,
+            opt_u64_json(self.obi_last_sample_at_unix_ms),
+            opt_u64_json(self.obi_last_sample_age_ms),
+            crate::obi::PRODUCER_FRESHNESS_WINDOW_MS,
+        )
     }
 
     pub fn to_json(&self) -> String {
@@ -1577,8 +1754,14 @@ impl Explanation {
             .as_ref()
             .map(|d| d.to_json())
             .unwrap_or_else(|| "null".to_string());
+        let services = self
+            .services
+            .iter()
+            .map(|s| s.to_json())
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "{{\"trace_id\":{},\"partial\":{},\"partial_reasons\":[{}],\"envelope_ns\":{},\"measured_union_ns\":{},\"gap_total_ns\":{},\"overlap_total_ns\":{},\"longest\":{},\"segments\":[{}],\"spans\":[{}],\"overlaps\":[{}],\"links\":[{}],\"duplicates\":[{}],\"dropped\":{},\"domain_link\":{},\"span_count\":{},\"provenance_counts\":{{\"obi\":{},\"sdk\":{},\"unknown\":{}}},\"cross_provenance_overlap_ns\":{},\"sum_span_durations_ns\":{},\"obi_out_of_scope_omitted\":{}}}",
+            "{{\"trace_id\":{},\"partial\":{},\"partial_reasons\":[{}],\"envelope_ns\":{},\"measured_union_ns\":{},\"gap_total_ns\":{},\"overlap_total_ns\":{},\"longest\":{},\"segments\":[{}],\"spans\":[{}],\"overlaps\":[{}],\"links\":[{}],\"duplicates\":[{}],\"dropped\":{},\"domain_link\":{},\"span_count\":{},\"provenance_counts\":{{\"obi\":{},\"sdk\":{},\"unknown\":{}}},\"cross_provenance_overlap_ns\":{},\"sum_span_durations_ns\":{},\"obi_out_of_scope_omitted\":{},\"services\":[{}],\"other_service_span_count\":{},\"mixed_services\":{},\"obi_coverage\":{}}}",
             json_string(&self.trace_id),
             self.is_partial(),
             reasons,
@@ -1601,6 +1784,10 @@ impl Explanation {
             self.cross_provenance_overlap_ns,
             self.sum_span_durations_ns,
             self.obi_out_of_scope_omitted,
+            services,
+            self.other_service_span_count,
+            self.mixed_services,
+            self.obi_coverage_json(),
         )
     }
 
@@ -1642,6 +1829,16 @@ pub struct TraceSnapshot {
     pub hints: Vec<&'static str>,
     pub domain_link: Option<(InstanceId, OperationId)>,
     pub obi_omitted: u64,
+    /// Cobertura OBI al copiar la instantánea (BEG-073):
+    /// objetivo, disponibilidad derivada en ese instante,
+    /// origen verificado, última muestra con su edad y el
+    /// motivo de disponibilidad desconocida ya resuelto.
+    pub obi_target_service: Option<String>,
+    pub obi_availability: &'static str,
+    pub obi_origin_verified: bool,
+    pub obi_last_sample_at_unix_ms: Option<u64>,
+    pub obi_last_sample_age_ms: Option<u64>,
+    pub obi_availability_unknown: bool,
     /// Presencia del destino de cada enlace, en el orden de
     /// `spans` y de los enlaces de cada tramo.
     pub link_targets_present: Vec<bool>,
@@ -1680,6 +1877,14 @@ impl TraceStore {
                 );
             }
         }
+        let (
+            obi_target_service,
+            obi_availability,
+            obi_origin_verified,
+            obi_last_sample_at_unix_ms,
+            obi_last_sample_age_ms,
+            obi_availability_unknown,
+        ) = self.obi_coverage_now(&trace.spans);
         Some(TraceSnapshot {
             trace_id: trace_id.to_string(),
             spans: trace.spans.clone(),
@@ -1688,6 +1893,12 @@ impl TraceStore {
             hints: trace.hints.clone(),
             domain_link: trace.domain_link.clone(),
             obi_omitted: trace.obi_omitted,
+            obi_target_service,
+            obi_availability,
+            obi_origin_verified,
+            obi_last_sample_at_unix_ms,
+            obi_last_sample_age_ms,
+            obi_availability_unknown,
             link_targets_present,
             counters: Arc::clone(&self.counters),
         })
@@ -1956,6 +2167,7 @@ pub fn explain_snapshot(
             roots,
             spans.is_empty(),
             links.iter().any(|l| !l.target_present),
+            snap.obi_availability_unknown,
         );
         let domain_link: Option<DomainLinkView> = match domain {
             Some(view) => Some(view.clone()),
@@ -1975,16 +2187,20 @@ pub fn explain_snapshot(
             }
         }
 
-        // Reconciliación por procedencia (BEG-030): conteos,
-        // suma ingenua solo como contraste y solapamiento
-        // OBI∩SDK fusionado (unión de intersecciones entre pares
-        // OBI×SDK de cualquier relación ancestro/descendiente).
-        // La duración explicada sigue siendo `measured_union_ns`:
-        // el tiempo común se declara aquí, no se suma dos veces.
+        // Reconciliación por procedencia (BEG-030) e identidad
+        // por servicio (BEG-073): conteos globales, desglose por
+        // servicio y suma ingenua solo como contraste. El
+        // solapamiento OBI∩SDK fusionado —la deduplicación entre
+        // procedencias— solo fusiona pares del mismo servicio:
+        // el SDK de un segundo servicio jamás se descuenta del
+        // OBI del objetivo. La duración explicada sigue siendo
+        // `measured_union_ns`: el tiempo común del mismo servicio
+        // se declara aquí, no se suma dos veces.
         let mut obi_count = 0usize;
         let mut sdk_count = 0usize;
         let mut unknown_count = 0usize;
         let mut sum_span_durations_ns: u64 = 0;
+        let mut services: Vec<ServiceProvenanceSummary> = Vec::new();
         for span in spans {
             match span.provenance {
                 Provenance::Obi => obi_count += 1,
@@ -1992,11 +2208,44 @@ pub fn explain_snapshot(
                 Provenance::Unknown => unknown_count += 1,
             }
             sum_span_durations_ns = sum_span_durations_ns.saturating_add(span.duration_ns());
+            let entry = match services.iter_mut().find(|e| e.service == span.service) {
+                Some(entry) => entry,
+                None => {
+                    services.push(ServiceProvenanceSummary {
+                        service: span.service.clone(),
+                        obi: 0,
+                        sdk: 0,
+                        unknown: 0,
+                    });
+                    services.last_mut().expect("recién insertado")
+                }
+            };
+            match span.provenance {
+                Provenance::Obi => entry.obi += 1,
+                Provenance::Sdk => entry.sdk += 1,
+                Provenance::Unknown => entry.unknown += 1,
+            }
         }
+        services.sort_by(|a, b| {
+            (a.service.is_some(), a.service.as_deref()).cmp(&(b.service.is_some(), b.service.as_deref()))
+        });
+        let mixed_services = services.len() > 1;
+        let other_service_span_count = match &snap.obi_target_service {
+            Some(target) => spans
+                .iter()
+                .filter(|s| s.service.as_deref() != Some(target.as_str()))
+                .count(),
+            None => 0,
+        };
         let mut cross_intervals: Vec<Interval> = Vec::new();
         for obi_span in spans.iter().filter(|s| s.provenance == Provenance::Obi) {
             for sdk_span in spans.iter().filter(|s| s.provenance == Provenance::Sdk) {
                 pairs_examined += 1;
+                if obi_span.service != sdk_span.service {
+                    // Otro servicio: identidad distinta, no se
+                    // mezcla en la deduplicación del objetivo.
+                    continue;
+                }
                 let start = obi_span.start_ns.max(sdk_span.start_ns);
                 let end = obi_span.end_ns.min(sdk_span.end_ns);
                 if end > start {
@@ -2031,6 +2280,14 @@ pub fn explain_snapshot(
             cross_provenance_overlap_ns,
             sum_span_durations_ns,
             obi_out_of_scope_omitted: snap.obi_omitted,
+            services,
+            other_service_span_count,
+            mixed_services,
+            obi_availability: snap.obi_availability,
+            obi_origin_verified: snap.obi_origin_verified,
+            obi_target_service: snap.obi_target_service.clone(),
+            obi_last_sample_at_unix_ms: snap.obi_last_sample_at_unix_ms,
+            obi_last_sample_age_ms: snap.obi_last_sample_age_ms,
         };
         snap.counters
             .pair_examinations
@@ -2176,6 +2433,7 @@ impl TraceStore {
                 trace.root_count,
                 trace.spans.is_empty(),
                 link_target_missing,
+                self.obi_coverage_now(&trace.spans).5,
             ),
             envelope_ns,
             longest: longest_segment_light(&trace.spans),
@@ -2810,6 +3068,226 @@ mod tests {
             "json={json}"
         );
         assert!(json.contains("\"measured_union_ns\":100"), "json={json}");
+    }
+
+    /// Reloj falso compartido (BEG-073): el test avanza el
+    /// instante sin esperas, envejeciendo la última muestra.
+    fn fake_clock(start_ms: u64) -> (Arc<AtomicU64>, StoreClock) {
+        let now = Arc::new(AtomicU64::new(start_ms));
+        let shared = Arc::clone(&now);
+        (now, Arc::new(move || shared.load(Ordering::Relaxed)))
+    }
+
+    #[test]
+    fn stale_sample_availability_unknown_but_operation_consultable() {
+        // BEG-073 (productor desconectado): tras entregar una
+        // muestra en ámbito, al vencer la ventana el estado deja
+        // de declarar presencia, la explicación conserva lo
+        // ingerido y declara la ausencia; una entrega omitida
+        // de otro servicio no refresca la última muestra.
+        let (now, clock) = fake_clock(1_000_000);
+        let mut store = TraceStore::new_with_obi_and_clock(
+            ObiConfig::new(Some("svc-obi".to_string()), Some("stub".to_string())).unwrap(),
+            clock,
+        );
+        let obi = span_json(
+            TRACE_A,
+            "00000000000000a1",
+            None,
+            "obi-server",
+            0,
+            100,
+            &source_extra("obi"),
+        );
+        store
+            .ingest_json(payload(&[obi], "svc-obi").as_bytes())
+            .unwrap();
+        let status = store.obi_status_json();
+        assert!(status.contains("\"producer_detected\":true"), "{status}");
+        assert!(
+            status.contains("\"availability\":\"recently_observed\""),
+            "{status}"
+        );
+        assert!(
+            status.contains("\"last_sample_at_unix_ms\":1000000"),
+            "{status}"
+        );
+
+        // El productor deja de entregar: vence la ventana.
+        now.store(
+            1_000_000 + crate::obi::PRODUCER_FRESHNESS_WINDOW_MS + 5_000,
+            Ordering::Relaxed,
+        );
+        // Un intento de otro servicio (omitido) no refresca.
+        let other = span_json(
+            TRACE_B,
+            "00000000000000b1",
+            None,
+            "other",
+            0,
+            10,
+            &source_extra("obi"),
+        );
+        let report = store
+            .ingest_json(payload(&[other], "svc-other").as_bytes())
+            .unwrap();
+        assert_eq!(report.obi_out_of_scope, 1);
+
+        let status = store.obi_status_json();
+        assert!(
+            status.contains("\"state\":\"producer_historical_availability_unknown\""),
+            "{status}"
+        );
+        assert!(status.contains("\"producer_detected\":false"), "{status}");
+        assert!(status.contains("\"producer_ever_detected\":true"), "{status}");
+        assert!(status.contains("\"origin_verified\":true"), "{status}");
+        assert!(
+            status.contains("\"availability\":\"unknown_stale_sample\""),
+            "{status}"
+        );
+        assert!(
+            status.contains("\"last_sample_at_unix_ms\":1000000"),
+            "{status}"
+        );
+        assert!(
+            status.contains(&format!(
+                "\"last_sample_age_ms\":{}",
+                crate::obi::PRODUCER_FRESHNESS_WINDOW_MS + 5_000
+            )),
+            "{status}"
+        );
+
+        // La operación ya ingerida sigue consultable, con la
+        // ausencia explícita en cobertura y en los motivos.
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.measured_union_ns, 100);
+        assert_eq!(explanation.obi_count, 1);
+        assert_eq!(explanation.obi_availability, "unknown_stale_sample");
+        assert!(explanation.obi_origin_verified);
+        assert_eq!(explanation.obi_last_sample_at_unix_ms, Some(1_000_000));
+        assert!(explanation
+            .partial_reasons
+            .contains(&"obi_producer_availability_unknown"), "{:?}", explanation.partial_reasons);
+        let json = explanation.to_json();
+        assert!(
+            json.contains("\"obi_coverage\":{\"target_service\":\"svc-obi\",\"availability\":\"unknown_stale_sample\""),
+            "json={json}"
+        );
+        // El listado coincide (vocabulario BEG-064 compartido).
+        let list = store.render_list_json(&|_, _| None);
+        assert!(
+            list.contains("obi_producer_availability_unknown"),
+            "list={list}"
+        );
+        assert!(
+            list.contains("\"availability\":\"unknown_stale_sample\""),
+            "list={list}"
+        );
+    }
+
+    #[test]
+    fn target_trace_without_any_sample_declares_unknown_availability() {
+        // BEG-073: servicio objetivo con solo SDK y ninguna
+        // muestra OBI nunca: disponibilidad desconocida
+        // explícita, operación consultable, sin origen fingido.
+        let (_now, clock) = fake_clock(2_000_000);
+        let mut store = TraceStore::new_with_obi_and_clock(
+            ObiConfig::new(Some("svc-obi".to_string()), None).unwrap(),
+            clock,
+        );
+        let sdk = span_json(
+            TRACE_A,
+            "00000000000000a1",
+            None,
+            "sdk-only",
+            0,
+            40,
+            &source_extra("sdk"),
+        );
+        store
+            .ingest_json(payload(&[sdk], "svc-obi").as_bytes())
+            .unwrap();
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.measured_union_ns, 40);
+        assert_eq!(explanation.sdk_count, 1);
+        assert_eq!(explanation.obi_availability, "unknown_no_sample");
+        assert!(!explanation.obi_origin_verified);
+        assert_eq!(explanation.obi_last_sample_at_unix_ms, None);
+        assert!(explanation
+            .partial_reasons
+            .contains(&"obi_producer_availability_unknown"), "{:?}", explanation.partial_reasons);
+    }
+
+    #[test]
+    fn second_service_never_mixed_into_target_reconciliation() {
+        // BEG-073: el SDK de un segundo servicio solapado con el
+        // OBI del objetivo no aporta al solapamiento cruzado; el
+        // SDK del mismo servicio sí conserva la deduplicación.
+        let mut store = obi_store();
+        let obi = span_json(
+            TRACE_A,
+            "00000000000000a1",
+            None,
+            "obi-a",
+            0,
+            100,
+            &source_extra("obi"),
+        );
+        store
+            .ingest_json(payload(&[obi], "svc-obi").as_bytes())
+            .unwrap();
+        let sdk_other = span_json(
+            TRACE_A,
+            "00000000000000a2",
+            None,
+            "sdk-other",
+            10,
+            60,
+            &source_extra("sdk"),
+        );
+        store
+            .ingest_json(payload(&[sdk_other], "svc-other").as_bytes())
+            .unwrap();
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.cross_provenance_overlap_ns, 0);
+        assert_eq!(explanation.obi_count, 1);
+        assert_eq!(explanation.sdk_count, 1);
+        assert_eq!(explanation.other_service_span_count, 1);
+        assert!(explanation.mixed_services);
+        assert_eq!(explanation.services.len(), 2);
+        assert_eq!(explanation.services[0].service.as_deref(), Some("svc-obi"));
+        assert_eq!(explanation.services[0].obi, 1);
+        assert_eq!(explanation.services[0].sdk, 0);
+        assert_eq!(explanation.services[1].service.as_deref(), Some("svc-other"));
+        assert_eq!(explanation.services[1].sdk, 1);
+        let json = explanation.to_json();
+        assert!(
+            json.contains("\"services\":[{\"service\":\"svc-obi\",\"obi\":1,\"sdk\":0,\"unknown\":0},{\"service\":\"svc-other\",\"obi\":0,\"sdk\":1,\"unknown\":0}]"),
+            "json={json}"
+        );
+        assert!(json.contains("\"other_service_span_count\":1"), "json={json}");
+        assert!(json.contains("\"mixed_services\":true"), "json={json}");
+
+        // Mismo servicio: la deduplicación OBI∩SDK se conserva
+        // (unión 100, cruce 50) sin contar dos veces.
+        let sdk_same = span_json(
+            TRACE_A,
+            "00000000000000a3",
+            None,
+            "sdk-same",
+            10,
+            60,
+            &source_extra("sdk"),
+        );
+        store
+            .ingest_json(payload(&[sdk_same], "svc-obi").as_bytes())
+            .unwrap();
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.cross_provenance_overlap_ns, 50);
+        assert_eq!(explanation.measured_union_ns, 100);
+        assert_eq!(explanation.sum_span_durations_ns, 200);
+        assert_eq!(explanation.services[0].sdk, 1);
+        assert_eq!(explanation.other_service_span_count, 1);
     }
 
     #[test]

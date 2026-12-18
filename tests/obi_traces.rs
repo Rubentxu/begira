@@ -17,7 +17,13 @@
 //!   traza creada;
 //! - sin declaración `--obi-service`: nada OBI admitido, límite
 //!   explicado en `GET /v1/obi/status` y resto de la sesión
-//!   intacto (rutas y cargas heredadas sin marcador siguen).
+//!   intacto (rutas y cargas heredadas sin marcador siguen);
+//! - BEG-073: el estado distingue última muestra fechada,
+//!   origen verificado y disponibilidad (reciente solo dentro
+//!   de la ventana declarada; el envejecimiento con productor
+//!   desconectado se prueba en los unitarios con reloj falso),
+//!   y un segundo servicio (SDK) en la misma operación no se
+//!   mezcla en la reconciliación OBI∩SDK del objetivo.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -241,6 +247,27 @@ fn obi_detected_scoped_reconciled_and_other_service_excluded() {
     );
     assert!(body.contains("\"producer_detected\":true"), "body={body}");
     assert!(body.contains("\"accepted_obi_spans\":1"), "body={body}");
+    // BEG-073: muestra fechada, origen verificado y
+    // disponibilidad reciente declaradas por separado.
+    assert!(
+        body.contains("\"availability\":\"recently_observed\""),
+        "body={body}"
+    );
+    assert!(body.contains("\"origin_verified\":true"), "body={body}");
+    assert!(
+        body.contains("\"verified_origin_service\":\"svc-http\""),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"producer_ever_detected\":true"),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"last_sample_at_unix_ms\":")
+            && !body.contains("\"last_sample_at_unix_ms\":null"),
+        "body={body}"
+    );
+    assert!(body.contains("\"freshness_window_ms\":30000"), "body={body}");
 
     // Explicación OBI-only: procedencia distinguible, duración
     // medida completa, sin parcialidad.
@@ -261,6 +288,10 @@ fn obi_detected_scoped_reconciled_and_other_service_excluded() {
         "body={body}"
     );
     assert!(body.contains("\"measured_union_ns\":100"), "body={body}");
+    assert!(
+        body.contains("\"obi_coverage\":{\"target_service\":\"svc-http\",\"availability\":\"recently_observed\",\"origin_verified\":true"),
+        "body={body}"
+    );
 
     // Misma operación con SDK solapado: OBI [0,100] + SDK [10,60]
     // sin relación padre/hijo. Unión 100 (sin doble conteo),
@@ -414,6 +445,48 @@ fn obi_detected_scoped_reconciled_and_other_service_excluded() {
     assert!(
         list.contains("\"state\":\"producer_detected\""),
         "list={list}"
+    );
+
+    // BEG-073: un segundo servicio (SDK de svc-other) solapado
+    // con el OBI de svc-http en la misma operación no se mezcla
+    // en la reconciliación del objetivo: cruce 0, declarado
+    // aparte en el desglose por servicio.
+    let sdk_other = span_json(
+        TRACE_OBI_ONLY,
+        "0000000000000501",
+        None,
+        "sdk-other-svc",
+        10,
+        60,
+        &source_extra("sdk"),
+    );
+    let out = run_producer(
+        &socket,
+        &format!("{}\n", payload(&[sdk_other], "svc-other")),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (status, body) = http(
+        &socket,
+        "GET",
+        &format!("/v1/traces/explain?trace_id={TRACE_OBI_ONLY}"),
+    );
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains("\"cross_provenance_overlap_ns\":0"),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"other_service_span_count\":1"),
+        "body={body}"
+    );
+    assert!(body.contains("\"mixed_services\":true"), "body={body}");
+    assert!(
+        body.contains("\"services\":[{\"service\":\"svc-http\",\"obi\":1,\"sdk\":0,\"unknown\":0},{\"service\":\"svc-other\",\"obi\":0,\"sdk\":1,\"unknown\":0}]"),
+        "body={body}"
     );
 
     let (_, body) = http(&socket, "DELETE", "/revoke");
