@@ -184,3 +184,102 @@ fn linea_erronea_se_comunica_con_su_numero() {
     assert!(stderr.contains("json_invalido"), "stderr: {stderr}");
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
 }
+
+/// BEG-089 (DoD, caso mixto): dos confirmados de tres se leen
+/// como «2 de 3» en la salida de consola, y la espera cero
+/// medida, la ausente y la de 500 ms salen sin confundirse.
+#[test]
+fn dos_confirmados_de_tres_y_esperas_sin_confundir() {
+    let stdin = concat!(
+        "{\"id\":\"m1\",\"intencion\":\"pagar\",\"paso\":\"confirmar-pago\",\"pantalla\":\"caja\",\"espera_observada_ms\":0,\"respuesta\":\"confirmed\",\"operacion\":\"pago-1\",\"ayuda\":null,\"reproduccion\":\"repro-m1\",\"inspeccion\":null}\n",
+        "{\"id\":\"m2\",\"intencion\":\"pagar\",\"paso\":\"confirmar-pago\",\"pantalla\":\"caja\",\"espera_observada_ms\":null,\"respuesta\":\"confirmed\",\"operacion\":\"pago-2\",\"ayuda\":null,\"reproduccion\":\"repro-m2\",\"inspeccion\":null}\n",
+        "{\"id\":\"m3\",\"intencion\":\"pagar\",\"paso\":\"confirmar-pago\",\"pantalla\":\"caja\",\"espera_observada_ms\":500,\"respuesta\":\"rejected\",\"operacion\":null,\"ayuda\":null,\"reproduccion\":\"repro-m3\",\"inspeccion\":null}\n",
+    );
+    let out = evaluate(stdin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).is_empty());
+    assert!(stdout.contains(r#""intentos_total":3"#), "{stdout}");
+    assert!(stdout.contains(r#""intentos_confirmados":2"#), "{stdout}");
+    assert!(
+        stdout.contains("2 de 3 intentos confirmados"),
+        "el recuento se reconstruye desde el texto: {stdout}"
+    );
+    assert!(stdout.contains(r#""esperas_ms":[0,null,500]"#), "{stdout}");
+    assert!(
+        stdout.contains(r#""espera_observada_ms":0"#),
+        "cero medido: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#""espera_observada_ms":null"#),
+        "ausente, no cero: {stdout}"
+    );
+}
+
+/// BEG-089 (DoD): un intento sin tiempo y otro con cero medido
+/// se distinguen en texto y en JSON al comparar la salida de
+/// consola (stdout) de ambos casos.
+#[test]
+fn sin_espera_y_cero_medido_se_distinguen_en_consola() {
+    let sin_tiempo = "{\"id\":\"s1\",\"intencion\":\"guardar\",\"paso\":\"confirmar\",\"pantalla\":\"editor\",\"espera_observada_ms\":null,\"respuesta\":null,\"operacion\":null,\"ayuda\":null,\"reproduccion\":\"repro-s1\",\"inspeccion\":null}\n";
+    let out_sin = evaluate(sin_tiempo);
+    let stdout_sin = String::from_utf8_lossy(&out_sin.stdout);
+    assert_eq!(out_sin.status.code(), Some(0), "{stdout_sin}");
+    assert!(
+        stdout_sin.contains("sin espera medida y sin respuesta"),
+        "{stdout_sin}"
+    );
+    assert!(
+        !stdout_sin.contains("con espera medida"),
+        "ausente jamás como medida: {stdout_sin}"
+    );
+    assert!(
+        stdout_sin.contains(r#""espera_maxima_ms":null"#),
+        "{stdout_sin}"
+    );
+
+    let con_cero = "{\"id\":\"s1\",\"intencion\":\"guardar\",\"paso\":\"confirmar\",\"pantalla\":\"editor\",\"espera_observada_ms\":0,\"respuesta\":null,\"operacion\":null,\"ayuda\":null,\"reproduccion\":\"repro-s1\",\"inspeccion\":null}\n";
+    let out_cero = evaluate(con_cero);
+    let stdout_cero = String::from_utf8_lossy(&out_cero.stdout);
+    assert_eq!(out_cero.status.code(), Some(0), "{stdout_cero}");
+    assert!(
+        stdout_cero.contains("espera medida de 0 ms y sin respuesta"),
+        "{stdout_cero}"
+    );
+    assert!(
+        stdout_cero.contains(r#""espera_maxima_ms":0"#),
+        "{stdout_cero}"
+    );
+    assert_ne!(
+        stdout_sin, stdout_cero,
+        "ausente y cero no producen la misma salida"
+    );
+}
+
+/// BEG-089 (DoD): un error semántico (id repetido) con líneas
+/// vacías intercaladas cita la línea física original en el
+/// registro (stderr) y no evalúa nada (stdout vacío).
+#[test]
+fn error_semantico_con_lineas_vacias_cita_la_linea_fisica() {
+    let buena = "{\"id\":\"x\",\"intencion\":\"pagar\",\"paso\":\"confirmar\",\"pantalla\":\"caja\",\"espera_observada_ms\":10,\"respuesta\":\"confirmed\",\"operacion\":\"op-1\",\"ayuda\":null,\"reproduccion\":\"repro-x\",\"inspeccion\":null}\n";
+    let duplicada = "{\"id\":\"x\",\"intencion\":\"pagar\",\"paso\":\"confirmar\",\"pantalla\":\"caja\",\"espera_observada_ms\":20,\"respuesta\":\"confirmed\",\"operacion\":\"op-2\",\"ayuda\":null,\"reproduccion\":\"repro-x2\",\"inspeccion\":null}\n";
+    // Línea 1 en blanco, buena en la 2, blanco en la 3, duplicada en la 4.
+    let stdin = format!("\n{buena}\n{duplicada}");
+    let out = evaluate(&stdin);
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("línea física 4"),
+        "el duplicado es la línea física 4: {stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).is_empty(),
+        "nada evaluado: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
