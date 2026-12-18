@@ -300,6 +300,8 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     reg(BasisKind::Rule, "voice.asr-double@v1", "doble etiquetado de reconocimiento incremental version 1: parciales crecientes de un guion declarado sobre los frames de habla del VAD, siempre con double:true; nunca hecho verificado ni motor real"),
     reg(BasisKind::Rule, "voice.tts-double@v1", "doble etiquetado de sintesis opcional version 1: estimacion declarada de duracion sin audio, siempre con real:false; nunca motor real"),
     reg(BasisKind::Rule, "voice.tts-espeak@v1", "sintesis real transitoria con espeak-ng local ya presente version 1: WAV bajo TMPDIR medido y borrado tras la llamada, retained:false; sin binario la via real falla cerrado declarado"),
+    // predict: contrato Predictor y baseline EWMA/CUSUM (BEG-134); un modelo del mundo futuro llevara su propia fila por identidad y version tras el mismo contrato.
+    reg(BasisKind::Rule, "predict.ewma-cusum@v1", "regla Predictor: prediccion deducida del baseline EWMA/CUSUM version 1 sobre series de presion/latencia, con horizonte, incertidumbre, revision de entrada y abstencion por deriva declarados; nunca evidencia verificada ni permiso de actuacion"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -780,6 +782,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "otlp", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ingesta OTLP con explicación por operación y vocabulario propio de tramos; adopción diferida" },
     AdapterInventory { adapter: "perception", coverage: Coverage::AbsentDeclared, note: "decisión BEG-132: absent_declared — percepcion especializada bajo demanda tras la via semantica (DOM/AX, AT-SPI, WebMCP primero), con dobles etiquetados OCR/OmniParser/Dexter como DecisionProvider (bases decision.*-double y reglas perception.* registradas), presupuesto GPU/CPU compartido contado y sonda con NOT_RUN declarado sin modelo; no emite observaciones de adaptador, emite candidatos deducidos ya validados contra el registro" },
     AdapterInventory { adapter: "voice", coverage: Coverage::AbsentDeclared, note: "decisión BEG-133: absent_declared — voz local e interrupcion como otra superficie de la guia (VAD por energia en proceso, reconocimiento incremental y sintesis opcional locales), con dobles etiquetados ASR/TTS (bases voice.* registradas), microfono opt-in revocable con borrado, sin retencion de audio por defecto y sonda con NOT_RUN declarado por componente sin motor presente; no emite observaciones de adaptador, emite parciales etiquetados y la intervencion reutilizada de la guia" },
+    AdapterInventory { adapter: "predict", coverage: Coverage::AbsentDeclared, note: "decisión BEG-134: absent_declared — contrato Predictor agnostico con baseline EWMA/CUSUM real (base predict.ewma-cusum@v1 registrada); predicciones deducidas con horizonte, incertidumbre, revision y abstencion por deriva, error medido contra la observacion posterior archivado; no emite observaciones de adaptador" },
     AdapterInventory { adapter: "pipelinek", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de lectura cuyo veredicto nace del RunFinished filtrado por runId; adopción diferida, BEG-112 no lo obliga" },
     AdapterInventory { adapter: "pressure", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — gobernanza de presión de cola sobre almacenes ya acotados con contadores propios; no son observaciones de adaptador" },
     AdapterInventory { adapter: "process", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — observación del proceso hijo y su presión PSI con identidad propia (pid, generación, ámbito, uid, cwd, exe: BEG-120); adopción diferida" },
@@ -1054,7 +1057,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 47);
+        assert_eq!(ADAPTER_INVENTORY.len(), 48);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1076,7 +1079,8 @@ mod tests {
                     || row.note.contains("decisión BEG-127")
                     || row.note.contains("decisión BEG-129")
                     || row.note.contains("decisión BEG-132")
-                    || row.note.contains("decisión BEG-133"),
+                    || row.note.contains("decisión BEG-133")
+                    || row.note.contains("decisión BEG-134"),
                 "{row:?}"
             );
             match row.coverage {
