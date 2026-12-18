@@ -169,3 +169,18 @@ fn entrada_vacia_o_json_invalido_falla_honesta() {
     assert!(!String::from_utf8_lossy(&out.stderr).is_empty());
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
 }
+
+#[test]
+fn linea_erronea_se_comunica_con_su_numero() {
+    // BEG-067 (AC#1): lectura incremental; la línea errónea se
+    // comunica con su número físico (las líneas en blanco cuentan)
+    // y no se evalúa nada.
+    let buena = "{\"id\":\"c1\",\"intencion\":\"pagar\",\"paso\":\"confirmar\",\"pantalla\":\"caja\",\"espera_observada_ms\":10,\"respuesta\":\"confirmed\",\"operacion\":\"op-1\",\"ayuda\":null,\"reproduccion\":\"repro-c1\",\"inspeccion\":null}\n";
+    let stdin = format!("{buena}\nesto-no-es-json\n");
+    let out = evaluate(&stdin);
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("línea 3"), "stderr: {stderr}");
+    assert!(stderr.contains("json_invalido"), "stderr: {stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+}

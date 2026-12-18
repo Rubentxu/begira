@@ -3793,41 +3793,35 @@ fn cmd_clipping(args: &[String]) -> i32 {
 /// hallazgo regla+componente confirmado+variante; sin
 /// puntuación de calidad). Entrada vacía o JSON inválido: error
 /// honesto por stderr, salida 1, sin agrupar en silencio.
+/// Los intentos se leen de forma incremental, línea a línea
+/// (BEG-067): el recorrido completo nunca se carga como texto en
+/// memoria, y la línea errónea se comunica con su número físico.
 /// Salida: 0 evaluado, 1 entrada/dominio inválido, 2 uso.
 fn cmd_repetition(args: &[String]) -> i32 {
-    use std::io::Read as _;
-
     let usage = "uso: begira repetition evaluate  (intentos JSONL por stdin)";
     if args.len() != 1 || args[0] != "evaluate" {
         eprintln!("begira repetition: {usage}");
         return 2;
     }
-    let mut input = String::new();
-    if std::io::stdin().read_to_string(&mut input).is_err() {
-        eprintln!("begira repetition: no se pudo leer stdin");
-        return 1;
-    }
-    let mut attempts: Vec<repetition::AttemptObservation> = Vec::new();
-    for (index, line) in input.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+    let stdin = std::io::stdin();
+    let reader = std::io::BufReader::new(stdin.lock());
+    let attempts = match repetition::read_attempts_streaming(reader, |line| {
+        repetition_attempt_from_line(line).map_err(|reason| reason.to_string())
+    }) {
+        Ok(attempts) => attempts,
+        Err(error) => {
+            eprintln!(
+                "begira repetition: línea {} inválida ({}); nada evaluado",
+                error.line, error.reason
+            );
+            return 1;
         }
-        match repetition_attempt_from_line(line) {
-            Ok(attempt) => attempts.push(attempt),
-            Err(reason) => {
-                eprintln!(
-                    "begira repetition: línea {} inválida ({reason}); nada evaluado",
-                    index + 1
-                );
-                return 1;
-            }
-        }
-    }
+    };
     if attempts.is_empty() {
         eprintln!("begira repetition: sin intentos en stdin; nada que evaluar");
         return 1;
     }
-    match repetition::evaluate_attempts(&attempts, None) {
+    match repetition::evaluate_attempts_owned(attempts, None) {
         Ok(report) => {
             println!("{}", report.to_json());
             0
