@@ -181,6 +181,27 @@ fn guardado_sin_sello_del_productor_es_falta_de_evidencia() {
 }
 
 #[test]
+fn guardado_con_sello_nulo_explicito_tampoco_acredita() {
+    // BEG-090: el montaje conserva el aviso con `producer_revision`
+    // nulo explícito cuando no puede atribuirlo a una edición
+    // (coalescida o sin revisión disponible); aunque el sello
+    // empaquetado coincida con la esperada, no acredita.
+    let sin_sello = format!(
+        r#"{{"kind":"saved","provenance":"autorizada","producer_revision":null,"stamp":{}}}"#,
+        stamp("9")
+    );
+    let out = watch(&input(&sin_sello));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains(r#""confirmed":false"#), "{stdout}");
+    assert!(stdout.contains(r#""reason":"sin_sello""#), "{stdout}");
+    assert!(stdout.contains(r#""saved_receipts":1"#), "{stdout}");
+    assert!(stdout.contains(r#""producer_revision":null"#), "{stdout}");
+    assert!(stdout.contains(r#""pending_revision":"9""#), "{stdout}");
+    assert_zero_counters(&stdout);
+}
+
+#[test]
 fn dos_documentos_no_mezclan_sus_recibos() {
     // El recibo del documento B con la revisión esperada no acredita
     // al A: manda la identidad; solo confirma la 1 del documento A.

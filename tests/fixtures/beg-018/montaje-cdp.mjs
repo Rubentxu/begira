@@ -32,8 +32,26 @@
 //   montaje interrumpe la escritura de la segunda y la pantalla
 //   queda por delante del recibo; el veredicto debe confirmar
 //   solo la primera y declarar la segunda pendiente.
+// - BEG-090 (revisión de origen de cada aviso): la captura de
+//   arriba leía la sesión en vivo dentro del `push`, sin atarla a
+//   la escritura que produjo el aviso — si esa lectura lanzaba,
+//   el aviso se perdía entero; si dos ediciones compartían el
+//   wake-up idle, el aviso único se atribuía a la última; si la
+//   sesión había cambiado, el aviso ajeno se sellaba con el
+//   documento activo y lo validaba—. Ahora la captura conserva
+//   lo leído en el momento del cambio (revisión en vivo de la
+//   sesión instrumentada solo si lo almacenado por esa escritura
+//   es el documento avisado y la sesión no cambió), jamás impide
+//   el aviso natural, y el empaquetado declara incierto (sin
+//   sello) lo no atribuible: salto >1 de revisión del productor
+//   entre avisos = ediciones coalescidas sin aviso propio. Los
+//   casos nuevos ejercen doble edición confirmada, doble
+//   coalescida (el montaje retrasa el wake-up idle, como sabotea
+//   el almacén en el caso interrumpido), aviso sin revisión
+//   disponible (sabotea la lectura) y aviso tras cambiar la
+//   sesión (ajeno), siempre etiquetados en la corrida.
 //
-// Salida: dos transcripciones JSON {expected, receipts} listas
+// Salida: siete transcripciones JSON {expected, receipts} listas
 // para `begira nextdraw watch --file`, más el resumen de
 // contadores por consola. Entorno:
 //   NEXTDRAW_ROOT  raíz de NextDraw servida (defecto: hermana
@@ -196,10 +214,10 @@ async function waitFor(cdp, expression, timeoutMs, label) {
 
 const STAMP_BASE = { instance: "beg018-qa", document: "nextdraw-embed", source: "onChange-embed" };
 
-// Montar (o recargar limpio) e instrumentar. La captura BEG-044
-// envuelve `__events.push` —el `onChange` de la página— y conserva
-// la revisión del productor DENTRO de esa llamada, tras escribir;
-// jamás la que la pantalla muestre al observar después.
+// Montar (o recargar limpio) e instrumentar. La captura BEG-044/
+// BEG-090 envuelve `__events.push` —el `onChange` de la página— y
+// conserva la revisión del productor DENTRO de esa llamada, tras
+// escribir; jamás la que la pantalla muestre al observar después.
 async function mountAndInstrument(cdp, origin) {
     // Esperar la carga del documento NUEVO antes de tocar nada:
     // sin esto, las sondas ven el documento anterior y el gesto
@@ -213,7 +231,7 @@ async function mountAndInstrument(cdp, origin) {
     // prueba está contaminada.
     const instrumented = await cdp.evaluate(`(() => {
         window.__beg018 = { whenIdle: 0, destroy: 0, exportSvg: 0, exportPng: 0 };
-        window.__beg044 = [];
+        window.__beg090 = [];
         const app = window.__app;
         const session = app.session();
         const wrap = (obj, name) => {
@@ -224,14 +242,48 @@ async function mountAndInstrument(cdp, origin) {
                 return "wrapped";
             } catch { return "unwrappable"; }
         };
+        window.__beg090Session = session;
         let capture = "absent";
         try {
             const origPush = window.__events.push.bind(window.__events);
+            // BEG-090: la captura jamás puede impedir el aviso natural.
+            // La revisión del productor solo se acredita si lo leído en
+            // este instante síncrono pertenece a ESTA escritura: misma
+            // sesión instrumentada y lo almacenado por la escritura
+            // igual al documento avisado. Toda duda deja el sello en
+            // null (aviso conservado sin sello), nunca la vigente.
             window.__events.push = (doc) => {
-                window.__beg044.push({
-                    producerRevision: window.__app.session().documentRevision(),
-                    elements: doc?.elements?.length ?? -1,
-                });
+                let liveRevision = null;
+                let sessionChanged = true;
+                try {
+                    sessionChanged = window.__app.session() !== session;
+                } catch { sessionChanged = true; }
+                // Marca de la lectura de ESTA captura: el caso
+                // sinRevision sabotea solo esa llamada (el productor
+                // usa la misma lectura para guardar; fuera de aquí
+                // delega en el prototipo).
+                window.__beg090InCapture = true;
+                try {
+                    const live = session.documentRevision();
+                    if (typeof live === "string" && /^\\d+$/.test(live) && live.length <= 20) liveRevision = live;
+                    else if (typeof live === "number" && Number.isInteger(live) && live >= 0) liveRevision = String(live);
+                } catch { liveRevision = null; }
+                window.__beg090InCapture = false;
+                let linked = false;
+                try {
+                    const stored = window.localStorage.getItem("nextdraw.document.v1");
+                    linked = stored !== null && doc != null
+                        && JSON.stringify(JSON.parse(stored)) === JSON.stringify(doc);
+                } catch { linked = false; }
+                try {
+                    window.__beg090.push({
+                        producerRevision: (!sessionChanged && linked && liveRevision !== null) ? liveRevision : null,
+                        liveRevision,
+                        sessionChanged,
+                        linked,
+                        elements: doc?.elements?.length ?? -1,
+                    });
+                } catch { /* sin captura, pero el aviso sigue su curso */ }
                 return origPush(doc);
             };
             capture = "wrapped";
@@ -276,11 +328,16 @@ async function sabotageStorage(cdp) {
 // Dibujar como una persona: un clic en el lienzo le da el foco
 // (la tecla de herramienta se escucha con el lienzo enfocado),
 // tecla R (rectángulo) y arrastre.
-async function drawRectangle(cdp, canvasRect, from, to) {
+async function drawRectangle(cdp, canvasRect, from, to, options = {}) {
     await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...from, button: "left", clickCount: 1 });
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...from, button: "left", clickCount: 1 });
     await sleep(300);
-    await cdp.evaluate(`window.__app.session().documentRevision()`);
+    // Sonda de foco salvo en los casos BEG-090 con la lectura de
+    // revisión saboteada o la sesión sustituida, donde leerla
+    // lanzaría o mentiría; el gesto no la necesita.
+    if (options.probeRevision !== false) {
+        await cdp.evaluate(`window.__app.session().documentRevision()`);
+    }
     await cdp.send("Input.dispatchKeyEvent", {
         type: "keyDown", key: "r", code: "KeyR", windowsVirtualKeyCode: 82, text: "r",
     });
@@ -309,19 +366,59 @@ async function drawRectangle(cdp, canvasRect, from, to) {
 }
 
 async function readCaptures(cdp) {
-    return JSON.parse(await cdp.evaluate(`JSON.stringify(window.__beg044 ?? [])`));
+    return JSON.parse(await cdp.evaluate(`JSON.stringify(window.__beg090 ?? [])`));
 }
+
+async function waitCaptures(cdp, count, timeoutMs) {
+    const started = Date.now();
+    let captures = [];
+    while (Date.now() - started < timeoutMs) {
+        captures = await readCaptures(cdp);
+        if (captures.length >= count) break;
+        await sleep(200);
+    }
+    return captures;
+}
+
+// Revisión de pantalla de la sesión instrumentada (para el sello
+// esperado, nunca para acreditar un aviso: eso solo sale de la
+// captura del momento del cambio).
+async function readScreenRevision(cdp) {
+    return cdp.evaluate(`(() => { try { return window.__beg090Session.documentRevision(); } catch { return null; } })()`);
+}
+
+const FOREIGN_DOCUMENT = "documento-no-instrumentado";
+const DIGITS = /^\d+$/;
 
 // Recibos desde las capturas del productor: la revisión del sello
 // y `producer_revision` son la capturada al confirmarse, nunca la
-// de pantalla al empaquetar.
-function receiptsFromCaptures(captures, zoom) {
-    return captures.map((c) => ({
-        kind: "saved",
-        provenance: "autorizada",
-        producer_revision: c.producerRevision,
-        stamp: { ...STAMP_BASE, revision: c.producerRevision, view: zoom },
-    }));
+// de pantalla al empaquetar. BEG-090: lo no atribuible queda sin
+// sello (`producer_revision: null`), jamás inventado — captura
+// sin enlace a la escritura, sesión cambiada (documento ajeno,
+// separado del activo) o salto >1 desde la última revisión del
+// productor aceptada (baseline: la del montaje al instrumentar;
+// ediciones coalescidas sin aviso propio = origen incierto).
+function receiptsFromCaptures(captures, zoom, baselineRevision) {
+    let prev = typeof baselineRevision === "string" && DIGITS.test(baselineRevision) ? baselineRevision : null;
+    return captures.map((c) => {
+        let producer = typeof c.producerRevision === "string" && DIGITS.test(c.producerRevision) ? c.producerRevision : null;
+        if (producer !== null && prev !== null && Number(producer) - Number(prev) > 1) {
+            producer = null;
+        } else if (producer !== null && (prev === null || Number(producer) > Number(prev))) {
+            prev = producer;
+        }
+        return {
+            kind: "saved",
+            provenance: "autorizada",
+            producer_revision: producer,
+            stamp: {
+                ...STAMP_BASE,
+                document: c.sessionChanged ? FOREIGN_DOCUMENT : STAMP_BASE.document,
+                revision: producer ?? (typeof c.liveRevision === "string" ? c.liveRevision : undefined),
+                view: zoom,
+            },
+        };
+    });
 }
 
 // Un caso: montar (o recargar limpio), instrumentar, dibujar un
@@ -361,7 +458,7 @@ async function runCase(cdp, origin, { sabotage, waitMs }) {
         if (revAfter !== null && captures.length > 0) break;
         await sleep(200);
     }
-    const receipts = receiptsFromCaptures(captures, mounted.zoom);
+    const receipts = receiptsFromCaptures(captures, mounted.zoom, mounted.revision);
     const counters = JSON.parse(await cdp.evaluate(`JSON.stringify(window.__beg018)`));
     const stored = await cdp.evaluate(
         `(() => { try { return window.localStorage.getItem("nextdraw.document.v1") !== null; } catch { return false; } })()`,
@@ -430,7 +527,7 @@ async function runSecondInterrupted(cdp, origin, waitMs) {
     );
     return {
         expected: { ...STAMP_BASE, revision: screenRevision, view: mounted.zoom },
-        receipts: receiptsFromCaptures(captures, mounted.zoom),
+        receipts: receiptsFromCaptures(captures, mounted.zoom, mounted.revision),
         counters,
         wrapped: {
             whenIdle: mounted.whenIdle,
@@ -449,6 +546,165 @@ async function runSecondInterrupted(cdp, origin, waitMs) {
         storedPresent: stored,
         waitedMs: Date.now() - started,
     };
+}
+
+async function caseTail(cdp, mounted, captures, screenRevision, extra = {}) {
+    const counters = JSON.parse(await cdp.evaluate(`JSON.stringify(window.__beg018)`));
+    const stored = await cdp.evaluate(
+        `(() => { try { return window.localStorage.getItem("nextdraw.document.v1") !== null; } catch { return false; } })()`,
+    );
+    const pageEvents = await cdp.evaluate(`window.__events.length`);
+    return {
+        expected: { ...STAMP_BASE, revision: screenRevision ?? mounted.revision, view: mounted.zoom },
+        receipts: receiptsFromCaptures(captures, mounted.zoom, mounted.revision),
+        counters,
+        wrapped: {
+            whenIdle: mounted.whenIdle,
+            destroy: mounted.destroy,
+            exportSvg: mounted.exportSvg,
+            exportPng: mounted.exportPng,
+            capture: mounted.capture,
+        },
+        revisionBefore: mounted.revision,
+        revisionAfter: screenRevision,
+        producerRevisions: captures.map((c) => c.producerRevision),
+        captures,
+        eventsSeen: captures.length,
+        pageEvents,
+        storedPresent: stored,
+        ...extra,
+    };
+}
+
+// BEG-090, doble edición confirmada: dos ediciones con su aviso
+// cada una. El primer aviso atribuye a la primera edición y el
+// segundo a la de pantalla; ninguno se acredita con la revisión
+// vigente al recogerlos tarde.
+async function runDoubleConfirmed(cdp, origin, waitMs) {
+    const mounted = await mountAndInstrument(cdp, origin);
+    const { x, y } = mounted.canvasRect;
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 200, y: y + 200 }, { x: x + 380, y: y + 320 });
+    await waitCaptures(cdp, 1, 15_000);
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 420, y: y + 420 }, { x: x + 560, y: y + 540 });
+    const started = Date.now();
+    let captures = [];
+    while (Date.now() - started < waitMs) {
+        captures = await readCaptures(cdp);
+        if (captures.length >= 2) break;
+        await sleep(200);
+    }
+    const screenRevision = await readScreenRevision(cdp);
+    return caseTail(cdp, mounted, captures, screenRevision, { waitedMs: Date.now() - started });
+}
+
+// Retrasar el wake-up idle (instrumentación del montaje, como el
+// sabotaje del almacén): dos ediciones comparten una sola escritura
+// y un solo aviso. Ese aviso no puede atribuirse edición a edición:
+// queda sin sello (incierto), nunca acreditado a la última.
+async function delayIdleWakeup(cdp, delayMs) {
+    await cdp.evaluate(`(() => {
+        window.requestIdleCallback = (cb) => setTimeout(() => cb({ didTimeout: true, timeRemaining: () => 0 }), ${delayMs});
+        return true;
+    })()`);
+}
+
+async function runDoubleCoalesced(cdp, origin, waitMs) {
+    const mounted = await mountAndInstrument(cdp, origin);
+    await delayIdleWakeup(cdp, 6_000);
+    const { x, y } = mounted.canvasRect;
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 200, y: y + 200 }, { x: x + 380, y: y + 320 });
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 420, y: y + 420 }, { x: x + 560, y: y + 540 });
+    const started = Date.now();
+    let captures = [];
+    let screenRevision = null;
+    while (Date.now() - started < waitMs) {
+        captures = await readCaptures(cdp);
+        screenRevision = await readScreenRevision(cdp);
+        if (captures.length > 0 && screenRevision !== null && DIGITS.test(screenRevision) && DIGITS.test(mounted.revision)
+            && Number(screenRevision) > Number(mounted.revision)) break;
+        await sleep(200);
+    }
+    return caseTail(cdp, mounted, captures, screenRevision, { waitedMs: Date.now() - started });
+}
+
+// Sabotear la lectura de la revisión del productor SOLO en la
+// llamada de la captura (el productor usa la misma lectura para
+// decidir el guardado; sabotearla entera rompería la escritura,
+// no la captura): el aviso natural debe conservarse igualmente,
+// sin sello. La revisión de pantalla para el sello esperado se
+// lee por el prototipo (solo para el esperado; el recibo jamás
+// se deriva de ahí).
+async function sabotageRevisionRead(cdp) {
+    return cdp.evaluate(`(() => {
+        try {
+            const s = window.__beg090Session;
+            const proto = Object.getPrototypeOf(s);
+            s.documentRevision = function (...args) {
+                if (window.__beg090InCapture) {
+                    throw new Error("montaje BEG-090: revisión del productor no disponible");
+                }
+                return proto.documentRevision.apply(s, args);
+            };
+            return s.documentRevision !== proto.documentRevision;
+        } catch { return false; }
+    })()`);
+}
+
+async function bypassScreenRevision(cdp) {
+    return cdp.evaluate(`(() => {
+        try {
+            const s = window.__beg090Session;
+            return Object.getPrototypeOf(s).documentRevision.call(s);
+        } catch { return null; }
+    })()`);
+}
+
+async function runNoRevision(cdp, origin, waitMs) {
+    const mounted = await mountAndInstrument(cdp, origin);
+    const armed = await sabotageRevisionRead(cdp);
+    const { x, y } = mounted.canvasRect;
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 200, y: y + 200 }, { x: x + 380, y: y + 320 }, { probeRevision: false });
+    const started = Date.now();
+    let captures = [];
+    while (Date.now() - started < waitMs) {
+        captures = await readCaptures(cdp);
+        if (captures.length > 0) break;
+        await sleep(200);
+    }
+    const screenRevision = await bypassScreenRevision(cdp);
+    return caseTail(cdp, mounted, captures, screenRevision, { waitedMs: Date.now() - started, revisionSabotageArmed: armed });
+}
+
+// Aviso ajeno tras el primero: el montaje sustituye la identidad de
+// sesión que ve la captura (la página real de un solo documento no
+// produce avisos de otro documento por sí sola). El segundo aviso
+// llega con la pantalla ya en la revisión esperada pero de otra
+// sesión: separado, sin sello del activo, y no lo valida.
+async function swapSessionIdentity(cdp) {
+    return cdp.evaluate(`(() => {
+        try {
+            window.__app.session = () => ({ documentRevision: () => "2" });
+            return window.__app.session() !== window.__beg090Session;
+        } catch { return false; }
+    })()`);
+}
+
+async function runForeignAfterFirst(cdp, origin, waitMs) {
+    const mounted = await mountAndInstrument(cdp, origin);
+    const { x, y } = mounted.canvasRect;
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 200, y: y + 200 }, { x: x + 380, y: y + 320 });
+    await waitCaptures(cdp, 1, 15_000);
+    const swapped = await swapSessionIdentity(cdp);
+    await drawRectangle(cdp, mounted.canvasRect, { x: x + 420, y: y + 420 }, { x: x + 560, y: y + 540 }, { probeRevision: false });
+    const started = Date.now();
+    let captures = [];
+    while (Date.now() - started < waitMs) {
+        captures = await readCaptures(cdp);
+        if (captures.length >= 2) break;
+        await sleep(200);
+    }
+    const screenRevision = await readScreenRevision(cdp);
+    return caseTail(cdp, mounted, captures, screenRevision, { waitedMs: Date.now() - started, sessionSwapped: swapped });
 }
 
 async function main() {
@@ -494,26 +750,54 @@ async function main() {
         // segunda. Pantalla por delante del recibo del productor.
         await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => undefined);
         cases.segundaInterrumpida = await runSecondInterrupted(cdp, origin, 6_000);
+        // BEG-090: doble edición confirmada (el primer aviso atribuye
+        // a la primera edición), doble coalescida en un solo aviso
+        // (incierto, sin sello), aviso con la lectura de revisión
+        // saboteada (conservado sin sello) y aviso ajeno tras el
+        // primero (separado, no valida la vista activa).
+        await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => undefined);
+        cases.dobleConfirmada = await runDoubleConfirmed(cdp, origin, 15_000);
+        await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => undefined);
+        cases.dobleCoalescida = await runDoubleCoalesced(cdp, origin, 20_000);
+        await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => undefined);
+        cases.sinRevision = await runNoRevision(cdp, origin, 15_000);
+        await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => undefined);
+        cases.ajenoTrasPrimero = await runForeignAfterFirst(cdp, origin, 15_000);
         cdp.close();
         for (const [name, result] of Object.entries(cases)) {
             const transcript = { expected: result.expected, receipts: result.receipts };
             writeFileSync(join(outDir, `${name}.json`), `${JSON.stringify(transcript, null, 2)}\n`);
             console.log(`CASO ${name}: ${JSON.stringify(result)}`);
         }
-        console.log(`TRANSCRIPCIONES en ${outDir}/normal.json, ${outDir}/interrumpido.json y ${outDir}/segundaInterrumpida.json`);
+        console.log(`TRANSCRIPCIONES en ${outDir}/normal.json, ${outDir}/interrumpido.json, ${outDir}/segundaInterrumpida.json, ${outDir}/dobleConfirmada.json, ${outDir}/dobleCoalescida.json, ${outDir}/sinRevision.json y ${outDir}/ajenoTrasPrimero.json`);
         const n = cases.normal;
         const i = cases.interrumpido;
         const s = cases.segundaInterrumpida;
+        const dc = cases.dobleConfirmada;
+        const dl = cases.dobleCoalescida;
+        const sr = cases.sinRevision;
+        const aj = cases.ajenoTrasPrimero;
+        const prod = (r) => r.receipts.map((x) => x.producer_revision);
         const ok =
             n.revisionAfter !== null && n.receipts.length > 0 &&
             n.producerRevisions[0] === n.expected.revision &&
             i.revisionAfter !== null && i.receipts.length === 0 &&
             s.receipts.length === 1 && s.producerRevisions.length === 1 &&
             Number(s.expected.revision) > Number(s.producerRevisions[0]) &&
-            Object.values(n.counters).every((v) => v === 0) &&
-            Object.values(i.counters).every((v) => v === 0) &&
-            Object.values(s.counters).every((v) => v === 0);
-        console.log(`MONTAJE ${ok ? "OBSERVADO" : "NO-CONCLUYENTE"} (normal con recibo, interrumpido sin recibo, segunda interrumpida: productor por detrás de pantalla, contadores a cero)`);
+            dc.receipts.length === 2 && prod(dc)[0] !== null && Number(prod(dc)[0]) === Number(dc.revisionBefore) + 1 &&
+            prod(dc)[1] === dc.expected.revision && Number(dc.expected.revision) === Number(dc.revisionBefore) + 2 &&
+            dl.receipts.length === 1 && dl.captures.length === 1 && prod(dl)[0] === null &&
+            dl.captures[0].liveRevision === dl.expected.revision &&
+            Number(dl.expected.revision) === Number(dl.revisionBefore) + 2 &&
+            sr.revisionSabotageArmed === true && sr.receipts.length === 1 && prod(sr)[0] === null &&
+            sr.captures[0].liveRevision === null && sr.pageEvents === 1 &&
+            aj.sessionSwapped === true && aj.receipts.length === 2 &&
+            Number(prod(aj)[0]) === Number(aj.revisionBefore) + 1 && prod(aj)[1] === null &&
+            aj.receipts[1].stamp.document === FOREIGN_DOCUMENT &&
+            aj.receipts[0].stamp.document === STAMP_BASE.document &&
+            Number(aj.expected.revision) === Number(aj.revisionBefore) + 2 &&
+            Object.values(cases).every((c) => Object.values(c.counters).every((v) => v === 0));
+        console.log(`MONTAJE ${ok ? "OBSERVADO" : "NO-CONCLUYENTE"} (normal con recibo, interrumpido sin recibo, segunda interrumpida: productor por detrás de pantalla; doble confirmada: la primera atribuye a su edición; doble coalescida y sin revisión: sin sello conservado; ajeno tras primero: separado sin validar la activa; contadores a cero)`);
         cleanup();
         process.exit(ok ? 0 : 3);
     } catch (error) {
