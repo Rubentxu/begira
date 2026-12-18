@@ -173,8 +173,10 @@ fn print_help() {
          \x20   instrucción de descubrimiento local y espera su resultado.\n\
          \x20   El primer plano sale con el código del comando (128+señal si muere por señal).\n\
          \x20   Retención del resultado tras terminar: --retain-secs (defecto {DEFAULT_RETAIN_SECS}).\n\
-         \x20   --pty ejecuta el comando en una PTY observada (sin entrada) con vista\n\
+         \x20   --pty ejecuta el comando en una PTY observada con vista\n\
          \x20   en /screen; tamaño: --cols/--rows, la terminal propia o 80x24.\n\
+         \x20   Con terminal propia, teclear en ella escribe en la sesión\n\
+         \x20   (BEG-055): la entrada local no se comunica a los observadores.\n\
          \x20   --end-pattern/--prompt-pattern TEXTO (literales) y --silence-ms N\n\
          \x20   (defecto 5000) configuran los indicios de fin de comando (BEG-003).\n\
          \n\
@@ -1739,10 +1741,23 @@ fn cmd_run(args: &[String]) -> i32 {
     if let Some(dir) = &parsed.findings_dir {
         supervisor.arg("--findings-dir").arg(dir);
     }
+    // BEG-055: tecleo humano local. Solo con PTY y stdin de terminal
+    // el supervisor hereda esta terminal como su stdin: su hilo
+    // designado leerá las teclas de la persona y las escribirá en la
+    // PTY de la sesión elegida, sin comunicarlas a los observadores.
+    // Sin PTY o sin terminal se mantiene el stdin nulo histórico.
+    let human_writes = pty_size.is_some() && pty::is_terminal(0);
+    if human_writes {
+        supervisor.env("BEGIRA_FRONTEND_OWNS_TERMINAL", "1");
+    }
     supervisor
         .arg("--")
         .args(&parsed.cmd)
-        .stdin(Stdio::null())
+        .stdin(if human_writes {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     detach(&mut supervisor);
@@ -1790,16 +1805,38 @@ fn cmd_run(args: &[String]) -> i32 {
         }
     }
 
+    // BEG-055: la terminal propia pasa a modo inmediato mientras se
+    // espera, para que el tecleo de la persona llegue tecla a tecla
+    // al hilo designado del supervisor (que heredó este stdin) sin
+    // eco local: lo que se teclea no se comparte con los
+    // observadores. La guarda restaura la terminal al salir esta
+    // función, antes de devolver el código. Ctrl-C en modo inmediato
+    // viaja como byte a la sesión (interrumpe a su programa en
+    // primer plano); para soltar este frontal sin detener la sesión
+    // se puede cerrar la terminal o revocar desde otra.
+    let _raw_terminal = if human_writes {
+        pty::RawTerminal::new(0)
+    } else {
+        None
+    };
+
     // Única instrucción de descubrimiento local (una línea por stderr).
     let screen_hint = if pty_size.is_some() {
+        let typing_hint = if human_writes {
+            " · teclea aquí: tu teclado escribe en la sesión y tu entrada \
+             no se comunica a los observadores"
+        } else {
+            ""
+        };
         format!(
             " · pantalla: curl --unix-socket {} http://localhost/screen \
              · avisos de fin de comando: curl --unix-socket {} \
              http://localhost/events · guía local de un paso: \
-             begira guide --socket {} --start --expected-dir DIRECTORIO",
+             begira guide --socket {} --start --expected-dir DIRECTORIO{}",
             socket.display(),
             socket.display(),
-            socket.display()
+            socket.display(),
+            typing_hint
         )
     } else {
         String::new()
@@ -1913,6 +1950,20 @@ fn cmd_serve(args: &[String]) -> i32 {
         .findings_dir
         .clone()
         .unwrap_or_else(default_findings_dir);
+    // BEG-055: un `serve` directo en la terminal de la persona pone
+    // él mismo la terminal en modo inmediato para su hilo de tecleo
+    // designado. Cuando nos lanzó `begira run`, el frontal ya lo
+    // hizo y es quien restaura al salir (marca
+    // `BEGIRA_FRONTEND_OWNS_TERMINAL`): guardarlo dos veces dejaría
+    // la terminal en crudo al salir el supervisor.
+    let _raw_terminal = if pty_size.is_some()
+        && pty::is_terminal(0)
+        && std::env::var_os("BEGIRA_FRONTEND_OWNS_TERMINAL").is_none()
+    {
+        pty::RawTerminal::new(0)
+    } else {
+        None
+    };
     match serve::run(
         &socket,
         Duration::from_secs(parsed.retain_secs),
@@ -4185,5 +4236,145 @@ mod tests {
         // La instrucción de descubrimiento usa curl --unix-socket; la
         // ayuda debe documentar el mismo mecanismo.
         assert!(DEFAULT_RETAIN_SECS > 0);
+    }
+
+    /// Petición HTTP cruda al socket de una sesión (observador).
+    fn socket_request(socket: &std::path::Path, request: &str) -> String {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        let mut stream = UnixStream::connect(socket).expect("conectar al socket");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        raw
+    }
+
+    #[test]
+    fn tecleo_en_run_pty_con_dos_escritores_y_sin_eco_a_observadores() {
+        // BEG-055 DoD extremo a extremo: el binario corre dentro de
+        // una PTY desechable externa (la terminal de la persona);
+        // teclear ahí llega a la sesión elegida, un cliente de
+        // lectura que intenta escribir por el socket es rechazado
+        // sin entregar nada, y ni /screen ni /evidence (la vista del
+        // observador) contienen lo tecleado.
+        use std::io::Write as _;
+        let exe = match option_env!("CARGO_BIN_EXE_begira") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let deps = std::env::current_exe().unwrap();
+                deps.parent()
+                    .and_then(|d| d.parent())
+                    .map(|d| d.join("begira"))
+                    .expect("ejecutable begira junto a los tests")
+            }
+        };
+        assert!(exe.exists(), "falta el binario bajo prueba: {}", exe.display());
+        let socket = std::env::temp_dir().join(format!(
+            "begira-beg055-run-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&socket);
+        let output: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_output = std::sync::Arc::clone(&output);
+        let script = "printf 'LISTO\\n'; IFS= read -r linea; \
+                      printf 'len=%s\\n' \"${#linea}\"; printf 'FIN\\n'";
+        let handle = crate::pty::spawn(
+            &[
+                exe.to_string_lossy().into_owned(),
+                "run".to_string(),
+                "--socket".to_string(),
+                socket.to_string_lossy().into_owned(),
+                "--retain-secs".to_string(),
+                "30".to_string(),
+                "--pty".to_string(),
+                "--cols".to_string(),
+                "80".to_string(),
+                "--rows".to_string(),
+                "24".to_string(),
+                "--".to_string(),
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                script.to_string(),
+            ],
+            80,
+            24,
+            move |bytes| sink_output.lock().unwrap().extend_from_slice(bytes),
+        )
+        .expect("PTY externa desechable");
+        let wait_text = |needle: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+                if text.contains(needle) {
+                    return text;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timeout esperando {needle:?}; salida: {text:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        wait_text("LISTO");
+        // El supervisor crea el socket antes de que `run` espere.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(std::time::Instant::now() < deadline, "el socket no apareció");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        // Segundo escritor: un cliente de lectura intenta un efecto
+        // delegado sin arriendo válido por el socket. Rechazado y
+        // sin entregar (la única línea que el hijo recibirá es la
+        // humana, con su longitud exacta).
+        let rejected = socket_request(
+            &socket,
+            "POST /turn/effect?token=deadbeefdeadbeef&generation=1&destination=x&action=enviar&rev=0&seq=1&data=LECTOR HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(!rejected.contains("\"effect\":\"written\""), "lector escribe: {rejected}");
+
+        // La persona teclea en su terminal: el máster externo es su
+        // teclado y el frontal en modo inmediato lo entrega al
+        // supervisor, que escribe en la PTY de la sesión.
+        handle.write_input(b"SECRETOHUMANO\n").unwrap();
+        wait_text("len=13");
+        wait_text("FIN");
+
+        // El frontal sale con el código del hijo (éxito) y restaura
+        // la terminal; el supervisor retiene el resultado.
+        assert_eq!(handle.wait(), crate::protocol::Outcome::Success);
+
+        // Observadores: ni la pantalla ni la evidencia contienen la
+        // entrada; la pantalla sí muestra el efecto del programa.
+        let screen = socket_request(
+            &socket,
+            "GET /screen HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(screen.contains("len=13"), "efecto visible: {screen}");
+        assert!(!screen.contains("SECRETOHUMANO"), "eco a observadores: {screen}");
+        assert!(!screen.contains("LECTOR"), "escritura del lector: {screen}");
+        let evidence = socket_request(
+            &socket,
+            "GET /evidence HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(!evidence.contains("SECRETOHUMANO"), "fuga a evidencia: {evidence}");
+        assert!(!evidence.contains("LECTOR"), "fuga del lector: {evidence}");
+
+        // Limpieza: revocar sin esperas activas deja salir al
+        // supervisor, que des-enlaza el socket.
+        let _ = socket_request(
+            &socket,
+            "DELETE /revoke HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while socket.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "el supervisor no salió tras revocar"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::io::stderr().flush();
     }
 }

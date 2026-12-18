@@ -6,12 +6,16 @@
 //! stdout, replay interno y modelo de pantalla).
 //!
 //! Entradas privadas: la esclava nace con ECHO y ECHONL desactivados,
-//! así el eco de la disciplina de línea nunca entra en la salida. El
-//! único camino para escribir hacia la PTY es el turno revocable de
-//! BEG-022 (`turn.rs`, servido por `serve`): ningún otro cliente ni
-//! ruta escribe en el máster, y lo tecleado sigue sin formar parte de
-//! la vista ni del replay. (`write_input` es `pub(crate)` y solo lo
-//! llaman ese camino y las pruebas del adaptador.) Si un programa
+//! así el eco de la disciplina de línea nunca entra en la salida. Hay
+//! dos caminos acotados para escribir hacia la PTY y ninguno más:
+//! el turno revocable de BEG-022 (`turn.rs`, servido por `serve`) y
+//! el tecleo humano local designado de BEG-055 (el stdin propio del
+//! proceso `serve` cuando es una terminal: lo lee el supervisor, no
+//! cliente alguno, y cada intervención revoca cualquier arriendo
+//! delegado pendiente antes de escribir). Ninguna ruta de lectura
+//! escribe en el máster, y lo tecleado sigue sin formar parte de la
+//! vista ni del replay. (`write_input` es `pub(crate)` y solo lo
+//! llaman esos caminos y las pruebas del adaptador.) Si un programa
 //! hijo reactivara ECHO, el eco sería indistinguible de su salida
 //! (límite documentado; las aplicaciones que piden secretos
 //! desactivan el eco ellas mismas).
@@ -112,6 +116,52 @@ pub fn is_terminal(fd: i32) -> bool {
 /// Desactiva ECHO/ECHONL en la esclava vía TCGETS/TCSETS sobre el
 /// buffer del kernel (c_lflag está en el offset 12, layout estable).
 /// Mejor esfuerzo: si falla, la esclava queda con sus valores.
+/// Terminal local en modo inmediato (BEG-055): comportamiento de
+/// `cfmakeraw` recortado (sin ICANON/ECHO/ECHONL/ISIG/IEXTEN en
+/// `c_lflag` ni IXON/ICRNL en `c_iflag`, `VMIN=1`/`VTIME=0`), para que
+/// el tecleo de la persona llegue tecla a tecla al lector designado
+/// sin eco local ni señales del terminal exterior: Ctrl-C viaja como
+/// byte a la esclava, cuya disciplina (ISIG propia) interrumpe al
+/// programa de la sesión, no a Begira. Los offsets son los del
+/// `struct termios` del ioctl `TCGETS` (layout estable, como en
+/// [`clear_echo`]). Al soltar la guarda se restaura lo guardado;
+/// quien la crea es el proceso que espera en primer plano (`run` o
+/// un `serve` directo), nunca el supervisor desacoplado, para que la
+/// restauración no dependa de cuándo salga aquel.
+pub struct RawTerminal {
+    fd: i32,
+    saved: [u8; 60],
+}
+
+impl RawTerminal {
+    /// Pone el `fd` en modo inmediato y guarda su estado previo.
+    /// `None` si el fd no es una terminal o el ioctl falla.
+    pub fn new(fd: i32) -> Option<RawTerminal> {
+        let mut saved = [0u8; 60];
+        ioctl_ptr(fd, TCGETS, saved.as_mut_ptr() as *mut _).ok()?;
+        let mut raw = saved;
+        // c_iflag (offset 0): sin IXON ni ICRNL.
+        let mut iflag = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        iflag &= !(0x400 | 0x100); // IXON | ICRNL
+        raw[0..4].copy_from_slice(&iflag.to_ne_bytes());
+        // c_lflag (offset 12): sin ISIG/ICANON/ECHO/ECHONL/IEXTEN.
+        let mut lflag = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        lflag &= !(0x1 | 0x2 | 0x8 | 0x40 | 0x8000);
+        raw[12..16].copy_from_slice(&lflag.to_ne_bytes());
+        // c_cc arranca en el offset 17: VTIME=5, VMIN=6.
+        raw[17 + 5] = 0;
+        raw[17 + 6] = 1;
+        ioctl_ptr(fd, TCSETS, raw.as_mut_ptr() as *mut _).ok()?;
+        Some(RawTerminal { fd, saved })
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let _ = ioctl_ptr(self.fd, TCSETS, self.saved.as_mut_ptr() as *mut _);
+    }
+}
+
 fn clear_echo(fd: i32) {
     let mut buf = [0u8; 60];
     if ioctl_ptr(fd, TCGETS, buf.as_mut_ptr() as *mut _).is_err() {
@@ -167,11 +217,12 @@ impl PtyHandle {
         }
     }
 
-    /// Escribe hacia la PTY (dirección de entrada del hijo). Único
-    /// camino productivo: el turno de BEG-022 en `serve` (tras
-    /// revalidar el arriendo). Las pruebas del adaptador lo usan
-    /// para probar que la entrada tecleada queda fuera de la
-    /// salida, el replay y la vista.
+    /// Escribe hacia la PTY (dirección de entrada del hijo). Caminos
+    /// productivos: el turno de BEG-022 en `serve` (tras revalidar el
+    /// arriendo) y el tecleo humano local de BEG-055 (tras revocar lo
+    /// delegado pendiente y revalidar el primer plano). Las pruebas
+    /// del adaptador lo usan para probar que la entrada tecleada
+    /// queda fuera de la salida, el replay y la vista.
     pub(crate) fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
         let mut m = self.master.try_clone()?;
         m.write_all(bytes)
