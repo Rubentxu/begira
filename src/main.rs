@@ -27,7 +27,11 @@ mod acp;
 mod channel_compare;
 mod client;
 mod clipping;
-#[cfg(test)]
+// BEG-068: el oráculo wasmtime nativo-vs-WASM solo existe en el
+// perfil completo; en el ligero se omite expresamente vía cfg (ver
+// BEG-068-VERIFICACION.md). La regla nativa de clipping.rs sí corre
+// en ambos perfiles.
+#[cfg(all(test, feature = "wasm-analyzer"))]
 mod clipping_engine_check;
 mod correlation;
 mod evidence;

@@ -41,10 +41,13 @@
 #![allow(dead_code)]
 
 use std::fmt;
+#[cfg(feature = "wasm-analyzer")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "wasm-analyzer")]
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "wasm-analyzer")]
 use wasmtime::{Config, Engine, Instance, Module, ResourceLimiter, Store, TypedFunc};
 
 /// Versión de contrato soportada (= `@0.1.0` del WIT).
@@ -120,6 +123,9 @@ pub enum RuleError {
     InvalidBatch { reason: String },
     InvalidComponent { reason: String },
     Trap { message: String },
+    /// El motor no está incluido en este perfil de compilación
+    /// (BEG-068): error declarado, nunca éxito fingido ni pánico.
+    EngineUnavailable,
 }
 
 impl RuleError {
@@ -137,6 +143,7 @@ impl RuleError {
             Self::InvalidBatch { .. } => "invalid_batch",
             Self::InvalidComponent { .. } => "invalid_component",
             Self::Trap { .. } => "trap",
+            Self::EngineUnavailable => "engine_unavailable",
         }
     }
 }
@@ -164,6 +171,10 @@ impl fmt::Display for RuleError {
             Self::InvalidBatch { reason } => write!(f, "lote inválido: {reason}"),
             Self::InvalidComponent { reason } => write!(f, "componente inválido: {reason}"),
             Self::Trap { message } => write!(f, "trampa del componente: {message}"),
+            Self::EngineUnavailable => write!(
+                f,
+                "motor WASM no incluido en este perfil: recompila con la feature wasm-analyzer (perfil por defecto) para usar el analizador"
+            ),
         }
     }
 }
@@ -235,11 +246,13 @@ impl FilteredBatch {
 
 /// Estado por store: tope de memoria + marca de exceso del limiter
 /// (permite clasificar el error real aunque la trampa sea genérica).
+#[cfg(feature = "wasm-analyzer")]
 struct StoreState {
     max_memory_bytes: usize,
     exceeded: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "wasm-analyzer")]
 impl ResourceLimiter for StoreState {
     fn memory_growing(
         &mut self,
@@ -279,11 +292,13 @@ impl ResourceLimiter for StoreState {
 
 /// Hilo que avanza el epoch del engine durante una llamada; al pararlo
 /// se une y no queda ningún ticker vivo entre ejecuciones.
+#[cfg(feature = "wasm-analyzer")]
 struct EpochTicker {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(feature = "wasm-analyzer")]
 impl EpochTicker {
     fn start(engine: Engine, interval: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -308,6 +323,7 @@ impl EpochTicker {
     }
 }
 
+#[cfg(feature = "wasm-analyzer")]
 impl Drop for EpochTicker {
     fn drop(&mut self) {
         self.stop();
@@ -315,11 +331,34 @@ impl Drop for EpochTicker {
 }
 
 /// Anfitrión wasmtime reutilizable: un `Engine` (fuel + epoch) y,
-/// por ejecución, store e instancia frescos acotados.
+/// por ejecución, store e instancia frescos acotados. Sin la feature
+/// `wasm-analyzer` (perfil ligero, BEG-068) no hay motor: construir o
+/// ejecutar el anfitrión devuelve `EngineUnavailable` declarado.
+#[cfg(feature = "wasm-analyzer")]
 pub struct RuleHost {
     engine: Engine,
 }
 
+#[cfg(not(feature = "wasm-analyzer"))]
+pub struct RuleHost {}
+
+#[cfg(not(feature = "wasm-analyzer"))]
+impl RuleHost {
+    pub fn new() -> Result<Self, RuleError> {
+        Err(RuleError::EngineUnavailable)
+    }
+
+    pub fn run(
+        &self,
+        _wasm_bytes: &[u8],
+        _batch: &FilteredBatch,
+        _limits: &ResourceLimits,
+    ) -> Result<Vec<Finding>, RuleError> {
+        Err(RuleError::EngineUnavailable)
+    }
+}
+
+#[cfg(feature = "wasm-analyzer")]
 impl RuleHost {
     pub fn new() -> Result<Self, RuleError> {
         let mut config = Config::new();
@@ -525,6 +564,7 @@ fn parse_findings(bytes: &[u8], limits: &ResourceLimits) -> Result<Vec<Finding>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "wasm-analyzer")]
     use std::time::Instant;
 
     const VALID: &[u8] = include_bytes!("../tests/fixtures/wasm/valid.wasm");
@@ -560,6 +600,7 @@ mod tests {
             .expect("lote B válido")
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn valid_rule_returns_typed_findings_on_filtered_batch() {
         let host = RuleHost::new().expect("anfitrión");
@@ -583,6 +624,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn incompatible_contract_rejected_without_delivering_batch() {
         // La regla incompatible declara versión 2: el anfitrión la
@@ -604,6 +646,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn fuel_exhaustion_kills_looping_rule_and_host_continues() {
         let host = RuleHost::new().expect("anfitrión");
@@ -622,6 +665,7 @@ mod tests {
         assert_eq!(findings.len(), 2);
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn epoch_timeout_kills_looping_rule_and_host_continues() {
         let host = RuleHost::new().expect("anfitrión");
@@ -645,6 +689,7 @@ mod tests {
         assert_eq!(findings.len(), 2);
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn memory_limit_kills_allocating_rule_and_host_continues() {
         let host = RuleHost::new().expect("anfitrión");
@@ -660,6 +705,7 @@ mod tests {
         assert_eq!(findings.len(), 2);
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn imports_are_denied_before_instantiation() {
         let host = RuleHost::new().expect("anfitrión");
@@ -675,6 +721,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn oversized_response_is_rejected_by_size_limit() {
         let host = RuleHost::new().expect("anfitrión");
@@ -686,6 +733,7 @@ mod tests {
         assert_eq!(err.kind(), "oversized_response", "{err}");
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn finding_code_outside_vocabulary_is_rejected() {
         let host = RuleHost::new().expect("anfitrión");
@@ -695,6 +743,7 @@ mod tests {
         assert_eq!(err.kind(), "invalid_response", "{err}");
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn session_batches_never_mix_data() {
         let host = RuleHost::new().expect("anfitrión");
@@ -728,6 +777,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "wasm-analyzer")]
     #[test]
     fn empty_batch_returns_no_findings() {
         let host = RuleHost::new().expect("anfitrión");
@@ -736,5 +786,19 @@ mod tests {
             .run(VALID, &empty, &ResourceLimits::default())
             .expect("lote vacío ejecuta");
         assert!(findings.is_empty());
+    }
+
+    /// Perfil ligero (BEG-068): sin la feature no hay motor y la
+    /// omisión queda EXPUESTA como error declarado al construir el
+    /// anfitrión, nunca como éxito fingido. Las pruebas de motor de
+    /// arriba se omiten expresamente en este perfil vía cfg.
+    #[cfg(not(feature = "wasm-analyzer"))]
+    #[test]
+    fn engine_unavailable_is_declared_without_feature() {
+        let err = match RuleHost::new() {
+            Ok(_) => panic!("sin feature no debe construirse el motor"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), "engine_unavailable", "{err}");
     }
 }

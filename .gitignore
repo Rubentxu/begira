@@ -1,6 +1,7 @@
 # Rust
 /target/
-Cargo.lock
+# Cargo.lock SÍ se versiona (BEG-068): la resolución bloqueada
+# (--locked) reproduce el mismo ejecutable desde un checkout limpio.
 **/*.rs.bk
 *.pdb
 

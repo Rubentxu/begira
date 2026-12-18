@@ -1,0 +1,6 @@
+# Toolchain fijado (BEG-068): el mismo compilador en cada checkout,
+# junto con Cargo.lock versionado y --locked para reproducir el
+# ejecutable. Subir la versión es un cambio deliberado y revisado.
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
