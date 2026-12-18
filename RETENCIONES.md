@@ -25,6 +25,7 @@ operaciones), **EXPLÍCITA** (disco, un fichero por acto del usuario).
 | `evidence.rs` `FlightRecorder.anomalies` (BEG-123) | 32 contextos (`MAX_ANOMALIES`) × ≤ 129 hechos copiados (64 previos + anomalía + 64 posteriores, `MAX_CONTEXT_FACTS`) | `dropped_anomalies` al expulsar el más antiguo |
 | `situation.rs` `Situation` | 64 fuentes (`MAX_SOURCES`), 1024 entidades (`MAX_ENTITIES`), 1024 relaciones (`MAX_RELATIONS`), ventana de delta 1024 cambios (`MAX_CHANGES`) | rechazo contado `capacidad_*`; `dropped_changes` y horizonte `historia_incompleta` en delta |
 | `health.rs` proyección de salud | sin estado propio entre consultas: se construye por petición desde las cotas de sus productores (256 trazas de `otlp.rs`, situación de BEG-121); errores listados ≤64 por clase (`MAX_ERRORS_LISTED`) | TRANSITORIA; el exceso de errores se cuenta en `errors_truncated` |
+| `capsule.rs` cápsula (BEG-124) | sin estado propio en `serve` (se construye por petición como la salud); elementos ≤4096 (`MAX_CAPSULE_ITEMS`) dentro de las cotas de situación+salud | el exceso se cuenta en `items_truncated`. En el servidor MCP, una sola cápsula cacheada + su base de delta, ≤2 000 000 B (`MAX_CAPSULE_BYTES`): por encima, `capsule_too_large` declarado; la caché se purga si la sesión fijada cambió |
 | `correlation.rs` `Correlator.operations` | 1024 (`MAX_OPERATIONS`) | `dropped_operations` |
 | `correlation.rs` hechos por operación | 64 (`MAX_FACTS_PER_OPERATION`) | `dropped_facts` |
 | `correlation.rs` `unattributed` | 1024 (`MAX_UNATTRIBUTED`) | `dropped_unattributed` |

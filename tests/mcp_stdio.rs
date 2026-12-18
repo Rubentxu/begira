@@ -293,17 +293,21 @@ fn handshake_discovery_and_readonly_surface() {
         "begira_list_marks",
         "begira_get_mark",
         "begira_get_domain_operations",
+        "begira_get_capsule",
+        "begira_get_capsule_delta",
+        "begira_get_capsule_ref",
     ] {
         assert!(
             reply.contains(&format!("\"name\":\"{expected}\"")),
             "{expected}: {reply}"
         );
     }
-    // Exactamente siete, todas anunciadas de solo lectura.
-    assert_eq!(reply.matches("\"readOnlyHint\":true").count(), 7, "{reply}");
+    // Exactamente diez (siete previas + cápsulas BEG-124),
+    // todas anunciadas de solo lectura.
+    assert_eq!(reply.matches("\"readOnlyHint\":true").count(), 10, "{reply}");
     assert_eq!(
         reply.matches("\"destructiveHint\":false").count(),
-        7,
+        10,
         "{reply}"
     );
     // Ningún verbo de actuación en la superficie descubierta.

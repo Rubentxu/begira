@@ -273,6 +273,9 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     reg(BasisKind::Source, "health.obi_counters", "fuente: configuración y contadores OBI almacenados (obi.rs); disponibilidad monotónica, jamás sondeada"),
     reg(BasisKind::Rule, "health.error_signal", "regla: señal de error deducida del nombre conservado de la operación (segmento «error»); el status OTLP no se conserva (BEG-029) y jamás se presenta como observado"),
     reg(BasisKind::Rule, "health.attribution", "regla: un error se atribuye a la aplicación solo por enlace de dominio explícito o service.name igual a la app de la identidad BEG-120; sin correspondencia queda no atribuido"),
+    // capsule: entrega a agentes de la situación proyectada (BEG-124).
+    reg(BasisKind::Rule, "capsule.snapshot_diff", "regla: delta de cápsula por identidad de referencia dentro de la sesión fijada y el mismo sujeto; cambio de sesión o de sujeto es mismatch declarado, nunca mezcla"),
+    reg(BasisKind::Evidence, "capsule.approved_summary", "evidencia: resumen del flight recorder exportado solo con el fragmento de marcas aprobado (BEG-123)"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -706,9 +709,9 @@ impl Coverage {
 }
 
 /// Fila del inventario por módulo de `src/` preexistente a
-/// BEG-107 (39 ficheros, mas `situation` en BEG-121 y
-/// `health` en BEG-122 = 41; el módulo `ontology` es este
-/// contrato).
+/// BEG-107 (39 ficheros, mas `situation` en BEG-121,
+/// `health` en BEG-122 y `capsule` en BEG-124 = 42; el
+/// módulo `ontology` es este contrato).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdapterInventory {
     pub adapter: &'static str,
@@ -730,6 +733,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "acp", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — cliente ACP con vocabulario propio de turnos; clasificarlo ahora no aportaría evidencia nueva" },
     AdapterInventory { adapter: "atspi", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — reglas puras de acotación y guía AT-SPI sin superficie de adaptador; adopción diferida a cuando una salida lo necesite" },
     AdapterInventory { adapter: "ax", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — veredictos puros AX; la inspección real vive en el arnés CDP de QA, no en una exportación de este módulo" },
+    AdapterInventory { adapter: "capsule", coverage: Coverage::AbsentDeclared, note: "decisión BEG-124: absent_declared — cápsula de situación para agentes sobre la salud (BEG-122) y la situación (BEG-121), con sobre begira-capsule propio y bases registradas capsule.*; no emite observaciones de adaptador" },
     AdapterInventory { adapter: "channel_compare", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — ya distingue anunciada de realizada con tipos propios (AgentToolEvidence); traducirlos no cambiaría ningún veredicto hoy" },
     AdapterInventory { adapter: "client", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — cliente mínimo del socket (status/wait/revoke); transporte, no productor de observaciones" },
     AdapterInventory { adapter: "clipping_engine_check", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — oráculo de equivalencia entre motores solo para tests; no es productor en tiempo de ejecución" },
@@ -1020,7 +1024,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 41);
+        assert_eq!(ADAPTER_INVENTORY.len(), 42);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1036,7 +1040,8 @@ mod tests {
             assert!(
                 row.note.contains("decisión BEG-112")
                     || row.note.contains("decisión BEG-121")
-                    || row.note.contains("decisión BEG-122"),
+                    || row.note.contains("decisión BEG-122")
+                    || row.note.contains("decisión BEG-124"),
                 "{row:?}"
             );
             match row.coverage {
