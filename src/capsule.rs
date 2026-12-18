@@ -70,6 +70,51 @@
 //! `Capsule::project_semantics` y `MAX_PROJECTION_BYTES`;
 //! `build`/`page`/`item`/`to_json` no cambian. El consumo
 //! en el transporte real es BEG-142.
+//!
+//! Novedades por revisión (BEG-150): complementa lo
+//! anterior sobre el mismo protocolo, sin segundo sistema
+//! de entrega ni protocolo nuevo. `Capsule::delta_since`
+//! compara esta cápsula con la última revisión entregada
+//! (`previous`, que conserva el llamante; este módulo no
+//! retiene base alguna) y entrega SOLO las novedades que
+//! modifican una hipótesis activa, cada una con su
+//! revisión (`revision` = revisión de esta cápsula que la
+//! presenta, y `subject_revision` = revisión del sujeto
+//! afirmante en entidades/relaciones o `anchor_revision`
+//! en evidencia, si aplica) y su origen (`origin` =
+//! fuente de situación o de cobertura, productor del
+//! factor o, en su defecto, `basis_id`). «Modificar una
+//! hipótesis» es comprobable con los tipos existentes,
+//! sin heurística añadida: un item es hipótesis si su
+//! nivel es `deduced` en alguno de los dos lados
+//! (`ObservationLevel::Deduced`, BEG-107/BEG-112), o si es
+//! un error cuya atribución declarada es `deduced`; el
+//! cambio es material si el item aparece o desaparece o
+//! cambia nivel, base o atribución. Lo material sin
+//! hipótesis y las reafirmaciones sin cambio material
+//! (solo revisión del sujeto, fuente o detalle) no se
+//! entregan: quedan contados en
+//! `suppressed_without_hypothesis` y
+//! `reaffirmed_without_material_change`, y la revisión
+//! entregada avanza igualmente (`from_revision` →
+//! `to_revision`). Otra sesión, otro sujeto o una base
+//! futura son error declarado (`CapsuleDeltaError`),
+//! nunca una mezcla. Ampliar una referencia entregada a
+//! su contenido (resumen + detalle) exige la autorización
+//! de ESTA sesión (`CapsuleDelta::expand`, la misma
+//! `SessionExpansionAuthorization` de BEG-141) y la
+//! cápsula en la revisión del delta: sin ella solo viajan
+//! referencia y etiqueta con motivo cerrado, como en la
+//! proyección semántica. Contrato nuevo y aditivo:
+//! `DeltaChange`, `CapsuleDeltaEntry`, `CapsuleDelta`,
+//! `CapsuleDeltaError`, `ExpandedReference` y
+//! `Capsule::delta_since`; esquema `begira-capsule` v1
+//! con `projection:"delta"` (como snapshot/delta de la
+//! situación) y `build`/`page`/`item`/
+//! `project_semantics`/`to_json` intactos para los
+//! consumidores actuales (incluido el delta JSON de MCP,
+//! que no cambia). El término de comparación de la
+//! reducción es `raw_context_bytes`.
 
 #![allow(dead_code)]
 
@@ -766,6 +811,411 @@ impl SemanticProjection {
     }
 }
 
+/// Atribución declarada de un item de error, en vocabulario
+/// cerrado (`deduced`/`absent`); `None` fuera de errores o
+/// sin el campo. Es el subcampo deducido que la etiqueta
+/// del item (`observed`) no expresa (BEG-122/BEG-141).
+fn error_attribution_level(item: &CapsuleItem) -> Option<&'static str> {
+    if item.kind != "error" {
+        return None;
+    }
+    let summary = fragment_object(&item.summary);
+    match fragment_str(&summary, "attribution_level") {
+        Some("deduced") => Some("deduced"),
+        Some("absent") => Some("absent"),
+        _ => None,
+    }
+}
+
+/// ¿El item afirma una hipótesis (BEG-150)? Comprobable con
+/// los tipos existentes: nivel `deduced` (BEG-107/BEG-112)
+/// o, en errores, atribución deducida declarada.
+fn is_hypothesis(item: &CapsuleItem) -> bool {
+    item.level == Some(ObservationLevel::Deduced)
+        || error_attribution_level(item) == Some("deduced")
+}
+
+/// ¿El cambio entre dos versiones del mismo item es
+/// material (BEG-150)? Solo nivel, base, tipo o atribución:
+/// una revisión del sujeto mayor, otra fuente o un detalle
+/// distinto sin tocarlos es una reafirmación.
+fn material_change(previous: &CapsuleItem, current: &CapsuleItem) -> bool {
+    previous.kind != current.kind
+        || previous.level != current.level
+        || previous.basis != current.basis
+        || error_attribution_level(previous) != error_attribution_level(current)
+}
+
+/// Origen declarado de un item para su delta (BEG-150):
+/// fuente de situación o de cobertura, productor del
+/// factor, o en su defecto el `basis_id` registrado.
+fn entry_origin(item: &CapsuleItem) -> String {
+    let summary = fragment_object(&item.summary);
+    if let Some(source) = fragment_str(&summary, "source") {
+        return source.to_string();
+    }
+    if let Some(producer) = fragment_str(&summary, "producer") {
+        return producer.to_string();
+    }
+    item.basis.id().to_string()
+}
+
+/// Revisión afirmante de un item para su delta (BEG-150):
+/// `subject_revision` en entidades/relaciones,
+/// `anchor_revision` en evidencia aprobada.
+fn entry_subject_revision(item: &CapsuleItem) -> Option<u64> {
+    let summary = fragment_object(&item.summary);
+    let key = if item.kind == "evidence" {
+        "anchor_revision"
+    } else {
+        "subject_revision"
+    };
+    summary
+        .as_ref()
+        .and_then(|obj| obj_get_int(obj, key))
+        .and_then(|value| u64::try_from(value).ok())
+}
+
+/// Tipo de novedad de un delta de cápsula (BEG-150), con el
+/// mismo vocabulario que el delta MCP existente
+/// (`added`/`changed`/`removed` en `mcp.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaChange {
+    Added,
+    Changed,
+    Removed,
+}
+
+impl DeltaChange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeltaChange::Added => "added",
+            DeltaChange::Changed => "changed",
+            DeltaChange::Removed => "removed",
+        }
+    }
+}
+
+/// Una novedad entregada por [`Capsule::delta_since`]
+/// (BEG-150): referencia, tipo y etiqueta nivel/base (la
+/// actual; en `removed`, la última entregada), la revisión
+/// de la cápsula que la presenta y su origen declarado.
+/// Sin contenido: el detalle solo viaja ampliando la
+/// referencia con autorización (`CapsuleDelta::expand`).
+/// `previous_level`/`previous_basis` solo existen en
+/// `changed`: el externo `None` dice «no había item» y el
+/// interno `None` dice «había un ausente declarado».
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapsuleDeltaEntry {
+    pub change: DeltaChange,
+    pub reference: String,
+    pub kind: &'static str,
+    pub level: Option<ObservationLevel>,
+    pub basis: BasisRef,
+    pub previous_level: Option<Option<ObservationLevel>>,
+    pub previous_basis: Option<BasisRef>,
+    /// Revisión de la cápsula que presenta la novedad
+    /// (`to_revision` del delta; en `removed`, la primera
+    /// revisión entregada donde el item ya no está).
+    pub revision: u64,
+    /// Revisión del sujeto afirmante (`subject_revision`)
+    /// o `anchor_revision` en evidencia, si aplica.
+    pub subject_revision: Option<u64>,
+    /// Origen declarado (ver cabecera del módulo).
+    pub origin: String,
+}
+
+impl CapsuleDeltaEntry {
+    pub fn to_json(&self) -> String {
+        let mut parts: Vec<String> = vec![format!(
+            "\"change\":{},\"ref\":{},\"kind\":{},\"level\":{},\"basis_kind\":{},\"basis_id\":{},\"basis\":{},\"revision\":{},\"origin\":{}",
+            json_string(self.change.as_str()),
+            json_string(&self.reference),
+            json_string(self.kind),
+            json_string(level_label(self.level)),
+            json_string(self.basis.kind().as_str()),
+            json_string(self.basis.id()),
+            json_string(&self.basis.render()),
+            self.revision,
+            json_string(&self.origin)
+        )];
+        if let Some(subject_revision) = self.subject_revision {
+            parts.push(format!("\"subject_revision\":{subject_revision}"));
+        }
+        if let Some(previous_level) = self.previous_level {
+            parts.push(format!(
+                "\"previous_level\":{}",
+                json_string(level_label(previous_level))
+            ));
+        }
+        if let Some(previous_basis) = &self.previous_basis {
+            parts.push(format!(
+                "\"previous_basis_kind\":{},\"previous_basis_id\":{}",
+                json_string(previous_basis.kind().as_str()),
+                json_string(previous_basis.id())
+            ));
+        }
+        format!("{{{}}}", parts.join(","))
+    }
+}
+
+fn delta_entry(
+    change: DeltaChange,
+    current: Option<&CapsuleItem>,
+    previous: Option<&CapsuleItem>,
+    to_revision: u64,
+) -> CapsuleDeltaEntry {
+    let item = current.or(previous).expect("delta con algún lado");
+    let (previous_level, previous_basis) = if change == DeltaChange::Changed {
+        (
+            previous.map(|item| item.level),
+            previous.map(|item| item.basis.clone()),
+        )
+    } else {
+        (None, None)
+    };
+    CapsuleDeltaEntry {
+        change,
+        reference: item.reference.clone(),
+        kind: item.kind,
+        level: item.level,
+        basis: item.basis.clone(),
+        previous_level,
+        previous_basis,
+        revision: to_revision,
+        subject_revision: entry_subject_revision(item),
+        origin: entry_origin(item),
+    }
+}
+
+/// Rechazo declarado de [`Capsule::delta_since`] (BEG-150):
+/// otro ámbito o una base por delante de la cápsula
+/// actual. Nunca un delta mezclado ni parcial en silencio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapsuleDeltaError {
+    SessionMismatch {
+        previous_session: String,
+        current_session: String,
+    },
+    SubjectMismatch,
+    BaselineAhead {
+        previous_revision: u64,
+        current_revision: u64,
+    },
+}
+
+impl CapsuleDeltaError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            CapsuleDeltaError::SessionMismatch { .. } => "capsule_session_mismatch",
+            CapsuleDeltaError::SubjectMismatch => "capsule_subject_mismatch",
+            CapsuleDeltaError::BaselineAhead { .. } => "capsule_baseline_ahead",
+        }
+    }
+}
+
+/// Delta de cápsula entre la última revisión entregada y
+/// la actual (BEG-150; contrato en la cabecera del
+/// módulo). `entries` contiene solo las novedades con
+/// cambio material que modifican una hipótesis activa, en
+/// el orden de la cápsula actual y, al final, las
+/// retiradas en el orden de la anterior (como el delta
+/// MCP existente). Lo demás queda contado, nunca omitido
+/// en silencio: `suppressed_without_hypothesis` (material
+/// sin hipótesis en ningún lado) y
+/// `reaffirmed_without_material_change` (el item cambió
+/// sin tocar nivel, base, tipo ni atribución).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapsuleDelta {
+    pub session_instance: String,
+    pub subject: Option<SubjectKey>,
+    pub from_revision: u64,
+    pub to_revision: u64,
+    pub entries: Vec<CapsuleDeltaEntry>,
+    pub suppressed_without_hypothesis: usize,
+    pub reaffirmed_without_material_change: usize,
+    /// `raw_context_bytes` de la cápsula actual: el término
+    /// bruto frente al que se mide la reducción.
+    pub raw_context_bytes: usize,
+}
+
+/// Resultado de ampliar una referencia entregada a su
+/// contenido (BEG-150). Sin ampliar (`expanded:false`)
+/// solo viajan referencia, etiqueta nivel/base y la
+/// revisión del delta, con el motivo cerrado en
+/// `expand_denied_reason` (mismo patrón que la proyección
+/// semántica de BEG-141); ampliada, `summary`/`detail`
+/// son los fragmentos del item en la cápsula.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpandedReference {
+    pub reference: String,
+    pub level: Option<ObservationLevel>,
+    pub basis: BasisRef,
+    pub expanded: bool,
+    pub expand_denied_reason: Option<&'static str>,
+    pub kind: Option<&'static str>,
+    pub revision: u64,
+    pub summary: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl ExpandedReference {
+    fn denied(
+        reference: String,
+        level: Option<ObservationLevel>,
+        basis: BasisRef,
+        revision: u64,
+        expand_denied_reason: &'static str,
+    ) -> Self {
+        Self {
+            reference,
+            level,
+            basis,
+            expanded: false,
+            expand_denied_reason: Some(expand_denied_reason),
+            kind: None,
+            revision,
+            summary: None,
+            detail: None,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut parts: Vec<String> = vec![format!(
+            "\"reference\":{},\"level\":{},\"basis_kind\":{},\"basis_id\":{},\"basis\":{},\"expanded\":{},\"revision\":{}",
+            json_string(&self.reference),
+            json_string(level_label(self.level)),
+            json_string(self.basis.kind().as_str()),
+            json_string(self.basis.id()),
+            json_string(&self.basis.render()),
+            self.expanded,
+            self.revision
+        )];
+        if self.expanded {
+            if let Some(kind) = self.kind {
+                parts.push(format!("\"kind\":{}", json_string(kind)));
+            }
+            if let Some(summary) = &self.summary {
+                parts.push(format!("\"summary\":{{{summary}}}"));
+            }
+            if let Some(detail) = &self.detail {
+                parts.push(format!("\"detail\":{{{detail}}}"));
+            }
+        } else {
+            let reason = self.expand_denied_reason.unwrap_or("sin_autorizacion");
+            parts.push(format!("\"expand_denied_reason\":{}", json_string(reason)));
+        }
+        format!("{{{}}}", parts.join(","))
+    }
+}
+
+impl CapsuleDelta {
+    /// Documento del delta: mismo esquema `begira-capsule`
+    /// v1 con `projection:"delta"`, ámbito, revisiones,
+    /// contadores de supresión y entradas sin contenido.
+    pub fn to_json(&self) -> String {
+        let subject = match &self.subject {
+            Some(key) => key.to_json(),
+            None => "null".to_string(),
+        };
+        let entries: Vec<String> = self
+            .entries
+            .iter()
+            .map(CapsuleDeltaEntry::to_json)
+            .collect();
+        format!(
+            "{{\"schema\":{},\"schema_version\":{},\"projection\":\"delta\",\"session_instance\":{},\"subject\":{},\"from_revision\":{},\"to_revision\":{},\"changes_total\":{},\"suppressed_without_hypothesis\":{},\"reaffirmed_without_material_change\":{},\"raw_context_bytes\":{},\"entries\":[{}]}}",
+            json_string(CAPSULE_SCHEMA),
+            CAPSULE_SCHEMA_VERSION,
+            json_string(&self.session_instance),
+            subject,
+            self.from_revision,
+            self.to_revision,
+            self.entries.len(),
+            self.suppressed_without_hypothesis,
+            self.reaffirmed_without_material_change,
+            self.raw_context_bytes,
+            entries.join(",")
+        )
+    }
+
+    /// Amplía la referencia entregada `reference` a su
+    /// contenido en `capsule` (BEG-150). Exige la
+    /// autorización de ESTA sesión y que `capsule` sea la
+    /// del delta (`revision` = `to_revision`, misma sesión
+    /// y sujeto) con la etiqueta nivel/base que la entrada
+    /// entregó: todo lo demás falla cerrado a solo
+    /// referencia con motivo cerrado (`sin_autorizacion`,
+    /// `sesion_no_coincide`, `referencia_no_entregada`,
+    /// `revision_no_coincide`, `sujeto_no_coincide`,
+    /// `referencia_retirada`, `referencia_no_encontrada`,
+    /// `nivel_base_no_coincide`). Una referencia retirada
+    /// no se amplía: su contenido ya no está en la cápsula
+    /// actual. Los consumidores previos conservan
+    /// `Capsule::item`/`page`/`project_semantics` intactos.
+    pub fn expand(
+        &self,
+        capsule: &Capsule,
+        reference: &str,
+        authorization: Option<&SessionExpansionAuthorization>,
+    ) -> ExpandedReference {
+        let entry = self.entries.iter().find(|e| e.reference == reference);
+        let (label_level, label_basis) = match entry {
+            Some(entry) => (entry.level, entry.basis.clone()),
+            None => (None, BasisRef::absent("referencia_no_entregada")),
+        };
+        let denied = |reason: &'static str| {
+            ExpandedReference::denied(
+                reference.to_string(),
+                label_level,
+                label_basis.clone(),
+                self.to_revision,
+                reason,
+            )
+        };
+        let Some(authorization) = authorization else {
+            return denied("sin_autorizacion");
+        };
+        if authorization.session_instance() != self.session_instance.as_str()
+            || capsule.session_instance != self.session_instance
+        {
+            return denied("sesion_no_coincide");
+        }
+        let Some(entry) = entry else {
+            return denied("referencia_no_entregada");
+        };
+        if capsule.revision != self.to_revision {
+            return denied("revision_no_coincide");
+        }
+        if capsule.subject != self.subject {
+            return denied("sujeto_no_coincide");
+        }
+        if entry.change == DeltaChange::Removed {
+            return denied("referencia_retirada");
+        }
+        let Some(item) = capsule.item(reference) else {
+            return denied("referencia_no_encontrada");
+        };
+        if item.level != entry.level || item.basis != entry.basis {
+            return denied("nivel_base_no_coincide");
+        }
+        if item.subject != capsule.subject {
+            return denied("sujeto_no_coincide");
+        }
+        ExpandedReference {
+            reference: item.reference.clone(),
+            level: item.level,
+            basis: item.basis.clone(),
+            expanded: true,
+            expand_denied_reason: None,
+            kind: Some(item.kind),
+            revision: self.to_revision,
+            summary: Some(item.summary.clone()),
+            detail: Some(item.detail.clone()),
+        }
+    }
+}
+
 impl Capsule {
     /// Conteos por nivel: (observed, deduced, verified, absent).
     pub fn counts(&self) -> (usize, usize, usize, usize) {
@@ -958,6 +1408,107 @@ impl Capsule {
         projection
     }
 
+    /// Novedades de ESTA cápsula respecto a la última
+    /// revisión entregada (`previous`; BEG-150, contrato en
+    /// la cabecera del módulo): solo los cambios materiales
+    /// que modifican una hipótesis activa (nivel `deduced`
+    /// en algún lado o atribución deducida de un error),
+    /// cada uno con su revisión y su origen. Lo demás se
+    /// cuenta en el delta y no se entrega. Otra sesión,
+    /// otro sujeto o una `previous` de revisión futura son
+    /// error declarado, nunca una mezcla; con la misma
+    /// revisión el delta sale vacío y contado a cero.
+    /// Comparación por identidad de referencia, como el
+    /// delta MCP existente; este módulo no retiene la base.
+    pub fn delta_since(&self, previous: &Capsule) -> Result<CapsuleDelta, CapsuleDeltaError> {
+        if previous.session_instance != self.session_instance {
+            return Err(CapsuleDeltaError::SessionMismatch {
+                previous_session: previous.session_instance.clone(),
+                current_session: self.session_instance.clone(),
+            });
+        }
+        if previous.subject != self.subject {
+            return Err(CapsuleDeltaError::SubjectMismatch);
+        }
+        if previous.revision > self.revision {
+            return Err(CapsuleDeltaError::BaselineAhead {
+                previous_revision: previous.revision,
+                current_revision: self.revision,
+            });
+        }
+        let mut previous_by_ref: std::collections::HashMap<&str, &CapsuleItem> =
+            std::collections::HashMap::new();
+        for item in &previous.items {
+            previous_by_ref.insert(item.reference.as_str(), item);
+        }
+        let current_refs: std::collections::HashSet<&str> = self
+            .items
+            .iter()
+            .map(|item| item.reference.as_str())
+            .collect();
+        let mut entries: Vec<CapsuleDeltaEntry> = Vec::new();
+        let mut suppressed_without_hypothesis = 0usize;
+        let mut reaffirmed_without_material_change = 0usize;
+        for item in &self.items {
+            match previous_by_ref.get(item.reference.as_str()) {
+                None => {
+                    if is_hypothesis(item) {
+                        entries.push(delta_entry(
+                            DeltaChange::Added,
+                            Some(item),
+                            None,
+                            self.revision,
+                        ));
+                    } else {
+                        suppressed_without_hypothesis += 1;
+                    }
+                }
+                Some(previous_item) => {
+                    if *previous_item == item {
+                        continue;
+                    }
+                    if !material_change(previous_item, item) {
+                        reaffirmed_without_material_change += 1;
+                    } else if !is_hypothesis(previous_item) && !is_hypothesis(item) {
+                        suppressed_without_hypothesis += 1;
+                    } else {
+                        entries.push(delta_entry(
+                            DeltaChange::Changed,
+                            Some(item),
+                            Some(previous_item),
+                            self.revision,
+                        ));
+                    }
+                }
+            }
+        }
+        for item in &previous.items {
+            if current_refs.contains(item.reference.as_str()) {
+                continue;
+            }
+            if is_hypothesis(item) {
+                entries.push(delta_entry(
+                    DeltaChange::Removed,
+                    None,
+                    Some(item),
+                    self.revision,
+                ));
+            } else {
+                suppressed_without_hypothesis += 1;
+            }
+        }
+        Ok(CapsuleDelta {
+            session_instance: self.session_instance.clone(),
+            subject: self.subject.clone(),
+            from_revision: previous.revision,
+            to_revision: self.revision,
+            entries,
+            suppressed_without_hypothesis,
+            reaffirmed_without_material_change,
+            raw_context_bytes: self.raw_context_bytes,
+        })
+    }
+
     fn header_fields(&self) -> String {
         let (observed, deduced, verified, absent) = self.counts();
         let subject = match &self.subject {
@@ -1076,7 +1627,7 @@ mod tests {
     use crate::process::{ObservedIdentity, ProcessIdentity};
     use crate::situation::{
         ApplyOutcome, EntityEvent, EntityId, EntityKind, RelationEvent, RelationKind, Situation,
-        SituationEvent, SourceId,
+        SituationEvent, SituationSnapshot, SourceId,
     };
 
     fn identity(app: &str, window: &str, pid: u32, generation: u64) -> ObservedIdentity {
@@ -1950,5 +2501,659 @@ mod tests {
             projected_bytes < detail_bytes,
             "proyección {projected_bytes} vs detalle {detail_bytes}"
         );
+    }
+
+    fn health_with_situation(
+        snapshot: SituationSnapshot,
+        attributed_errors: Vec<AttributedError>,
+        unattributed_errors: Vec<AttributedError>,
+    ) -> HealthExplanation {
+        HealthExplanation {
+            identity: identity("app-a", "win-1", 4242, 777),
+            facet_process: present_facet("process", "health.process_psi"),
+            facet_queue: absent_facet("pressure", "sin_productor"),
+            facet_traces: present_facet("traces", "health.trace_spans"),
+            facet_obi: absent_facet("obi", "not_configured"),
+            attributed_errors,
+            unattributed_errors,
+            errors_truncated: 0,
+            identity_unverifiable: None,
+            situation: snapshot,
+        }
+    }
+
+    fn relation_event(
+        source: &str,
+        seq: u64,
+        subject: ObservedIdentity,
+        from_kind: &str,
+        from_id: &str,
+        kind: &str,
+        to_kind: &str,
+        to_id: &str,
+        revision: u64,
+        level: ObservationLevel,
+        basis: BasisRef,
+    ) -> SituationEvent {
+        SituationEvent::Relation(RelationEvent {
+            source: src(source),
+            seq,
+            from_subject: subject.clone(),
+            from_kind: EntityKind::new(from_kind).unwrap(),
+            from_id: EntityId::new(from_id).unwrap(),
+            kind: RelationKind::new(kind).unwrap(),
+            to_subject: subject,
+            to_kind: EntityKind::new(to_kind).unwrap(),
+            to_id: EntityId::new(to_id).unwrap(),
+            revision,
+            level,
+            basis,
+        })
+    }
+
+    struct DeltaFixture {
+        base: Capsule,
+        next: Capsule,
+        delta: CapsuleDelta,
+        raw_next_bytes: usize,
+        relation_ref: String,
+        added_ref: String,
+        tool_ref: String,
+    }
+
+    /// Base con una relación deducida; a continuación 40
+    /// entidades observadas sin hipótesis, la misma relación
+    /// reafirmada y luego cambiada a verificada, una entidad
+    /// deducida nueva y dos eventos rechazados (duplicado y
+    /// tardío) que no mueven la revisión del almacén.
+    fn delta_fixture() -> DeltaFixture {
+        let subject = identity("app-a", "win-1", 4242, 777);
+        let applied = |outcome: ApplyOutcome| matches!(outcome, ApplyOutcome::Applied { .. });
+        let mut situation = Situation::new();
+        assert!(applied(situation.declare_source(src("feed"))));
+        assert!(applied(situation.apply(entity_event(
+            "feed",
+            1,
+            subject.clone(),
+            "health.application",
+            "app",
+            1,
+            ObservationLevel::Observed,
+            BasisRef::source("situation.feed")
+        ))));
+        assert!(applied(situation.apply(entity_event(
+            "feed",
+            2,
+            subject.clone(),
+            "health.facet",
+            "process",
+            2,
+            ObservationLevel::Verified,
+            BasisRef::evidence("situation.source_present")
+        ))));
+        assert!(applied(situation.apply(relation_event(
+            "feed",
+            3,
+            subject.clone(),
+            "health.facet",
+            "process",
+            "health.attributed_to",
+            "health.application",
+            "app",
+            3,
+            ObservationLevel::Deduced,
+            BasisRef::rule("situation.monotonic_revision")
+        ))));
+        let base_health = health_with_situation(situation.snapshot(), vec![], vec![]);
+        let base = capsule_of(&base_health);
+        for i in 1..=40u64 {
+            assert!(applied(situation.apply(entity_event(
+                "feed",
+                3 + i,
+                subject.clone(),
+                "tool",
+                &format!("tool-{i}"),
+                3 + i,
+                ObservationLevel::Observed,
+                BasisRef::source("situation.feed")
+            ))));
+        }
+        assert!(applied(situation.apply(relation_event(
+            "feed",
+            44,
+            subject.clone(),
+            "health.facet",
+            "process",
+            "health.attributed_to",
+            "health.application",
+            "app",
+            44,
+            ObservationLevel::Deduced,
+            BasisRef::rule("situation.monotonic_revision")
+        ))));
+        assert!(applied(situation.apply(relation_event(
+            "feed",
+            45,
+            subject.clone(),
+            "health.facet",
+            "process",
+            "health.attributed_to",
+            "health.application",
+            "app",
+            45,
+            ObservationLevel::Verified,
+            BasisRef::evidence("situation.source_present")
+        ))));
+        assert!(applied(situation.apply(entity_event(
+            "feed",
+            46,
+            subject.clone(),
+            "health.facet",
+            "queue",
+            46,
+            ObservationLevel::Deduced,
+            BasisRef::rule("situation.monotonic_revision")
+        ))));
+        let revision_before_rejects = situation.revision();
+        assert_eq!(
+            situation.apply(entity_event(
+                "feed",
+                43,
+                subject.clone(),
+                "tool",
+                "tool-40",
+                43,
+                ObservationLevel::Observed,
+                BasisRef::source("situation.feed")
+            )),
+            ApplyOutcome::Duplicate
+        );
+        assert_eq!(
+            situation.apply(entity_event(
+                "feed",
+                47,
+                subject.clone(),
+                "tool",
+                "tool-stale",
+                1,
+                ObservationLevel::Observed,
+                BasisRef::source("situation.feed")
+            )),
+            ApplyOutcome::StaleRevision
+        );
+        assert_eq!(situation.revision(), revision_before_rejects);
+        let next_health = health_with_situation(situation.snapshot(), vec![], vec![]);
+        let raw_next_bytes = next_health.to_json().len();
+        let next = build(CapsuleInputs {
+            health: &next_health,
+            session_instance: "sess-a",
+            raw_context_bytes: raw_next_bytes,
+            approved_evidence: None,
+        });
+        let delta = next.delta_since(&base).expect("delta del mismo ámbito");
+        let relation_ref = next
+            .items
+            .iter()
+            .find(|item| item.kind == "relation")
+            .expect("relación presente")
+            .reference
+            .clone();
+        let added_ref = next
+            .items
+            .iter()
+            .find(|item| item.kind == "entity" && item.summary.contains("\"entity_id\":\"queue\""))
+            .expect("entidad deducida nueva presente")
+            .reference
+            .clone();
+        let tool_ref = next
+            .items
+            .iter()
+            .find(|item| item.summary.contains("\"entity_id\":\"tool-1\""))
+            .expect("entidad observada presente")
+            .reference
+            .clone();
+        DeltaFixture {
+            base,
+            next,
+            delta,
+            raw_next_bytes,
+            relation_ref,
+            added_ref,
+            tool_ref,
+        }
+    }
+
+    #[test]
+    fn delta_solo_entrega_novedades_que_modifican_una_hipotesis() {
+        // AC1+AC2: solo la relación deducida→verificada y la
+        // entidad deducida nueva se entregan, con revisión y
+        // origen; las 40 observadas quedan suprimidas y la
+        // reducción frente al bruto se mide sobre este fixture.
+        let fixture = delta_fixture();
+        let delta = &fixture.delta;
+        assert_eq!(delta.from_revision, fixture.base.revision);
+        assert_eq!(delta.to_revision, fixture.next.revision);
+        assert!(delta.to_revision > delta.from_revision);
+        assert_eq!(delta.session_instance, "sess-a");
+        assert_eq!(delta.entries.len(), 2, "{delta:?}");
+        let entry = |reference: &str| {
+            delta
+                .entries
+                .iter()
+                .find(|entry| entry.reference == reference)
+                .expect("entrada entregada")
+        };
+        let relation = entry(&fixture.relation_ref);
+        assert_eq!(relation.change, DeltaChange::Changed);
+        assert_eq!(relation.kind, "relation");
+        assert_eq!(relation.level, Some(ObservationLevel::Verified));
+        assert_eq!(
+            relation.basis,
+            BasisRef::evidence("situation.source_present")
+        );
+        assert_eq!(
+            relation.previous_level,
+            Some(Some(ObservationLevel::Deduced))
+        );
+        assert_eq!(
+            relation.previous_basis,
+            Some(BasisRef::rule("situation.monotonic_revision"))
+        );
+        assert_eq!(relation.revision, delta.to_revision);
+        assert_eq!(relation.subject_revision, Some(45));
+        assert_eq!(relation.origin, "feed");
+        let added = entry(&fixture.added_ref);
+        assert_eq!(added.change, DeltaChange::Added);
+        assert_eq!(added.level, Some(ObservationLevel::Deduced));
+        assert_eq!(added.previous_level, None);
+        assert_eq!(added.previous_basis, None);
+        assert_eq!(added.subject_revision, Some(46));
+        assert_eq!(added.origin, "feed");
+        assert!(delta
+            .entries
+            .iter()
+            .all(|e| e.reference != fixture.tool_ref));
+        assert_eq!(delta.suppressed_without_hypothesis, 40);
+        assert_eq!(delta.reaffirmed_without_material_change, 0);
+        let delta_bytes = delta.to_json().len();
+        let full_bytes = fixture.next.to_json().len();
+        eprintln!(
+            "MEDICION delta_beg150 bruto_bytes={} delta_bytes={} capsula_completa_bytes={} entradas={} suprimidas_sin_hipotesis={} reafirmadas={} elementos={}",
+            fixture.raw_next_bytes,
+            delta_bytes,
+            full_bytes,
+            delta.entries.len(),
+            delta.suppressed_without_hypothesis,
+            delta.reaffirmed_without_material_change,
+            fixture.next.items.len()
+        );
+        assert!(
+            delta_bytes * 4 < fixture.raw_next_bytes,
+            "delta {delta_bytes} vs bruto {}",
+            fixture.raw_next_bytes
+        );
+        let json = delta.to_json();
+        assert!(json.contains("\"projection\":\"delta\""), "{json}");
+        assert!(json.contains("\"changes_total\":2"), "{json}");
+        assert!(!json.contains("tool-"), "sin hipótesis fuera: {json}");
+    }
+
+    #[test]
+    fn delta_reafirmacion_sin_cambio_material_no_se_entrega() {
+        // AC2: la misma relación deducida reafirmada y la
+        // misma entidad observada desde otra fuente no
+        // modifican ninguna hipótesis: delta vacío contado,
+        // con la revisión entregada avanzada.
+        let subject = identity("app-a", "win-1", 4242, 777);
+        let applied = |outcome: ApplyOutcome| matches!(outcome, ApplyOutcome::Applied { .. });
+        let mut situation = Situation::new();
+        assert!(applied(situation.declare_source(src("feed"))));
+        assert!(applied(situation.apply(entity_event(
+            "feed",
+            1,
+            subject.clone(),
+            "health.application",
+            "app",
+            1,
+            ObservationLevel::Observed,
+            BasisRef::source("situation.feed")
+        ))));
+        assert!(applied(situation.apply(entity_event(
+            "feed",
+            2,
+            subject.clone(),
+            "health.facet",
+            "process",
+            2,
+            ObservationLevel::Verified,
+            BasisRef::evidence("situation.source_present")
+        ))));
+        assert!(applied(situation.apply(relation_event(
+            "feed",
+            3,
+            subject.clone(),
+            "health.facet",
+            "process",
+            "health.attributed_to",
+            "health.application",
+            "app",
+            3,
+            ObservationLevel::Deduced,
+            BasisRef::rule("situation.monotonic_revision")
+        ))));
+        let base = capsule_of(&health_with_situation(situation.snapshot(), vec![], vec![]));
+        assert!(applied(situation.apply(relation_event(
+            "feed",
+            4,
+            subject.clone(),
+            "health.facet",
+            "process",
+            "health.attributed_to",
+            "health.application",
+            "app",
+            4,
+            ObservationLevel::Deduced,
+            BasisRef::rule("situation.monotonic_revision")
+        ))));
+        assert!(applied(situation.declare_source(src("feed2"))));
+        assert!(applied(situation.apply(entity_event(
+            "feed2",
+            1,
+            subject.clone(),
+            "health.application",
+            "app",
+            5,
+            ObservationLevel::Observed,
+            BasisRef::source("situation.feed")
+        ))));
+        let next_health = health_with_situation(situation.snapshot(), vec![], vec![]);
+        let next = capsule_of(&next_health);
+        let delta = next.delta_since(&base).expect("delta mismo ámbito");
+        assert!(delta.entries.is_empty(), "{delta:?}");
+        assert_eq!(delta.reaffirmed_without_material_change, 2);
+        assert_eq!(delta.suppressed_without_hypothesis, 0);
+        assert_eq!(delta.from_revision, base.revision);
+        assert!(delta.to_revision > delta.from_revision);
+        assert!(
+            delta.to_json().contains("\"entries\":[]"),
+            "{}",
+            delta.to_json()
+        );
+    }
+
+    #[test]
+    fn delta_entrega_hipotesis_retirada_y_atribucion_deducida() {
+        // AC1+AC2: perder la fuente de una entidad deducida
+        // retira la hipótesis (se entrega `removed` con su
+        // origen), y perder la atribución deducida de un
+        // error también (material por atribución, aunque el
+        // item siga `observed`). La cobertura ausente nueva
+        // no es hipótesis: queda suprimida y contada.
+        let subject = identity("app-a", "win-1", 4242, 777);
+        let applied = |outcome: ApplyOutcome| matches!(outcome, ApplyOutcome::Applied { .. });
+        let mut situation = Situation::new();
+        assert!(applied(situation.declare_source(src("feed"))));
+        assert!(applied(situation.declare_source(src("feed2"))));
+        assert!(applied(situation.apply(entity_event(
+            "feed",
+            1,
+            subject.clone(),
+            "health.application",
+            "app",
+            1,
+            ObservationLevel::Observed,
+            BasisRef::source("situation.feed")
+        ))));
+        assert!(applied(situation.apply(entity_event(
+            "feed",
+            2,
+            subject.clone(),
+            "health.facet",
+            "process",
+            2,
+            ObservationLevel::Verified,
+            BasisRef::evidence("situation.source_present")
+        ))));
+        assert!(applied(situation.apply(relation_event(
+            "feed",
+            3,
+            subject.clone(),
+            "health.facet",
+            "process",
+            "health.attributed_to",
+            "health.application",
+            "app",
+            3,
+            ObservationLevel::Deduced,
+            BasisRef::rule("situation.monotonic_revision")
+        ))));
+        assert!(applied(situation.apply(entity_event(
+            "feed2",
+            1,
+            subject.clone(),
+            "health.facet",
+            "queue",
+            4,
+            ObservationLevel::Deduced,
+            BasisRef::rule("situation.monotonic_revision")
+        ))));
+        let trace_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let trace_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let base_health = health_with_situation(
+            situation.snapshot(),
+            vec![error(trace_a, "00000000000000e1", "service_identity")],
+            vec![error(trace_b, "00000000000000e2", "unattributed")],
+        );
+        let base = capsule_of(&base_health);
+        let removed_ref = base
+            .items
+            .iter()
+            .find(|item| item.kind == "entity" && item.summary.contains("\"entity_id\":\"queue\""))
+            .expect("entidad deducida de feed2 presente")
+            .reference
+            .clone();
+        assert!(applied(situation.report_source_missing(&src("feed2"))));
+        let next_health = health_with_situation(
+            situation.snapshot(),
+            vec![],
+            vec![
+                error(trace_a, "00000000000000e1", "unattributed"),
+                error(trace_b, "00000000000000e2", "unattributed"),
+            ],
+        );
+        let next = capsule_of(&next_health);
+        let delta = next.delta_since(&base).expect("delta mismo ámbito");
+        assert_eq!(delta.entries.len(), 2, "{delta:?}");
+        assert_eq!(delta.suppressed_without_hypothesis, 1);
+        assert_eq!(delta.reaffirmed_without_material_change, 0);
+        let removed = delta
+            .entries
+            .iter()
+            .find(|entry| entry.reference == removed_ref)
+            .expect("retirada entregada");
+        assert_eq!(removed.change, DeltaChange::Removed);
+        assert_eq!(removed.level, Some(ObservationLevel::Deduced));
+        assert_eq!(
+            removed.basis,
+            BasisRef::rule("situation.monotonic_revision")
+        );
+        assert_eq!(removed.previous_level, None);
+        assert_eq!(removed.subject_revision, Some(4));
+        assert_eq!(removed.origin, "feed2");
+        assert_eq!(removed.revision, delta.to_revision);
+        let attribution = delta
+            .entries
+            .iter()
+            .find(|entry| entry.kind == "error")
+            .expect("cambio de atribución entregado");
+        assert_eq!(attribution.change, DeltaChange::Changed);
+        assert_eq!(
+            attribution.reference,
+            format!("x-{trace_a}-00000000000000e1")
+        );
+        assert_eq!(attribution.level, Some(ObservationLevel::Observed));
+        assert_eq!(
+            attribution.previous_level,
+            Some(Some(ObservationLevel::Observed))
+        );
+        assert_eq!(attribution.subject_revision, None);
+        assert_eq!(attribution.origin, "health.trace_spans");
+        // La retirada no se amplía (ya no está en la cápsula
+        // actual); el error atribuido sí, con autorización.
+        let removed_expand = delta.expand(&next, &removed_ref, Some(&auth_sess_a()));
+        assert!(!removed_expand.expanded, "{removed_expand:?}");
+        assert_eq!(
+            removed_expand.expand_denied_reason,
+            Some("referencia_retirada")
+        );
+        let error_expand =
+            delta.expand(&next, &attribution.reference.clone(), Some(&auth_sess_a()));
+        assert!(error_expand.expanded, "{error_expand:?}");
+        let detail = error_expand.detail.expect("detalle ampliado");
+        assert!(detail.contains(trace_a), "{detail}");
+        assert!(
+            detail.contains("\"attribution_level\":\"absent\""),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn delta_entre_ambitos_distintos_es_error_declarado() {
+        // AC1: otra sesión, otro sujeto o una base futura no
+        // se mezclan; la misma revisión entrega delta vacío.
+        let health = rich_health();
+        let base = capsule_of(&health);
+        let same = base.delta_since(&base).expect("misma revisión");
+        assert!(same.entries.is_empty());
+        assert_eq!(same.from_revision, same.to_revision);
+        assert_eq!(same.suppressed_without_hypothesis, 0);
+        assert_eq!(same.reaffirmed_without_material_change, 0);
+        let other_session = build(CapsuleInputs {
+            health: &health,
+            session_instance: "sess-b",
+            raw_context_bytes: 0,
+            approved_evidence: None,
+        });
+        let session_error = base.delta_since(&other_session).unwrap_err();
+        assert_eq!(
+            session_error,
+            CapsuleDeltaError::SessionMismatch {
+                previous_session: "sess-b".to_string(),
+                current_session: "sess-a".to_string(),
+            }
+        );
+        assert_eq!(session_error.code(), "capsule_session_mismatch");
+        let mut foreign = rich_health();
+        foreign.identity = identity("app-b", "win-9", 9999, 111);
+        let foreign_capsule = capsule_of(&foreign);
+        let subject_error = base.delta_since(&foreign_capsule).unwrap_err();
+        assert_eq!(subject_error, CapsuleDeltaError::SubjectMismatch);
+        assert_eq!(subject_error.code(), "capsule_subject_mismatch");
+        let mut future = base.clone();
+        future.revision += 10;
+        assert_eq!(
+            base.delta_since(&future),
+            Err(CapsuleDeltaError::BaselineAhead {
+                previous_revision: future.revision,
+                current_revision: base.revision,
+            })
+        );
+    }
+
+    #[test]
+    fn referencia_solo_se_amplia_con_autorizacion_de_la_sesion() {
+        // AC3: el contenido de una referencia entregada solo
+        // viaja con la autorización de esta sesión y en la
+        // revisión del delta; los consumidores actuales
+        // (`item`/`page`/`project_semantics`/`to_json`) no
+        // cambian.
+        let fixture = delta_fixture();
+        let delta = &fixture.delta;
+        let expanded = delta.expand(&fixture.next, &fixture.relation_ref, Some(&auth_sess_a()));
+        assert!(expanded.expanded, "{expanded:?}");
+        assert_eq!(expanded.kind, Some("relation"));
+        assert_eq!(expanded.level, Some(ObservationLevel::Verified));
+        assert_eq!(expanded.revision, delta.to_revision);
+        assert!(
+            expanded
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("\"relation_kind\":\"health.attributed_to\"")),
+            "{expanded:?}"
+        );
+        assert!(
+            expanded
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("\"view\"")),
+            "{expanded:?}"
+        );
+        let denied_cases = [
+            (
+                delta.expand(&fixture.next, &fixture.relation_ref, None),
+                "sin_autorizacion",
+            ),
+            (
+                delta.expand(
+                    &fixture.next,
+                    &fixture.relation_ref,
+                    SessionExpansionAuthorization::for_session("sess-b").as_ref(),
+                ),
+                "sesion_no_coincide",
+            ),
+            (
+                delta.expand(&fixture.base, &fixture.relation_ref, Some(&auth_sess_a())),
+                "revision_no_coincide",
+            ),
+            (
+                delta.expand(&fixture.next, &fixture.tool_ref, Some(&auth_sess_a())),
+                "referencia_no_entregada",
+            ),
+        ];
+        for (denied, reason) in denied_cases {
+            assert!(!denied.expanded, "{denied:?}");
+            assert_eq!(denied.expand_denied_reason, Some(reason));
+            assert_eq!(denied.revision, delta.to_revision);
+            let json = denied.to_json();
+            assert!(!json.contains("\"detail\""), "{json}");
+            assert!(!json.contains("health.attributed_to"), "{json}");
+            assert!(
+                json.contains(&format!("\"expand_denied_reason\":\"{reason}\"")),
+                "{json}"
+            );
+        }
+        // Etiqueta cruzada tras la entrega: no se amplía.
+        let mut stale = fixture.next.clone();
+        for item in stale
+            .items
+            .iter_mut()
+            .filter(|item| item.reference == fixture.relation_ref)
+        {
+            item.basis = BasisRef::rule("situation.monotonic_revision");
+        }
+        let crossed = delta.expand(&stale, &fixture.relation_ref, Some(&auth_sess_a()));
+        assert!(!crossed.expanded, "{crossed:?}");
+        assert_eq!(crossed.expand_denied_reason, Some("nivel_base_no_coincide"));
+        // Consumidores actuales intactos sobre la misma cápsula.
+        let item = fixture
+            .next
+            .item(&fixture.relation_ref)
+            .expect("item actual resuelve como antes")
+            .clone();
+        let page = fixture.next.page(0, 2048).expect("página actual");
+        assert!(page.contains("\"schema\":\"begira-capsule\""), "{page}");
+        assert!(page.contains("\"schema_version\":1"), "{page}");
+        let projection = fixture.next.project_semantics(
+            &fixture.relation_ref,
+            item.level,
+            &item.basis,
+            Some(&auth_sess_a()),
+        );
+        assert!(projection.expanded, "{projection:?}");
+        assert_eq!(
+            projection.category.as_deref(),
+            Some("relation.health.attributed_to")
+        );
+        assert!(fixture.next.to_json().contains("\"schema_version\":1"));
     }
 }
