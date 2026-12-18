@@ -8,6 +8,24 @@
 //! conserva el resultado tras terminar el comando; revocar el acceso
 //! lo expira sin matar al comando.
 //!
+//! Roles (BEG-072), para leer la ayuda y el anuncio sin mezclarlos:
+//! el **propietario** es quien comparte su sesión (`run`, y por su
+//! socket la revocación); el **observador** consulta en solo lectura
+//! (`status`, `wait`, `screen`, `events`, … por el socket, o las
+//! herramientas `get_*` de MCP, o el consumo GET de una sesión de
+//! Shoulder ya compartida). La **escritura consentida** hacia la PTY
+//! es solo el turno delegado y revocable de BEG-022 (`turn grant` /
+//! `effect` / `reconcile` / `return`) y el tecleo humano local de
+//! BEG-055 en la terminal propia de `run --pty`: ninguna ruta de
+//! consulta escribe en la PTY. Límite declarado: la separación en el
+//! socket local es por rol e intención, no por autenticación — el
+//! socket nace `0600` y quien tenga acceso local a esa ruta (el mismo
+//! usuario) puede llamar cualquier ruta publicada, incluida la
+//! revocación; el titular del turno se autodeclara. La lectura
+//! estricta sí es estructural en las superficies sin socket del
+//! propietario: MCP (`begira mcp`), remoto invitado (BEG-036) y el
+//! adaptador de Shoulder (BEG-006) no exponen verbo de escritura.
+//!
 //! Subcomandos: run, serve (interno), status, wait, revoke, process (BEG-028), mark,
 //! evidence, discard, screen, resize, events, guide, shoulder, pipelinek (BEG-016,
 //! lector de ejecuciones de PipelineK), tab-host (BEG-007,
@@ -172,6 +190,29 @@ fn print_help() {
     println!(
         "begira {} — compartir la espera de un comando local (socket Unix, solo lectura)\n\
          \n\
+         Roles (BEG-072) — lee cada línea con su clase antes de llamarla:\n\
+         \x20  PROPIETARIO (quien comparte): run; por su socket local, revocar.\n\
+         \x20  CONSULTA del observador (solo lectura, sin escribir en la PTY):\n\
+         \x20    status, wait, process, pressure, screen, events, evidence,\n\
+         \x20    marks, guide/uat en GET, MCP get_* y shoulder (solo GET).\n\
+         \x20  REVOCACIÓN (el propietario retira el acceso): revoke\n\
+         \x20    (DELETE /revoke), turn revoke y remote revoke/invite DELETE.\n\
+         \x20  ESCRITURA CONSENTIDA hacia la PTY (solo con --pty): el turno\n\
+         \x20    delegado (begira turn grant/effect/reconcile/return) y el\n\
+         \x20    tecleo humano local en la terminal propia de run --pty.\n\
+         \x20  Control local (supervisor, no teclea en la PTY): mark, discard,\n\
+         \x20    resize, guide start/hint/pause/resume/abandon, uat start/help,\n\
+         \x20    finding, pressure pause/resume, domain y trazas.\n\
+         \x20  Límite: en el socket local (0600) la clase es por rol/intención,\n\
+         \x20  no autenticación por cliente; quien tenga la ruta puede llamar\n\
+         \x20  cualquier ruta publicada. MCP, remoto invitado y Shoulder sí\n\
+         \x20  son solo lectura por construcción (sin verbo de escritura).\n\
+         \x20  Errores comunes del socket: 404 not_found (ruta desconocida),\n\
+         \x20  405 method_not_allowed (método no admitido por la ruta),\n\
+         \x20  400 bad_request (parámetros inválidos), 409 pty_not_enabled\n\
+         \x20  (sin --pty en /screen, /events, /guide*, /uat*, /turn*, /resize)\n\
+         \x20  y 409 cursor_ahead (cursor de /events por delante de la cabeza).\n\
+         \n\
          begira run [--socket RUTA] [--retain-secs N] [--pty] [--cols N] [--rows N] [--end-pattern TEXTO] [--prompt-pattern TEXTO] [--silence-ms N] [--obi-service NOMBRE] [--obi-producer ETIQUETA] [--findings-dir DIR] -- <comando> [argumentos...]\n\
          \x20   Ejecuta el comando en un supervisor desacoplado, imprime una única\n\
          \x20   instrucción de descubrimiento local y espera su resultado.\n\
@@ -184,14 +225,17 @@ fn print_help() {
          \x20   --end-pattern/--prompt-pattern TEXTO (literales) y --silence-ms N\n\
          \x20   (defecto 5000) configuran los indicios de fin de comando (BEG-003).\n\
          \n\
-         begira status --socket RUTA      Estado actual: running | finished (JSON)\n\
+         begira status --socket RUTA      CONSULTA: estado actual: running | finished (JSON)\n\
          begira wait   --socket RUTA [--timeout-ms N]\n\
          \x20                                 Espera (o hasta N ms) y muestra el resultado JSON:\n\
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"success\",\"code\":0}}\n\
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"exit_code\",\"code\":N}}\n\
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":N}}\n\
-         begira revoke --socket RUTA      Retira el acceso: la referencia caduca y el\n\
-         \x20                                 comando sigue ejecutándose.\n\
+         begira revoke --socket RUTA      REVOCACIÓN (propietario): DELETE /revoke retira\n\
+         \x20                                 el acceso ({{\"state\":\"revoked\"}}), la referencia\n\
+         \x20                                 caduca al des-enlazar el socket y el comando\n\
+         \x20                                 sigue ejecutándose (sin --pty; con --pty el\n\
+         \x20                                 hijo puede recibir SIGHUP al quedarse sin PTY).\n\
          begira process --socket RUTA     Proceso observado (BEG-028): instancia del hijo\n\
          \x20                                 (pid, arranque, ámbito cgroup), veredicto\n\
          \x20                                 (alive/finished/replaced/unknown; si el PID\n\
@@ -260,7 +304,8 @@ fn print_help() {
          \x20                                 hay entrega, publicación ni escritura. No abre tareas.\n\
          \n\
          begira turn --socket RUTA grant --holder H --action A --rev N [--ttl-ms T]\n\
-         \x20                                 Cede UN único turno revocable (--pty): arriendo\n\
+         \x20                                 ESCRITURA CONSENTIDA (delegada, --pty): cede UN\n\
+         \x20                                 único turno revocable: arriendo\n\
          \x20                                 ligado a destino, acción prevista, revisión de\n\
          \x20                                 pantalla, vencimiento y generación. Un segundo\n\
          \x20                                 escritor recibe conflicto (turn_held), sin cola.\n\
@@ -270,6 +315,16 @@ fn print_help() {
          \x20                                 --action A --rev N --seq S --data TEXTO\n\
          \x20                                 Envía TEXTO a la PTY revalidando el arriendo;\n\
          \x20                                 queda incierto hasta reconciliar observando.\n\
+         \x20                                 Resultado: grant da token+generation (una vez);\n\
+         \x20                                 effect deja el envío uncertain hasta reconcile\n\
+         \x20                                 applied|not_applied. Errores (409 salvo aviso):\n\
+         \x20                                 turn_held, stale_revision, foreground_changed,\n\
+         \x20                                 uncertain_pending, stale_seq, destination_ o\n\
+         \x20                                 action_mismatch, no_turn/turn_denied;\n\
+         \x20                                 foreground_unknown es 500 (falla cerrado sin\n\
+         \x20                                 enviar) y parámetro inválido es 400 bad_request.\n\
+         \x20                                 Sin --pty: 409 pty_not_enabled. El titular se\n\
+         \x20                                 autodeclara; las teclas nunca entran en evidencia.\n\
          begira turn --socket RUTA reconcile --token T --generation G --seq S\n\
          \x20                                 --verdict applied|not_applied\n\
          \x20                                 applied desbloquea el siguiente efecto;\n\
@@ -277,7 +332,8 @@ fn print_help() {
          \x20                                 a ciegas: repetir exige un turno nuevo).\n\
          begira turn --socket RUTA return --token T --generation G\n\
          begira turn --socket RUTA revoke --generation G [--token T]\n\
-         \x20                                 Devolver/revocar cancela lo no enviado sin\n\
+         \x20                                 REVOCACIÓN del turno (intervención humana):\n\
+         \x20                                 devolver/revocar cancela lo no enviado sin\n\
          \x20                                 interrumpir lo ya enviado. Si el programa en\n\
          \x20                                 primer plano cambió, no se envían teclas.\n\
          \n\
@@ -291,9 +347,11 @@ fn print_help() {
          begira shoulder output  --url URL [--since N] [--state FICHERO]\n\
          begira shoulder wait    --url URL [--idle] [--pattern REGEX] [--quiet S]\n\
          \x20                                 [--timeout S] [--since N] [--state FICHERO]\n\
-         \x20                                 Consume (solo GET, rutas conocidas) la sesión.\n\
+         \x20                                 CONSULTA: consume (solo GET, rutas conocidas)\n\
+         \x20                                 la sesión ya compartida, conservándola intacta.\n\
          begira shoulder disconnect --url URL [--state FICHERO]\n\
-         \x20                                 Invalida el acceso local sin tocar la sesión\n\
+         \x20                                 No es revocación del servidor: invalida el\n\
+         \x20                                 acceso local sin tocar la sesión\n\
          \x20                                 original (sin peticiones al servidor).\n\
          \x20                                 Transporte Unix: --unix-socket RUTA + --url\n\
          \x20                                 http://shoulder/TOKEN (o --token TOKEN).\n\
@@ -515,9 +573,11 @@ fn print_help() {
          \x20                                Compara recorridos por canal (BEG-011) desde JSONL por stdin (operacion, canal, intento, actor, version, resultado, evidencia; el agente además herramienta_anunciada y ejecuciones_herramienta): resultado por canal con identidad propia, discrepancias tipadas (teclado_inalcanzable, canal_pendiente, agente_anunciado_no_ejecutado) y silencio sin invocaciones. Por defecto espera raton,teclado,agente; lector solo si se declara y sin intento queda pendiente.\n\
          \n\
          Con curl (desde otra shell), sustituyendo RUTA por la del mensaje inicial:\n\
-         \x20   curl --unix-socket RUTA http://localhost/status\n\
-         \x20   curl --unix-socket RUTA http://localhost/wait\n\
-         \x20   curl -X DELETE --unix-socket RUTA http://localhost/revoke\n\
+         \x20   CONSULTA (observador): curl --unix-socket RUTA http://localhost/status\n\
+         \x20   CONSULTA (observador): curl --unix-socket RUTA http://localhost/wait\n\
+         \x20   REVOCACIÓN (propietario): curl -X DELETE --unix-socket RUTA http://localhost/revoke\n\
+         \x20   ESCRITURA CONSENTIDA: sin ruta de consulta; solo begira turn (arriba)\n\
+         \x20     o el tecleo en la terminal propia de run --pty. Un GET nunca escribe.\n\
          \x20   curl -X POST --unix-socket RUTA http://localhost/mark\n\
          \x20   curl --unix-socket RUTA http://localhost/evidence\n\
          \x20   curl -X DELETE --unix-socket 'RUTA' 'http://localhost/mark?id=1'\n\
@@ -1836,38 +1896,47 @@ fn cmd_run(args: &[String]) -> i32 {
         None
     };
 
-    // Única instrucción de descubrimiento local (una línea por stderr).
+    // Única instrucción de descubrimiento local (una línea por stderr),
+    // con las clases de BEG-072 etiquetadas en el propio anuncio:
+    // consulta (observador), revocación (propietario) y, solo con
+    // --pty, escritura consentida (turno delegado o tecleo humano).
     let screen_hint = if pty_size.is_some() {
         let typing_hint = if human_writes {
-            " · teclea aquí: tu teclado escribe en la sesión y tu entrada \
-             no se comunica a los observadores"
+            " · escritura consentida (tecleo humano local): teclea aquí, \
+             tu teclado escribe en la sesión y tu entrada no se comunica \
+             a los observadores"
         } else {
-            ""
+            " · escritura consentida (delegada, turno revocable): begira turn \
+             --socket <socket> grant/effect/reconcile/return (ver begira help)"
         };
         format!(
-            " · pantalla: curl --unix-socket {} http://localhost/screen \
-             · avisos de fin de comando: curl --unix-socket {} \
-             http://localhost/events · guía local de un paso: \
-             begira guide --socket {} --start --expected-dir DIRECTORIO{}",
+            " · consulta (observador): pantalla: curl --unix-socket {} \
+             http://localhost/screen · avisos de fin de comando: \
+             curl --unix-socket {} http://localhost/events · guía local \
+             de un paso: begira guide --socket {} --start \
+             --expected-dir DIRECTORIO{}",
             socket.display(),
             socket.display(),
             socket.display(),
             typing_hint
         )
     } else {
-        String::new()
+        " · escritura consentida: ninguna sin --pty (sin turno ni tecleo; \
+         /screen, /events y /turn* responden 409 pty_not_enabled)"
+            .to_string()
     };
     eprintln!(
-        "begira listo: vigila este comando sin depender de esta terminal — estado: \
+        "begira listo: vigila este comando sin depender de esta terminal — \
+         consulta (observador, solo lectura): estado: \
          curl --unix-socket {} http://localhost/status · espera: \
-         curl --unix-socket {} http://localhost/wait · revocar acceso: \
-         curl -X DELETE --unix-socket {} http://localhost/revoke · \
-         proceso y presión del grupo: \
-         curl --unix-socket {} http://localhost/process · \
-         marcar «aquí me he perdido»: \
-         curl -X POST --unix-socket {} http://localhost/mark · \
-         compartir en solo lectura con otra máquina (opcional, apagado \
-         por defecto): begira remote invite --socket {} --recipient ID{}",
+         curl --unix-socket {} http://localhost/wait · proceso y presión \
+         del grupo: curl --unix-socket {} http://localhost/process · \
+         revocación (propietario): curl -X DELETE --unix-socket {} \
+         http://localhost/revoke · control local del propietario: marcar \
+         «aquí me he perdido»: curl -X POST --unix-socket {} \
+         http://localhost/mark · compartir en solo lectura con otra \
+         máquina (consulta remota, opcional, apagado por defecto): \
+         begira remote invite --socket {} --recipient ID{}",
         socket.display(),
         socket.display(),
         socket.display(),
