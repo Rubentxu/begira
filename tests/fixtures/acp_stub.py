@@ -8,7 +8,8 @@ session/cancel. Argumentos `clave=valor`:
 
   protocol     protocolVersion a responder en initialize (defecto 1)
   name, version  agentInfo a declarar
-  mode         explain|cancel|late_cancel|ignore_cancel|fs_probe (defecto explain)
+  mode         explain|cancel|late_cancel|ignore_cancel|fs_probe|die_on_cancel|hang (defecto explain)
+  gpid_log     ruta donde `hang` anota el pid de su proceso nieto vivo
   external     lista separada por comas para _meta.begira.externalCapabilities
   external_empty 1 declara _meta.begira.externalCapabilities = [] (explícito vacío)
   strict_guarantee 1 declara _meta."begira.strictObserverGuarantee": true
@@ -23,7 +24,9 @@ Log (una línea por hecho):
 """
 
 import json
+import subprocess
 import sys
+import time
 
 ARGS = {}
 for a in sys.argv[1:]:
@@ -40,6 +43,7 @@ EXTERNAL_EMPTY = ARGS.get("external_empty", "0") == "1"
 STRICT_GUARANTEE = ARGS.get("strict_guarantee", "0") == "1"
 MCP_CONTEXT = ARGS.get("mcp_context", "0") == "1"
 LOG = ARGS.get("log", "")
+GPID_LOG = ARGS.get("gpid_log", "")
 SESSION_ID = "sess-stub-1"
 
 
@@ -247,6 +251,52 @@ def run_ignore_cancel(rid):
     prompt_response(rid, "end_turn")
 
 
+def run_die_on_cancel(rid):
+    # BEG-080: al recibir session/cancel el agente muere sin acusar
+    # (EOF sin respuesta al prompt). La intención de cancelar de la
+    # persona debe sobrevivir a ese EOF y quedar como solicitada no
+    # confirmada e incierta, no como abandono espontáneo.
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "msg-1",
+        "content": {"type": "text", "text": "Trabajando en la explicación…"},
+    })
+    while True:
+        req = read_req()
+        if req is None:
+            return
+        if req.get("method") == "session/cancel":
+            break
+    log("cancel_seen")
+    sys.exit(0)
+
+
+def run_hang(rid):
+    # BEG-080 AC3: el agente nunca responde al prompt, ni siquiera
+    # tras session/cancel, y deja un proceso nieto vivo en su grupo.
+    # El cliente debe terminar dentro de plazo, sin dejar al nieto
+    # pendiente, y declarar el desenlace incierto.
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "msg-1",
+        "content": {"type": "text", "text": "Trabajando en la explicación…"},
+    })
+    while True:
+        req = read_req()
+        if req is None:
+            return
+        if req.get("method") == "session/cancel":
+            break
+    log("cancel_seen")
+    grandchild = subprocess.Popen(["sleep", "15"])
+    if GPID_LOG:
+        with open(GPID_LOG, "w") as fh:
+            fh.write(str(grandchild.pid))
+    log("grandchild_pid=%d" % grandchild.pid)
+    while True:
+        time.sleep(60)
+
+
 def run_fs_probe(rid):
     # Pide un fichero al cliente pese a que este no anunció fs: el
     # cliente Begira debe negarlo (-32601) sin leer nada.
@@ -320,6 +370,10 @@ def main():
                 run_late_cancel(rid)
             elif MODE == "ignore_cancel":
                 run_ignore_cancel(rid)
+            elif MODE == "die_on_cancel":
+                run_die_on_cancel(rid)
+            elif MODE == "hang":
+                run_hang(rid)
             elif MODE == "cancel":
                 run_cancel(rid)
             elif MODE == "fs_probe":

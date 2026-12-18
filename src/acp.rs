@@ -100,11 +100,12 @@
 //!   operativo (fuera de alcance).
 //!
 //! Códigos de salida de `begira acp`: 0 turno completado; 3 turno
-//! cancelado a petición (`stopReason:"cancelled"`) o cancelación
-//! solicitada no confirmada (el agente cerró el turno pese a la
-//! petición: así se distingue en `state`/`cancellation`); 1 degradado
-//! o no disponible (sin sesión ACP; la sesión HTTP sigue intacta);
-//! 2 uso incorrecto (lo gestiona `main`).
+//! cancelado a petición (`stopReason:"cancelled"`, confirmado) o
+//! cancelación solicitada no confirmada —el agente cerró el turno
+//! pese a la petición, o no respondió y el desenlace queda marcado
+//! `outcome_uncertain:true` (BEG-080)—; 1 degradado o no disponible
+//! (sin sesión ACP o turno fallido sin cancelación pedida; la
+//! sesión HTTP sigue intacta); 2 uso incorrecto (lo gestiona `main`).
 //!
 //! Reacción antes del fin del turno (BEG-060): cada línea se emite
 //! por el sumidero en vivo (`run_turn` recibe `live`) en el momento
@@ -128,6 +129,25 @@
 //! declara en cada resumen (`http_alternative_available` cuando hay
 //! `--socket`): sigue disponible tras cancelar y ante un agente
 //! incompatible, sin afirmar capacidades ACP inexistentes.
+//!
+//! Grupo de proceso del hijo y conservación de la intención
+//! (BEG-080, seguimiento de la auditoría 2026-12-18): el agente se
+//! lanza en **su propio grupo de proceso** (`setpgid` pre-exec), así
+//! el Ctrl-C de la pseudoterminal —que el núcleo entrega al grupo en
+//! primer plano— alcanza solo a este cliente y no mata al agente
+//! antes de poder enviarle `session/cancel`. La intención de
+//! cancelar pedida por la persona se **engancha** (`cancel_requested`
+//! con su `cancel_source`, primera causa que llega) y persiste
+//! aunque el siguiente hecho sea un EOF, un fallo de escritura o un
+//! timeout: jamás se degrada a «abandono espontáneo» (`none`). Un
+//! turno produce **como máximo una** notificación `session/cancel`
+//! (un único intento), y solo se declara `confirmed` si el agente
+//! acusa con `stopReason:"cancelled"`; sin acuse el desenlace es
+//! `requested_unconfirmed` con `outcome_uncertain:true` explícito.
+//! Al terminar, el guardián señaliza a **todo el grupo** del hijo
+//! (no solo al líder) y lo espera, acotado por el timeout del turno:
+//! el agente que no responde muere dentro de plazo y no quedan
+//! procesos hijos o nietos pendientes.
 //!
 //! Sin dependencias externas: la codificación JSON única de
 //! `jsonwire` (BEG-066), como BEG-020/BEG-021.
@@ -788,14 +808,72 @@ enum ServerMsg {
     TooLong,
 }
 
-/// Mata al agente al soltar el guardián: un turno, un proceso.
+/// SIGKILL numérico para `killpg` (el `Child::kill` de std usa el mismo).
+const SIGKILL: i32 = 9;
+
+/// Pone al hijo en su propio grupo de proceso (`setpgid(0,0)` antes
+/// del exec): el Ctrl-C de una pseudoterminal llega al grupo en
+/// primer plano —este cliente— y ya no mata directamente al agente,
+/// que puede así recibir y acusar el `session/cancel` (BEG-080 AC1).
+/// En plataformas sin Unix no hace nada.
+#[cfg(unix)]
+fn put_child_in_own_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+    }
+    // SAFETY: la clausura solo invoca setpgid(2), segura en contexto
+    // pre-exec; si falla, el spawn falla con el error del sistema y
+    // jamás se opera con un grupo equivocado.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn put_child_in_own_group(_cmd: &mut Command) {}
+
+/// Termina al grupo completo del hijo y espera al líder: un turno,
+/// un grupo de procesos, sin nietos pendientes (BEG-080 AC3).
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        terminate_child_group(&mut self.0);
     }
+}
+
+#[cfg(unix)]
+fn terminate_child_group(child: &mut Child) {
+    extern "C" {
+        fn killpg(pgid: i32, sig: i32) -> i32;
+    }
+    let pid = child.id() as i32;
+    if pid > 1 {
+        // SAFETY: `put_child_in_own_group` hizo del pid el pgid del
+        // grupo antes del exec, y el hijo aún no ha sido cosechado
+        // (este guardián es quien espera), así que ni el pid ni el
+        // pgid pueden haberse reutilizado. Si el grupo ya no existe
+        // (líder y nietos muertos), `killpg` falla sin efecto y el
+        // `kill` directo siguiente cubre al líder rezagado que aún
+        // no hubiera ejecutado su `setpgid` en una salida inmediata.
+        // Ojo: `killpg` recibe el pgid positivo (a diferencia de
+        // `kill(-pgid, …)`); aquí pgid == pid por el `setpgid` previo.
+        let _ = unsafe { killpg(pid, SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminate_child_group(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn spawn_reader(stdout: ChildStdout) -> Receiver<ServerMsg> {
@@ -881,13 +959,47 @@ fn restore_person_signal_watch(prev: (usize, usize)) {
     }
 }
 
+/// Engancha la intención de cancelar (BEG-080 AC1): la primera
+/// causa que llega queda como `source` y el flag jamás vuelve a
+/// `false` en el turno, aunque el siguiente hecho sea un EOF, un
+/// fallo de escritura o un timeout. Devuelve `true` solo en el
+/// enganche nuevo. Sin este latch, un EOF que ganaba la carrera al
+/// sondeo de la señal borraba la petición de la persona y el turno
+/// se presentaba como abandono espontáneo del agente.
+fn latch_cancel(
+    requested: &mut bool,
+    source: &mut Option<&'static str>,
+    new_source: &'static str,
+) -> bool {
+    let newly = !*requested;
+    *requested = true;
+    if source.is_none() {
+        *source = Some(new_source);
+    }
+    newly
+}
+
+/// Engancha la señal de la persona si ya llegó; devuelve si fue un
+/// enganche nuevo. Se invoca en las salidas del bucle del turno por
+/// EOF o línea demasiado larga, y una última vez —en salidas con
+/// error— antes de restaurar el manejador previo.
+fn latch_person_cancel(requested: &mut bool, source: &mut Option<&'static str>) -> bool {
+    if PERSON_CANCEL.load(Ordering::SeqCst) {
+        latch_cancel(requested, source, "person_signal")
+    } else {
+        false
+    }
+}
+
 /// Estado de la cancelación pedida por la persona (puro): `none`
-/// (no se pidió), `confirmed` (el agente respondió `cancelled`) o
+/// (no se pidió), `confirmed` (el agente acusa `cancelled`) o
 /// `requested_unconfirmed` (respondió otra cosa, o nada: el turno
-/// terminó en error tras pedirla). Nunca se confunde lo solicitado
-/// con lo confirmado (BEG-060 AC#3).
-pub fn cancellation_state(cancel_sent: bool, stop_reason: Option<&str>) -> &'static str {
-    if !cancel_sent {
+/// terminó en error tras pedirla). Confirmar exige el acuse del
+/// agente (`stopReason:"cancelled"`) además de la petición
+/// enganchada (BEG-080 AC2); nunca se confunde lo solicitado con lo
+/// confirmado (BEG-060 AC#3).
+pub fn cancellation_state(cancel_requested: bool, stop_reason: Option<&str>) -> &'static str {
+    if !cancel_requested {
         "none"
     } else if stop_reason == Some("cancelled") {
         "confirmed"
@@ -1066,6 +1178,7 @@ fn final_entry(
     cancelled_requested: bool,
     cancellation: &str,
     cancel_source: Option<&str>,
+    outcome_uncertain: bool,
     turns_sent: u64,
     counters: &Counters,
     has_socket: bool,
@@ -1120,6 +1233,11 @@ fn final_entry(
                 .map(|s| Json::Str(s.to_string()))
                 .unwrap_or(Json::Null),
         ),
+        // Sin acuse del agente tras pedir la cancelación, el
+        // desenlace real queda incierto y se dice explícito
+        // (BEG-080 AC3), nunca disfrazado de completado ni de
+        // abandono espontáneo.
+        ("outcome_uncertain".into(), Json::Bool(outcome_uncertain)),
         (
             "late_updates_after_cancel".into(),
             Json::Num(counters.late_updates_after_cancel as f64),
@@ -1211,6 +1329,7 @@ fn finish_abort(
         false,
         "none",
         None,
+        false,
         0,
         counters,
         has_socket,
@@ -1339,13 +1458,17 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
         };
         return finish_abort(present, abort, None, &pending_mcp, &counters, has_socket);
     };
-    let mut child = match Command::new(prog)
+    let mut command = Command::new(prog);
+    command
         .args(rest)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    // BEG-080 AC1: grupo propio para el hijo (ver `ChildGuard` al
+    // terminar). Sin esto, el Ctrl-C de la PTY mataba al agente en
+    // el mismo grupo en primer plano antes del `session/cancel`.
+    put_child_in_own_group(&mut command);
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(_) => {
             let abort = Abort::Unavailable {
@@ -1585,6 +1708,12 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
     // y no reanuda el turno ni se presenta como vigente (BEG-060).
     let prev_signals = install_person_signal_watch();
     let cancel_at = cfg.cancel_after.map(|d| Instant::now() + d);
+    // BEG-080: la intención se engancha una sola vez y persiste
+    // (incluso con EOF); el envío se intenta como máximo una vez.
+    // `cancel_sent` solo dice que la escritura llegó al agente: la
+    // confirmación exige además su acuse `cancelled` (ver abajo).
+    let mut cancel_requested = false;
+    let mut cancel_attempted = false;
     let mut cancel_sent = false;
     let mut cancel_source: Option<&'static str> = None;
     let mut last_rx = Instant::now();
@@ -1592,40 +1721,45 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
     let mut turn_error: Option<(Json, String)> = None;
     'turn: loop {
         let now = Instant::now();
-        if !cancel_sent {
-            let by_signal = PERSON_CANCEL.load(Ordering::SeqCst);
-            let by_deadline = cancel_at.map(|at| now >= at).unwrap_or(false);
-            if by_signal || by_deadline {
-                let source: &'static str = if by_signal {
-                    "person_signal"
-                } else {
-                    "deadline"
-                };
-                if !send_cancel_notification(&mut stdin, &session_id) {
-                    turn_error = Some((Json::Null, "cancel_write_failed".into()));
-                    break 'turn;
-                }
-                cancel_sent = true;
-                cancel_source = Some(source);
-                last_rx = Instant::now();
-                present.push(
-                    "notice",
-                    "cancel_requested",
-                    vec![
-                        ev_str("method", "session/cancel"),
-                        ev_str("cancel_source", source),
-                        ev_str("cancellation", "requested"),
-                    ],
-                );
-                continue 'turn;
+        if !cancel_attempted && !cancel_requested {
+            // La señal de la persona manda sobre el plazo si coinciden.
+            if PERSON_CANCEL.load(Ordering::SeqCst) {
+                latch_cancel(&mut cancel_requested, &mut cancel_source, "person_signal");
+            } else if cancel_at.map(|at| now >= at).unwrap_or(false) {
+                latch_cancel(&mut cancel_requested, &mut cancel_source, "deadline");
             }
+        }
+        if cancel_requested && !cancel_attempted {
+            // Como máximo una notificación `session/cancel` por turno:
+            // el intento se consume aquí haya o no escritura posible.
+            cancel_attempted = true;
+            let source = cancel_source.unwrap_or("person_signal");
+            present.push(
+                "notice",
+                "cancel_requested",
+                vec![
+                    ev_str("method", "session/cancel"),
+                    ev_str("cancel_source", source),
+                    ev_str("cancellation", "requested"),
+                ],
+            );
+            if !send_cancel_notification(&mut stdin, &session_id) {
+                // La intención queda enganchada: el desenlace la
+                // presentará como solicitada no confirmada e
+                // incierta, jamás como abandono espontáneo.
+                turn_error = Some((Json::Null, "cancel_write_failed".into()));
+                break 'turn;
+            }
+            cancel_sent = true;
+            last_rx = Instant::now();
+            continue 'turn;
         }
         if now.duration_since(last_rx) >= cfg.timeout {
             turn_error = Some((Json::Null, "timeout_mid_turn".into()));
             break 'turn;
         }
         let mut wait = cfg.timeout - now.duration_since(last_rx);
-        if !cancel_sent {
+        if !cancel_attempted {
             if let Some(at) = cancel_at {
                 if at > now {
                     wait = wait.min(at - now);
@@ -1637,12 +1771,18 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
         let line = match rx.recv_timeout(wait) {
             Ok(ServerMsg::Line(l)) => l,
             Ok(ServerMsg::TooLong) => {
+                latch_person_cancel(&mut cancel_requested, &mut cancel_source);
                 counters.malformed_lines += 1;
                 turn_error = Some((Json::Null, "line_too_large".into()));
                 break 'turn;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue 'turn,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // EOF no borra la señal ya recibida (BEG-080 AC1): se
+                // engancha lo que haya llegado antes de declarar el
+                // fin, y el desenlace distingue esta cancelación de
+                // consola del abandono espontáneo del agente.
+                latch_person_cancel(&mut cancel_requested, &mut cancel_source);
                 turn_error = Some((Json::Null, "eof_mid_turn".into()));
                 break 'turn;
             }
@@ -1852,50 +1992,63 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
     }
 
     // ── 4. Desenlace del turno (sin iniciar ninguno nuevo). ──
+    // Última oportunidad de enganchar la señal en una salida con
+    // error (EOF, timeout o error de escritura): el manejador sigue
+    // instalado hasta aquí (BEG-080 AC1). En la vía de respuesta el
+    // turno ya terminó observado y no se reescribe a posteriori.
+    if turn_error.is_some() {
+        latch_person_cancel(&mut cancel_requested, &mut cancel_source);
+    }
     restore_person_signal_watch(prev_signals);
     if let Some((code, message)) = turn_error {
-        let abort = Abort::Unavailable {
-            reason: "turn_failed",
-            evidence: vec![
-                ("code".into(), code),
-                ev_str("message", &message),
-                ev_str(
-                    "cancelled_requested",
-                    if cancel_sent { "true" } else { "false" },
-                ),
-            ],
+        // Sin acuse del agente en esta vía, una cancelación pedida
+        // queda solicitada no confirmada y con el desenlace
+        // marcado incierto de forma explícita (BEG-080 AC2/AC3);
+        // sin petición, es el abandono/fallo espontáneo de siempre.
+        let cancellation = cancellation_state(cancel_requested, None);
+        let outcome_uncertain = cancel_requested;
+        let (state, exit_code) = if cancel_requested {
+            ("cancelled_unconfirmed", 3)
+        } else {
+            ("unavailable", 1)
         };
-        // El resumen conserva turns_sent=1: ya hubo prompt.
-        let (state, reason) = match abort {
-            Abort::Degraded { reason, .. } => ("degraded", reason),
-            Abort::Unavailable { reason, .. } => ("unavailable", reason),
-        };
-        let evidence = match abort {
-            Abort::Degraded { evidence, .. } | Abort::Unavailable { evidence, .. } => evidence,
-        };
+        let evidence = vec![
+            ("code".into(), code),
+            ev_str("message", &message),
+            ev_str(
+                "cancelled_requested",
+                if cancel_requested { "true" } else { "false" },
+            ),
+            ev_str("cancellation", cancellation),
+            ("outcome_uncertain".into(), Json::Bool(outcome_uncertain)),
+        ];
+        // El resumen conserva turns_sent=1: ya hubo prompt. El
+        // guardián del hijo (al soltar al retornar) señaliza a todo
+        // su grupo dentro del plazo ya vencido: sin pendientes.
         final_entry(
             &mut present,
             state,
-            Some(reason),
+            Some("turn_failed"),
             evidence,
             Some(&negotiation),
             &mcp,
             Some(&session_id),
             None,
-            cancel_sent,
-            cancellation_state(cancel_sent, None),
+            cancel_requested,
+            cancellation,
             cancel_source,
+            outcome_uncertain,
             turns_sent,
             &counters,
             has_socket,
         );
         return AcpReport {
             lines: present.lines,
-            exit_code: 1,
+            exit_code,
         };
     }
     let stop = stop_reason.unwrap_or_default();
-    let cancellation = cancellation_state(cancel_sent, Some(&stop));
+    let cancellation = cancellation_state(cancel_requested, Some(&stop));
     // Solicitada ≠ confirmada (BEG-060 AC#3): confirmada solo si el
     // agente respondió `cancelled`; si cerró el turno pese a la
     // petición, el desenlace lo declara (`cancelled_unconfirmed`)
@@ -1911,7 +2064,7 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
         "turn_outcome",
         vec![
             ("stop_reason".into(), Json::Str(stop.clone())),
-            ("cancelled_requested".into(), Json::Bool(cancel_sent)),
+            ("cancelled_requested".into(), Json::Bool(cancel_requested)),
             ("cancellation".into(), Json::Str(cancellation.into())),
             (
                 "cancel_source".into(),
@@ -1935,9 +2088,13 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
         &mcp,
         Some(&session_id),
         Some(&stop),
-        cancel_sent,
+        cancel_requested,
         cancellation,
         cancel_source,
+        // El agente acusó el fin del turno (stopReason observado):
+        // el desenlace es conocido, aunque la cancelación quede
+        // solicitada sin confirmar. Incierto es solo sin acuse.
+        false,
         turns_sent,
         &counters,
         has_socket,
@@ -2241,6 +2398,29 @@ mod tests {
         // Sin respuesta del agente (error/timeout tras pedirla):
         // sigue solicitada, jamás confirmada.
         assert_eq!(cancellation_state(true, None), "requested_unconfirmed");
+    }
+
+    #[test]
+    fn cancel_latch_persists_and_first_source_wins() {
+        // BEG-080 AC1/AC2: la intención enganchada no se borra (ni
+        // con un EOF posterior, que no toca este estado) y un turno
+        // conoce una sola causa: la primera que llegó.
+        let mut requested = false;
+        let mut source: Option<&'static str> = None;
+        assert!(latch_cancel(&mut requested, &mut source, "person_signal"));
+        assert!(requested);
+        assert_eq!(source, Some("person_signal"));
+        // Reenganchar (otra señal, o el plazo) no crea una segunda
+        // cancelación ni reescribe la causa ya registrada.
+        assert!(!latch_cancel(&mut requested, &mut source, "deadline"));
+        assert!(!latch_cancel(&mut requested, &mut source, "person_signal"));
+        assert!(requested);
+        assert_eq!(source, Some("person_signal"));
+        assert_eq!(cancellation_state(requested, None), "requested_unconfirmed");
+        assert_eq!(
+            cancellation_state(requested, Some("cancelled")),
+            "confirmed"
+        );
     }
 
     #[test]

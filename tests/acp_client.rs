@@ -1059,3 +1059,303 @@ fn ignored_cancel_is_requested_unconfirmed_and_http_alternative_remains() {
     session_alive(&socket);
     cleanup_serve(&socket, &mut serve);
 }
+
+// ── BEG-080: Ctrl-C de consola frente a abandono espontáneo ─────
+
+fn pty_driver() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_pty_driver.py")
+}
+
+/// Una corrida por PID: espera la propuesta en vivo, envía SIGINT
+/// solo al proceso cliente (`begira acp`) y drena hasta que salga.
+/// Devuelve (salida presentada, código de salida).
+fn run_acp_pid_signal_once(log: &Path, mode: &str) -> (String, i32) {
+    let (mut child, rx) = spawn_acp_live(
+        &[],
+        &stub_cmd(&[format!("mode={mode}"), format!("log={}", log.display())]),
+    );
+    let pid = child.id();
+    let mut arrived: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut sent = false;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                let proposal = line.contains("Trabajando en la explicación");
+                arrived.push(line);
+                if proposal && !sent {
+                    let st = Command::new("kill")
+                        .arg("-INT")
+                        .arg(pid.to_string())
+                        .status()
+                        .unwrap();
+                    assert!(st.success(), "kill -INT {pid} falló");
+                    sent = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "sin fin del proceso tras la señal; llegado: {arrived:?}"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child.wait().unwrap();
+    (arrived.join("\n"), status.code().unwrap_or(-1))
+}
+
+#[test]
+fn pty_ctrl_c_cancels_confirmed_three_times_beg080() {
+    // BEG-080 AC1/AC2 (DoD por pseudoterminal, tres veces): Ctrl-C
+    // en la PTY de control alcanza al cliente en primer plano, la
+    // intención se traduce a UN session/cancel y el agente acusa
+    // `cancelled`. Antes del fix el agente compartía el grupo en
+    // primer plano, moría por el mismo SIGINT y el EOF borraba la
+    // petición (salida 1, `cancellation:"none"`, cero cancelaciones
+    // en el log del doble): 0 de 3 en la auditoría.
+    for i in 1..=3 {
+        let log = log_path(&format!("b80-pty-{i}"));
+        let _ = std::fs::remove_file(&log);
+        let out = Command::new("python3")
+            .arg(pty_driver())
+            .arg(bin())
+            .arg(stub())
+            .arg(&log)
+            .arg("cancel")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert!(out.status.success(), "driver PTY: {text}");
+        let marker = "__EXIT__=";
+        let at = text
+            .rfind(marker)
+            .unwrap_or_else(|| panic!("sin marcador de salida en:\n{text}"));
+        let code: i32 = text[at + marker.len()..]
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("código no numérico en:\n{text}"));
+        let body = &text[..at];
+        assert_eq!(code, 3, "PTY#{i}: {body}");
+        assert!(
+            body.contains("\"kind\":\"cancel_requested\""),
+            "PTY#{i}: {body}"
+        );
+        assert!(
+            body.contains("\"cancel_source\":\"person_signal\""),
+            "PTY#{i}: {body}"
+        );
+        assert!(
+            body.contains("\"stop_reason\":\"cancelled\""),
+            "PTY#{i}: {body}"
+        );
+        let fin = line_with(body, "final");
+        assert!(fin.contains("\"state\":\"cancelled\""), "PTY#{i}: {fin}");
+        assert!(
+            fin.contains("\"cancellation\":\"confirmed\""),
+            "PTY#{i}: {fin}"
+        );
+        assert!(
+            fin.contains("\"cancelled_requested\":true"),
+            "PTY#{i}: {fin}"
+        );
+        assert!(
+            fin.contains("\"outcome_uncertain\":false"),
+            "PTY#{i}: {fin}"
+        );
+        assert!(fin.contains("\"turns_sent\":1"), "PTY#{i}: {fin}");
+        let log_body = read_log(&log);
+        assert_eq!(
+            log_body.lines().filter(|l| *l == "session/cancel").count(),
+            1,
+            "PTY#{i} una sola cancelación en el doble: {log_body}"
+        );
+        assert_eq!(
+            log_body.lines().filter(|l| *l == "session/prompt").count(),
+            1,
+            "PTY#{i} sin turno nuevo: {log_body}"
+        );
+    }
+}
+
+#[test]
+fn pid_signal_cancels_confirmed_three_times_beg080() {
+    // BEG-080 AC1/AC2 (DoD por PID, tres veces): la señal dirigida
+    // solo al cliente produce exactamente una session/cancel,
+    // acusada `cancelled` por el doble, sin turno nuevo.
+    for i in 1..=3 {
+        let log = log_path(&format!("b80-pid-{i}"));
+        let _ = std::fs::remove_file(&log);
+        let (body, code) = run_acp_pid_signal_once(&log, "cancel");
+        assert_eq!(code, 3, "PID#{i}: {body}");
+        assert!(
+            body.contains("\"kind\":\"cancel_requested\""),
+            "PID#{i}: {body}"
+        );
+        assert!(
+            body.contains("\"cancel_source\":\"person_signal\""),
+            "PID#{i}: {body}"
+        );
+        assert!(
+            body.contains("\"stop_reason\":\"cancelled\""),
+            "PID#{i}: {body}"
+        );
+        let fin = line_with(&body, "final");
+        assert!(fin.contains("\"state\":\"cancelled\""), "PID#{i}: {fin}");
+        assert!(
+            fin.contains("\"cancellation\":\"confirmed\""),
+            "PID#{i}: {fin}"
+        );
+        assert!(
+            fin.contains("\"cancelled_requested\":true"),
+            "PID#{i}: {fin}"
+        );
+        assert!(
+            fin.contains("\"outcome_uncertain\":false"),
+            "PID#{i}: {fin}"
+        );
+        let log_body = read_log(&log);
+        assert_eq!(
+            log_body.lines().filter(|l| *l == "session/cancel").count(),
+            1,
+            "PID#{i} una sola cancelación en el doble: {log_body}"
+        );
+        assert_eq!(
+            log_body.lines().filter(|l| *l == "session/prompt").count(),
+            1,
+            "PID#{i} sin turno nuevo: {log_body}"
+        );
+    }
+}
+
+#[test]
+fn eof_after_signal_preserves_cancel_intent_beg080() {
+    // BEG-080 AC1: el agente muere (EOF) tras recibir la
+    // cancelación, sin acusar. La señal de la persona sigue
+    // enganchada en el resumen: solicitada no confirmada e
+    // incierta, jamás `none` de abandono espontáneo.
+    let log = log_path("b80-eof-tras-senal");
+    let _ = std::fs::remove_file(&log);
+    let (body, code) = run_acp_pid_signal_once(&log, "die_on_cancel");
+    assert_eq!(code, 3, "{body}");
+    assert!(body.contains("\"kind\":\"cancel_requested\""), "{body}");
+    assert!(
+        body.contains("\"cancel_source\":\"person_signal\""),
+        "{body}"
+    );
+    let fin = line_with(&body, "final");
+    assert!(fin.contains("\"state\":\"cancelled_unconfirmed\""), "{fin}");
+    assert!(
+        fin.contains("\"cancellation\":\"requested_unconfirmed\""),
+        "{fin}"
+    );
+    assert!(fin.contains("\"cancelled_requested\":true"), "{fin}");
+    assert!(fin.contains("\"outcome_uncertain\":true"), "{fin}");
+    assert!(fin.contains("\"cancel_source\":\"person_signal\""), "{fin}");
+    assert!(fin.contains("\"message\":\"eof_mid_turn\""), "{fin}");
+    assert!(fin.contains("\"turns_sent\":1"), "{fin}");
+    let log_body = read_log(&log);
+    assert!(log_body.contains("cancel_seen"), "{log_body}");
+    assert_eq!(
+        log_body.lines().filter(|l| *l == "session/cancel").count(),
+        1,
+        "una sola cancelación ni con EOF: {log_body}"
+    );
+}
+
+#[test]
+fn unresponsive_agent_ends_within_deadline_without_pending_grandchild_beg080() {
+    // BEG-080 AC3: el agente ignora el prompt tras cancelarle y
+    // deja un nieto (`sleep`) vivo en su grupo. El cliente termina
+    // dentro de plazo (timeout de inactividad ya vencido), sin
+    // nietos pendientes, y declara el resultado incierto.
+    let log = log_path("b80-cuelgue");
+    let gpid_log = log_path("b80-cuelgue-pid");
+    let _ = std::fs::remove_file(&log);
+    let _ = std::fs::remove_file(&gpid_log);
+    let started = Instant::now();
+    let out = Command::new(bin())
+        .args([
+            "acp",
+            "--prompt",
+            "explica el fallo",
+            "--cancel-after-ms",
+            "300",
+            "--timeout-ms",
+            "1200",
+            "--",
+        ])
+        .args(stub_cmd(&[
+            "mode=hang".into(),
+            format!("log={}", log.display()),
+            format!("gpid_log={}", gpid_log.display()),
+        ]))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let body = stdout(&out);
+
+    // Nieto pendiente: se observa hasta 2 s tras la salida de
+    // Begira y, solo si quedó vivo, se barre antes de fallar.
+    let gpid: Option<i32> = std::fs::read_to_string(&gpid_log)
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
+    let mut grandchild_alive = false;
+    if let Some(pid) = gpid {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        grandchild_alive = proc.exists();
+        if grandchild_alive {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        }
+    }
+
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "plazo total (cancel 300 ms + timeout 1200 ms): {elapsed:?}; {body}"
+    );
+    assert_eq!(exit_code(&out), 3, "{body}");
+    let fin = line_with(&body, "final");
+    assert!(fin.contains("\"state\":\"cancelled_unconfirmed\""), "{fin}");
+    assert!(
+        fin.contains("\"cancellation\":\"requested_unconfirmed\""),
+        "{fin}"
+    );
+    assert!(fin.contains("\"cancelled_requested\":true"), "{fin}");
+    assert!(fin.contains("\"cancel_source\":\"deadline\""), "{fin}");
+    assert!(
+        fin.contains("\"outcome_uncertain\":true"),
+        "sin acuse, incierto explícito: {fin}"
+    );
+    assert!(fin.contains("\"message\":\"timeout_mid_turn\""), "{fin}");
+    assert!(fin.contains("\"turns_sent\":1"), "{fin}");
+    assert!(fin.contains("\"new_turn_started\":false"), "{fin}");
+
+    let log_body = read_log(&log);
+    assert!(log_body.contains("cancel_seen"), "{log_body}");
+    assert_eq!(
+        log_body.lines().filter(|l| *l == "session/cancel").count(),
+        1,
+        "una sola cancelación pese al silencio: {log_body}"
+    );
+    assert_eq!(
+        log_body.lines().filter(|l| *l == "session/prompt").count(),
+        1,
+        "{log_body}"
+    );
+    assert!(gpid.is_some(), "el doble anotó a su nieto: {log_body}");
+    assert!(
+        !grandchild_alive,
+        "sin nietos pendientes tras el plazo (pid {gpid:?}): {log_body}"
+    );
+}
