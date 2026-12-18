@@ -621,8 +621,12 @@ impl PlaybackStarted {
 /// aplicada. `stream_seen_before`/`stream_gone_after` son
 /// el testigo del servidor (`pactl list sink-inputs`
 /// buscando el nombre único del flujo) o `None`/`null`
-/// cuando no hay `pactl`: la ausencia del testigo jamás
-/// se presenta como `false` medido. `resource_free` exige
+/// cuando no hay `pactl` o cuando la vía de sesión cortó
+/// sin sondear antes (matar primero: la parada no espera
+/// al testigo; el visto-antes solo se declara en las
+/// rutas `play_*` con espera, que sondean durante la
+/// reproducción). La ausencia del testigo jamás se
+/// presenta como `false` medido. `resource_free` exige
 /// proceso parado, una segunda reproducción que el
 /// destino aceptó y el flujo ido cuando hay testigo.
 /// `as_user_response` y `grants_permission` son siempre
@@ -903,7 +907,7 @@ impl PlaybackHandle {
         stop_latency_ms: u64,
         child_exited: bool,
         stream_seen_before: Option<bool>,
-        onset: Option<Instant>,
+        onset_stop_latency_ms: Option<u64>,
     ) -> PlaybackInterruptReport {
         let stream_gone_after = self
             .pactl
@@ -925,7 +929,7 @@ impl PlaybackHandle {
             declared_duration_ms: self.declared_duration_ms,
             played_ms,
             stop_latency_ms,
-            onset_stop_latency_ms: onset.map(|o| o.elapsed().as_millis() as u64),
+            onset_stop_latency_ms,
             stopped_before_end,
             child_exited,
             stream_seen_before,
@@ -1419,15 +1423,25 @@ impl VoiceSession {
     /// que además aplica la intervención humana.
     pub fn interrupt_playback(&mut self) -> Option<PlaybackInterruptReport> {
         let mut handle = self.playback.take()?;
-        let seen = handle.stream_seen_now();
+        // Se mata primero: sondear al servidor antes del
+        // corte retrasaría la parada que se está midiendo.
+        // El «visto antes» queda `null` en esta vía (solo
+        // las rutas con espera `play_*` lo sondean sin
+        // retrasar el corte); el «ido después» sí se verifica.
         let (played_ms, stop_latency_ms, exited) = handle.stop_child_now();
+        // La latencia onset→parado se captura aquí, al
+        // salir el proceso; la verificación posterior no
+        // infla la medida de la parada.
+        let onset_stop = self
+            .speech_onset
+            .map(|o| o.elapsed().as_millis() as u64);
         self.speaking_text = None;
         Some(handle.finish_interrupt(
             played_ms,
             stop_latency_ms,
             exited,
-            seen,
-            self.speech_onset,
+            None,
+            onset_stop,
         ))
     }
 
@@ -1547,9 +1561,13 @@ impl VoiceSession {
         // esté aplicada, para no retrasar la pausa.
         let mut pending_playback = None;
         if let Some(mut handle) = self.playback.take() {
-            let seen = handle.stream_seen_now();
+            // Sin sonda previa: el onset→parado no espera
+            // a un proceso testigo. El «visto antes» va
+            // `null` en esta vía; el recurso se verifica
+            // tras la intervención.
             let (played_ms, stop_latency_ms, exited) = handle.stop_child_now();
-            pending_playback = Some((handle, played_ms, stop_latency_ms, exited, seen));
+            let onset_stop = onset.elapsed().as_millis() as u64;
+            pending_playback = Some((handle, played_ms, stop_latency_ms, exited, onset_stop));
         }
         let intervention = crate::guide::human_intervention(
             crate::guide::HumanGesture::RevokeGesture,
@@ -1560,9 +1578,16 @@ impl VoiceSession {
         );
         let stop_latency_ms = now.saturating_duration_since(onset).as_millis() as u64;
         self.speaking_text = None;
-        let playback = pending_playback.map(|(handle, played_ms, stop_latency_ms, exited, seen)| {
-            handle.finish_interrupt(played_ms, stop_latency_ms, exited, seen, Some(onset))
-        });
+        let playback =
+            pending_playback.map(|(handle, played_ms, stop_latency_ms, exited, onset_stop)| {
+                handle.finish_interrupt(
+                    played_ms,
+                    stop_latency_ms,
+                    exited,
+                    None,
+                    Some(onset_stop),
+                )
+            });
         let acp_cancel_json = acp_session_id.map(crate::acp::render_escalation_cancel);
         Some(BargeInReport {
             stopped_response: true,
@@ -1964,7 +1989,11 @@ mod tests {
             .collect()
     }
 
-    fn afirmar_interrupcion_real(rep: &PlaybackInterruptReport, played_min_ms: u64) {
+    fn afirmar_interrupcion_real(
+        rep: &PlaybackInterruptReport,
+        played_min_ms: u64,
+        exigir_visto_antes: bool,
+    ) {
         assert!(rep.real, "reproduccion real etiquetada: {rep:?}");
         assert_eq!(rep.engine, PLAYBACK_PLAYER);
         assert_eq!(rep.basis, PLAYBACK_BASIS);
@@ -1995,11 +2024,19 @@ mod tests {
         assert!(rep.resource_free, "recurso libre tras interrumpir: {rep:?}");
         assert!(!rep.as_user_response && !rep.grants_permission, "{rep:?}");
         if rep.witness == "pactl_list_sink_inputs" {
-            assert_eq!(
-                rep.stream_seen_before,
-                Some(true),
-                "testigo del servidor: el flujo estuvo listado antes del corte"
-            );
+            if exigir_visto_antes {
+                assert_eq!(
+                    rep.stream_seen_before,
+                    Some(true),
+                    "testigo del servidor: el flujo estuvo listado antes del corte"
+                );
+            } else {
+                assert_eq!(
+                    rep.stream_seen_before,
+                    None,
+                    "via de sesion: sin sonda previa declarada (null), nunca fingida"
+                );
+            }
             assert_eq!(
                 rep.stream_gone_after,
                 Some(false),
@@ -2013,7 +2050,7 @@ mod tests {
     fn beg148_reproduccion_real_interrumpida_libera_el_destino() {
         let samples = tone_samples(12);
         match play_samples_and_interrupt(&samples, Duration::from_millis(600)) {
-            Ok(rep) => afirmar_interrupcion_real(&rep, 500),
+            Ok(rep) => afirmar_interrupcion_real(&rep, 500, true),
             Err(reason) if playback_not_run_reason(reason) => {
                 // NOT_RUN por vía destino, con la sonda como
                 // evidencia; el camino real más cercano (el
@@ -2077,7 +2114,7 @@ mod tests {
                             "el WAV espeak es largo: {} ms",
                             rep.declared_duration_ms
                         );
-                        afirmar_interrupcion_real(&rep, 600);
+                        afirmar_interrupcion_real(&rep, 600, true);
                     }
                     Err(reason) if playback_not_run_reason(reason) => {
                         println!(
@@ -2200,7 +2237,7 @@ mod tests {
                 assert!(report.guide_paused && report.turn_cancelled && report.delegate_cancelled);
                 let pb = report.playback.as_ref().expect("informe de reproduccion");
                 assert_eq!(pb.stream_name, started.stream_name);
-                afirmar_interrupcion_real(pb, 200);
+                afirmar_interrupcion_real(pb, 200, false);
                 assert!(
                     pb.onset_stop_latency_ms.is_some_and(|v| v < 5000),
                     "onset→parado en el informe de reproduccion: {pb:?}"
