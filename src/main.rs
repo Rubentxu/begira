@@ -95,6 +95,7 @@ mod wasmrules;
 mod web_delegate;
 #[allow(dead_code)] // motor puro consumido por tests; el borde PipeWire real es paso siguiente declarado
 mod wayland;
+mod voice;
 mod webmcp;
 
 use std::path::PathBuf;
@@ -128,7 +129,7 @@ fn main() {
             if native_messaging_invocation(&args) {
                 tabhost::run_stdio()
             } else {
-                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|help> ... (begira help para detalle)");
+                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|voice|help> ... (begira help para detalle)");
                 2
             }
         }
@@ -172,6 +173,9 @@ fn main() {
         // BEG-132: sonda de percepcion especializada (sin llamar
         // a ningun modelo); lo no corrido se declara NOT_RUN.
         Some("perception") => cmd_perception(&args[1..]),
+        // BEG-133: sonda de voz local (motores ya presentes;
+        // lo ausente se declara NOT_RUN, nunca se finge).
+        Some("voice") => cmd_voice(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
         // BEG-016: adaptador de lectura de PipelineK (explicar el
@@ -2442,6 +2446,23 @@ fn cmd_perception(args: &[String]) -> i32 {
     }
     let probes = perception::probe_adapters();
     println!("{}", perception::render_probe_json(&probes));
+    0
+}
+
+/// `begira voice` (BEG-133): sonda de voz local e
+/// interrupción. Declara el VAD en proceso (real) y el
+/// estado de cada motor ya presente en PATH (whisper,
+/// piper, espeak-ng); lo ausente es `double_only_not_run`
+/// declarado, jamás un motor fingido. Sondear nunca
+/// captura audio ni llama a ningún servicio: salida 0
+/// siempre que la sonda misma pudo declararse.
+fn cmd_voice(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
+        eprintln!("uso: begira voice [--probe]  (sonda de voz local; sin capturar audio ni llamar a ningun motor)");
+        return 2;
+    }
+    let probes = voice::probe_engines();
+    println!("{}", voice::render_probe_json(&probes));
     0
 }
 

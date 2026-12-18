@@ -71,6 +71,7 @@ operaciones), **EXPLÍCITA** (disco, un fichero por acto del usuario).
 | `findings.rs` `FindingStore` | en memoria solo el directorio; disco: 1 fichero por hallazgo | EXPLÍCITA: cada fichero nace de un guardado del usuario y hay API de borrado |
 | `clipping.rs` `AbiBuffers` | marca de agua ≤ 1 MiB entrada/salida (`ABI_MAX_*_BYTES`, BEG-102) | ACOTADA (BEG-102, no repetido aquí) |
 | `acp.rs` `Presenter.lines`/`AcpReport.lines` | sesión con deadline absoluto = `timeout` configurado; línea ≤ 4000 caracteres (`MAX_ENTRY_TEXT`) | SALIDA: es el informe de la sesión, no retención entre sesiones |
+| `voice.rs` `VoiceSession` | audio del enunciado en curso ≤ 30 s (`MAX_UTTERANCE_SAMPLES`, exceso contado en `dropped_samples`); parciales/finales solo texto en memoria | REVOCABLE (BEG-133): sin consentimiento no hay captura; al cerrar el enunciado el audio se descarta salvo aprobación expresa de retención (último enunciado, en memoria hasta guardado explícito); revocar borra audio, parciales y finales con contadores `audio_cleared_on_revoke_bytes`/`partials_cleared_on_revoke` |
 
 ## Contadores preexistentes (AC3, sin cambio de semántica)
 
