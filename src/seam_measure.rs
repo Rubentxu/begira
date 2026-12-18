@@ -82,8 +82,9 @@
 //! Este módulo no abre red y no lanza procesos por sí mismo:
 //! compone las APIs públicas de los productores; los únicos
 //! procesos hijos posibles son los de esos productores reales
-//! ya existentes (tesseract vía BEG-132, espeak-ng vía BEG-133,
-//! las sondas de BEG-130/BEG-133). Los tiempos son de pared de
+//! ya existentes (tesseract vía BEG-132, espeak-ng y la
+//! reproducción `paplay` vía BEG-133/BEG-148, las sondas de
+//! BEG-130/BEG-133). Los tiempos son de pared de
 //! este proceso y este entorno (en las corridas de verificación,
 //! perfil de pruebas): evidencia atribuida, no umbrales de otra
 //! máquina. BEG-144 debe fijar presupuestos con esa atribución.
@@ -99,7 +100,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::decision::{
     evaluate, CapsuleContextRef, DecisionAsk, DecisionBatch, DecisionQuestion, Permille,
@@ -119,8 +120,9 @@ use crate::reflex::{builtin_rules, Engine, ReflexEvent, Value};
 use crate::situation::{SourceId, SubjectKey};
 use crate::turn::{BeginEffect, TurnManager};
 use crate::voice::{
-    probe_engines, recognize_with_whisper, synthesize_with_espeak, EngineState, VoiceSession,
-    DEFAULT_VAD_HANGOVER_FRAMES, FRAME_SAMPLES,
+    play_samples_and_interrupt, playback_not_run_reason, probe_engines, probe_playback,
+    recognize_with_whisper, synthesize_with_espeak, EngineState, VoiceSession,
+    DEFAULT_VAD_HANGOVER_FRAMES, FRAME_SAMPLES, PLAYBACK_NOT_RUN_NO_PLAYER, SAMPLE_RATE,
 };
 use crate::wayland::{probe_portal, FrameSample, Seal, WaylandWatch};
 use crate::web_delegate::WebDelegateManager;
@@ -1474,6 +1476,108 @@ pub fn medir_voz_motores_reales(
     filas
 }
 
+/// Mide la reproducción real interrumpida (BEG-148): un
+/// tono largo suena por el destino por defecto del sistema
+/// vía el productor `paplay` de BEG-148 y se corta en
+/// vuelo; la ejecución es la pared completa del productor
+/// (lanzar, sostener, cortar y verificar el recurso libre)
+/// y las unidades llevan las dos latencias declaradas por
+/// ese productor. Sin binario o sin servidor que responda,
+/// fila `NOT_RUN` con el motivo cerrado del productor.
+pub fn medir_voz_reproduccion_real(
+    entorno: &EntornoMedicion,
+    revision: &str,
+    reps: u32,
+) -> MedicionSeam {
+    let reps = reps_efectivas(reps);
+    let sonda = probe_playback();
+    if sonda.state != EngineState::Real {
+        return fila_not_run(
+            entorno,
+            SeamKind::Voz,
+            "voice_playback_interrupt_real",
+            "paplay (BEG-148)",
+            revision,
+            "ninguno_sin_binario",
+            "reproduccion_real",
+            "sin_binario_paplay:reproduccion_real_not_run",
+        );
+    }
+    let mut prep = LatencyHistogram::new();
+    let mut ejec = LatencyHistogram::new();
+    let (mut eventos, mut salidas, mut errores) = (0u64, 0u64, 0u64);
+    let (mut stop_total, mut played_total) = (0u64, 0u64);
+    for _ in 0..reps {
+        let muestras: Vec<i16> = cronometrar(&mut prep, || {
+            let total = SAMPLE_RATE as usize * 8;
+            (0..total)
+                .map(|i| {
+                    (1200.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / SAMPLE_RATE as f64)
+                        .sin()) as i16
+                })
+                .collect()
+        });
+        eventos += 1;
+        match cronometrar(&mut ejec, || {
+            play_samples_and_interrupt(&muestras, Duration::from_millis(350))
+        }) {
+            Ok(informe) => {
+                salidas += 1;
+                stop_total += informe.stop_latency_ms;
+                played_total += informe.played_ms;
+                if !informe.resource_free || !informe.stopped_before_end {
+                    errores += 1;
+                }
+            }
+            Err(reason) if playback_not_run_reason(reason) => {
+                let motivo: &'static str = if reason == PLAYBACK_NOT_RUN_NO_PLAYER {
+                    "sin_binario_paplay:reproduccion_real_not_run"
+                } else {
+                    "sin_destino_audio:reproduccion_real_not_run"
+                };
+                return fila_not_run(
+                    entorno,
+                    SeamKind::Voz,
+                    "voice_playback_interrupt_real",
+                    "paplay (BEG-148)",
+                    revision,
+                    "tono_440hz_8s_amp1200:hold_350ms",
+                    "reproduccion_real",
+                    motivo,
+                );
+            }
+            Err(_) => errores += 1,
+        }
+    }
+    MedicionSeam {
+        seam: SeamKind::Voz,
+        procedimiento: "voice_playback_interrupt_real",
+        proveedor: format!(
+            "paplay {} (BEG-148) destino_por_defecto",
+            sonda.version.as_deref().unwrap_or("sin-version")
+        ),
+        fuente: FuenteMedida::RealProceso,
+        entorno: entorno.clone(),
+        revision_declarada: format!("{revision}; voice.playback-paplay@v1"),
+        fixture: "tono_440hz_8s_amp1200:hold_350ms".to_string(),
+        triple: TripleCoste::sin_espera(
+            prep,
+            ejec,
+            "espera_del_hijo_dentro_de_ejecucion:no_separable",
+        ),
+        unidades: vec![
+            UnidadDeclarada::completa("paradas_reproduccion_completadas", salidas, reps as u64),
+            UnidadDeclarada::completa("stop_latency_ms_declarado_productor", stop_total, reps as u64),
+            UnidadDeclarada::completa("played_ms_declarado_productor", played_total, reps as u64),
+            UnidadDeclarada::ausente("tokens_modelo", reps as u64),
+        ],
+        eventos,
+        salidas,
+        errores,
+        not_run: Vec::new(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Seam actuación — puerta de validación del turno (BEG-022).
 // ---------------------------------------------------------------------------
@@ -1593,6 +1697,7 @@ pub fn informe_completo(entorno: EntornoMedicion, revision: &str) -> InformeSeam
     mediciones.push(medir_voz_sesion(&entorno, revision, REPS_PROCESO));
     mediciones.push(medir_voz_bargein(&entorno, revision, REPS_PROCESO));
     mediciones.extend(medir_voz_motores_reales(&entorno, revision, REPS_HIJO));
+    mediciones.push(medir_voz_reproduccion_real(&entorno, revision, REPS_HIJO));
     mediciones.push(medir_actuacion_turno(&entorno, revision, REPS_PROCESO));
     InformeSeams {
         revision_begira: revision.to_string(),
@@ -1855,6 +1960,63 @@ mod tests {
             assert_eq!(espeak.fuente, FuenteMedida::NotRun);
             assert_eq!(espeak.not_run[0].dimension, "espeak_ng_real");
         }
+    }
+
+    #[test]
+    fn voz_reproduccion_real_segun_sonda_o_not_run() {
+        let entorno = entorno_test();
+        let sonda = probe_playback();
+        let fila = medir_voz_reproduccion_real(&entorno, "test-rev", 2);
+        assert!(fila.triple.validar().is_ok(), "{fila:?}");
+        assert_eq!(fila.procedimiento, "voice_playback_interrupt_real");
+        if fila.fuente == FuenteMedida::NotRun {
+            // Sin binario o sin servidor: NOT_RUN cerrado, cero
+            // muestras — jamás una medición fingida.
+            assert_eq!(fila.triple.ejecucion.samples(), 0, "{fila:?}");
+            assert_eq!(fila.not_run.len(), 1);
+            assert_eq!(fila.not_run[0].dimension, "reproduccion_real");
+            assert!(
+                fila.not_run[0].motivo.contains("reproduccion_real_not_run"),
+                "{}",
+                fila.not_run[0].motivo
+            );
+            if sonda.state != EngineState::Real {
+                assert!(crate::voice::find_binary(crate::voice::PLAYBACK_PLAYER).is_none());
+            }
+            println!("BEG148-SEAM-PLAYBACK NOT_RUN {}", fila.not_run[0].motivo);
+            return;
+        }
+        // Con destino real: dos paradas completas, recurso
+        // libre en ambas y latencias declaradas por el
+        // productor con su recuento (la pared no se compara).
+        assert_eq!(fila.fuente, FuenteMedida::RealProceso, "{fila:?}");
+        assert_eq!(fila.eventos, 2, "{fila:?}");
+        assert_eq!(fila.salidas, 2, "{fila:?}");
+        assert_eq!(fila.errores, 0, "{fila:?}");
+        assert_eq!(
+            unidad(&fila, "paradas_reproduccion_completadas").valor_total,
+            Some(2)
+        );
+        assert_eq!(
+            unidad(&fila, "stop_latency_ms_declarado_productor").declarado_en,
+            2
+        );
+        assert_eq!(
+            unidad(&fila, "played_ms_declarado_productor").declarado_en,
+            2
+        );
+        assert!(
+            unidad(&fila, "played_ms_declarado_productor")
+                .valor_total
+                .unwrap_or(0)
+                >= 600,
+            "se sonó antes de cortar en cada repetición: {fila:?}"
+        );
+        println!(
+            "BEG148-SEAM-PLAYBACK-REAL stop_ms={:?} played_ms={:?}",
+            unidad(&fila, "stop_latency_ms_declarado_productor").valor_total,
+            unidad(&fila, "played_ms_declarado_productor").valor_total
+        );
     }
 
     #[test]

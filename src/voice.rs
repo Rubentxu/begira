@@ -37,10 +37,49 @@
 //! (arecord/PipeWire) queda como límite declarado: esta
 //! entrega consume frames PCM ya entregados por quien
 //! llama, bajo el mismo consentimiento.
+//!
+//! Reproducción real e interrupción (BEG-148): además del
+//! barge-in en proceso, la respuesta puede sonar de verdad
+//! por el destino por defecto del sistema lanzando el
+//! binario local `paplay` (PulseAudio sobre PipeWire
+//! cuando así está compuesto el sistema) y cortarse
+//! durante la reproducción. Contrato público:
+//!
+//! - [`VoiceSession::begin_response_playback`] lanza la
+//!   reproducción y la registra; [`VoiceSession::barge_in`]
+//!   la mata al vuelo (latencia de onset a proceso parado
+//!   en `playbackStopLatencyMs`) y después verifica que el
+//!   recurso quedó libre (sin flujo en el servidor si hay
+//!   testigo `pactl`, y una segunda reproducción breve que
+//!   el destino acepta): todo vuelve en el informe de
+//!   [`PlaybackInterruptReport`]. [`VoiceSession::revoke_mic`]
+//!   y el `Drop` de la sesión también paran el proceso.
+//!   Sin `paplay` (o sin servidor que responda a la sonda
+//!   `pactl info`) la vía real es `NOT_RUN` con motivo
+//!   cerrado (`paplay_ausente` / `sin_destino_audio`):
+//!   nunca se finge un destino, y el barge-in en proceso
+//!   sigue ejercitándose etiquetado como lo que es.
+//! - Síntesis real: [`synthesize_with_espeak`] mide y
+//!   borra su WAV transitorio; [`synthesize_with_espeak_wav`]
+//!   deja el WAV en la ruta del llamante (que lo borra)
+//!   para poder reproducirlo de extremo a extremo.
+//! - Reconocimiento real: [`recognize_with_whisper`] solo
+//!   donde el binario ya está; sin él, `whisper_ausente`
+//!   y el doble etiquetado. `piper` no tiene productor en
+//!   el crate: aunque el binario estuviera, su síntesis
+//!   real se declara `NOT_RUN` sin productor.
+//! - Interrumpir jamás es una respuesta del usuario ni
+//!   concede permiso alguno: el barge-in solo revoca lo
+//!   pendiente por la vía humana existente
+//!   ([`crate::guide::human_intervention`] con
+//!   `RevokeGesture` + cancelación ACP) y los informes
+//!   lo declaran (`asUserResponse:false`,
+//!   `grantsPermission:false`). Ningún final de enunciado
+//!   nace de una interrupción.
 
 #![allow(dead_code)]
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use crate::evidence::json_string as quoted;
@@ -462,24 +501,24 @@ pub fn synthesize_double(text: &str) -> SynthesisReport {
     }
 }
 
-/// Síntesis real y transitoria con espeak-ng local ya
-/// presente: el texto entra por stdin, el WAV nace bajo
-/// `TMPDIR`, se mide el proceso completo, se anota su
-/// tamaño y se borra —sin retención por defecto—. Sin
-/// binario devuelve `espeak_ausente` (declarado, no fingido).
-pub fn synthesize_with_espeak(text: &str) -> Result<SynthesisReport, &'static str> {
+/// Síntesis real con espeak-ng local ya presente dejando
+/// el WAV en `wav_path`, propiedad del llamante (que lo
+/// reproduce o lo borra): el texto entra por stdin, se
+/// mide el proceso completo y se anota el tamaño. El
+/// producto no retiene nada (`retained:false`): esa ruta
+/// es ajena y quien llama decide su suerte. Sin binario
+/// devuelve `espeak_ausente` (declarado, no fingido).
+pub fn synthesize_with_espeak_wav(
+    text: &str,
+    wav_path: &std::path::Path,
+) -> Result<SynthesisReport, &'static str> {
     let Some(binary) = find_binary("espeak-ng") else {
         return Err("espeak_ausente");
     };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let wav = std::env::temp_dir().join(format!("begira-tts-{}-{}.wav", std::process::id(), stamp));
     let started = Instant::now();
     let spawned = std::process::Command::new(&binary)
         .arg("-w")
-        .arg(&wav)
+        .arg(wav_path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -494,8 +533,7 @@ pub fn synthesize_with_espeak(text: &str) -> Result<SynthesisReport, &'static st
     }
     let result = run_with_deadline(child, Duration::from_secs(30));
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let wav_bytes = std::fs::metadata(&wav).map(|m| m.len()).unwrap_or(0);
-    let _ = std::fs::remove_file(&wav);
+    let wav_bytes = std::fs::metadata(wav_path).map(|m| m.len()).unwrap_or(0);
     match result {
         Ok(output) if output.status.success() && wav_bytes > 0 => Ok(SynthesisReport {
             engine: "espeak-ng",
@@ -510,11 +548,483 @@ pub fn synthesize_with_espeak(text: &str) -> Result<SynthesisReport, &'static st
     }
 }
 
+/// Síntesis real y transitoria con espeak-ng local ya
+/// presente: el WAV nace bajo `TMPDIR`, se mide el proceso
+/// completo, se anota su tamaño y se borra —sin retención
+/// por defecto—. Sin binario devuelve `espeak_ausente`.
+pub fn synthesize_with_espeak(text: &str) -> Result<SynthesisReport, &'static str> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let wav = std::env::temp_dir().join(format!("begira-tts-{}-{}.wav", std::process::id(), stamp));
+    let report = synthesize_with_espeak_wav(text, &wav);
+    let _ = std::fs::remove_file(&wav);
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Reproducción real e interrupción (BEG-148): el WAV suena
+// por el destino por defecto del sistema vía `paplay`
+// (PipeWire/Pulse cuando así está compuesto) y el barge-in
+// lo corta durante la reproducción. Sin binario o sin
+// servidor que responda, la vía es NOT_RUN con motivo
+// cerrado — jamás un destino fingido.
+// ---------------------------------------------------------------------------
+
+/// Binario local de reproducción de la vía real.
+pub const PLAYBACK_PLAYER: &str = "paplay";
+/// Base registrada de la reproducción real.
+pub const PLAYBACK_BASIS: &str = "voice.playback-paplay@v1";
+/// Volumen lineal inicial de la reproducción (1/8 de la
+/// unidad de `paplay`): la prueba suena baja por diseño.
+pub const PLAYBACK_VOLUME: u32 = 8192;
+/// Motivo `NOT_RUN` cerrado: no hay `paplay` en el `PATH`.
+pub const PLAYBACK_NOT_RUN_NO_PLAYER: &str = "paplay_ausente";
+/// Motivo `NOT_RUN` cerrado: el servidor de audio presente
+/// no responde a la sonda (`pactl info`) o no hay testigo.
+pub const PLAYBACK_NOT_RUN_NO_DEST: &str = "sin_destino_audio";
+
+/// ¿Es `reason` un motivo `NOT_RUN` cerrado de reproducción?
+pub fn playback_not_run_reason(reason: &str) -> bool {
+    matches!(reason, PLAYBACK_NOT_RUN_NO_PLAYER | PLAYBACK_NOT_RUN_NO_DEST)
+}
+
+/// Lo que quedó lanzado al empezar una reproducción real.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybackStarted {
+    pub engine: &'static str,
+    pub basis: &'static str,
+    pub binary: String,
+    pub child_pid: u32,
+    pub stream_name: String,
+    pub wav_bytes: u64,
+    pub declared_duration_ms: u64,
+}
+
+impl PlaybackStarted {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"engine\":{},\"basis\":{},\"binary\":{},\"childPid\":{},\"streamName\":{},\"wavBytes\":{},\"declaredDurationMs\":{}}}",
+            quoted(self.engine),
+            quoted(self.basis),
+            quoted(&self.binary),
+            self.child_pid,
+            quoted(&self.stream_name),
+            self.wav_bytes,
+            self.declared_duration_ms,
+        )
+    }
+}
+
+/// Informe de una interrupción de reproducción real ya
+/// aplicada. `stream_seen_before`/`stream_gone_after` son
+/// el testigo del servidor (`pactl list sink-inputs`
+/// buscando el nombre único del flujo) o `None`/`null`
+/// cuando no hay `pactl` o cuando la vía de sesión cortó
+/// sin sondear antes (matar primero: la parada no espera
+/// al testigo; el visto-antes solo se declara en las
+/// rutas `play_*` con espera, que sondean durante la
+/// reproducción). La ausencia del testigo jamás se
+/// presenta como `false` medido. `resource_free` exige
+/// proceso parado, una segunda reproducción que el
+/// destino aceptó y el flujo ido cuando hay testigo.
+/// `as_user_response` y `grants_permission` son siempre
+/// `false`: interrumpir no es responder ni autorizar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybackInterruptReport {
+    pub engine: &'static str,
+    pub basis: &'static str,
+    pub real: bool,
+    pub binary: String,
+    pub child_pid: u32,
+    pub stream_name: String,
+    pub wav_bytes: u64,
+    pub declared_duration_ms: u64,
+    /// Del lanzamiento a la petición de corte.
+    pub played_ms: u64,
+    /// De la petición de corte al proceso parado.
+    pub stop_latency_ms: u64,
+    /// Del onset de habla (si lo hubo) al proceso parado.
+    pub onset_stop_latency_ms: Option<u64>,
+    pub stopped_before_end: bool,
+    pub child_exited: bool,
+    pub stream_seen_before: Option<bool>,
+    pub stream_gone_after: Option<bool>,
+    pub second_playback_ok: bool,
+    pub resource_free: bool,
+    pub witness: &'static str,
+    pub as_user_response: bool,
+    pub grants_permission: bool,
+}
+
+impl PlaybackInterruptReport {
+    pub fn to_json(&self) -> String {
+        let opt_bool = |v: Option<bool>| match v {
+            Some(b) => b.to_string(),
+            None => "null".to_string(),
+        };
+        let onset = match self.onset_stop_latency_ms {
+            Some(v) => v.to_string(),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"engine\":{},\"basis\":{},\"real\":{},\"binary\":{},\"childPid\":{},\"streamName\":{},\"wavBytes\":{},\"declaredDurationMs\":{},\"playedMs\":{},\"stopLatencyMs\":{},\"onsetStopLatencyMs\":{},\"stoppedBeforeEnd\":{},\"childExited\":{},\"streamSeenBefore\":{},\"streamGoneAfter\":{},\"secondPlaybackOk\":{},\"resourceFree\":{},\"witness\":{},\"asUserResponse\":{},\"grantsPermission\":{}}}",
+            quoted(self.engine),
+            quoted(self.basis),
+            self.real,
+            quoted(&self.binary),
+            self.child_pid,
+            quoted(&self.stream_name),
+            self.wav_bytes,
+            self.declared_duration_ms,
+            self.played_ms,
+            self.stop_latency_ms,
+            onset,
+            self.stopped_before_end,
+            self.child_exited,
+            opt_bool(self.stream_seen_before),
+            opt_bool(self.stream_gone_after),
+            self.second_playback_ok,
+            self.resource_free,
+            quoted(self.witness),
+            self.as_user_response,
+            self.grants_permission,
+        )
+    }
+}
+
+/// Duración declarada de un WAV PCM por su cabecera
+/// canónica de 44 bytes (la que escribe [`write_wav`] y la
+/// que emite espeak-ng). `None` si no parsea: el llamante
+/// lo declara, no lo inventa.
+fn wav_duration_ms(path: &std::path::Path) -> Option<u64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 44];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return None;
+    }
+    let channels = u16::from_le_bytes([header[22], header[23]]) as u64;
+    let rate = u32::from_le_bytes([header[24], header[25], header[26], header[27]]) as u64;
+    let bits = u16::from_le_bytes([header[34], header[35]]) as u64;
+    let data_bytes = u32::from_le_bytes([header[40], header[41], header[42], header[43]]) as u64;
+    if channels == 0 || rate == 0 || bits == 0 || bits % 8 != 0 {
+        return None;
+    }
+    let frames = data_bytes / (channels * (bits / 8));
+    Some(frames * 1000 / rate)
+}
+
+fn unique_stamp() -> String {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}", std::process::id(), stamp)
+}
+
 // ---------------------------------------------------------------------------
 // Sonda de motores locales: estado honesto por componente. El VAD es
 // real en proceso; ASR/TTS reales solo donde el binario ya está;
 // en otro caso doble etiquetado + NOT_RUN declarado. Sin red.
 // ---------------------------------------------------------------------------
+
+/// Puerta del destino real: si hay `pactl`, el servidor
+/// debe responder a `pactl info`; sin `pactl` no hay
+/// testigo y el propio `paplay` hace de puerta. Devuelve
+/// la ruta del testigo cuando existe.
+fn playback_dest_gate() -> Result<Option<std::path::PathBuf>, &'static str> {
+    let Some(pactl) = find_binary("pactl") else {
+        return Ok(None);
+    };
+    let spawned = std::process::Command::new(&pactl)
+        .arg("info")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| PLAYBACK_NOT_RUN_NO_DEST)?;
+    match run_with_deadline(spawned, Duration::from_secs(5)) {
+        Ok(output) if output.status.success() => Ok(Some(pactl)),
+        _ => Err(PLAYBACK_NOT_RUN_NO_DEST),
+    }
+}
+
+/// Testigo del servidor: ¿sigue listado el flujo de nombre
+/// único? `None` cuando no hay `pactl` o este no responde
+/// (ausencia declarada, jamás un `false` inventado).
+fn playback_stream_present(stream_name: &str, pactl: &std::path::Path) -> Option<bool> {
+    let spawned = std::process::Command::new(pactl)
+        .args(["list", "sink-inputs"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    match run_with_deadline(spawned, Duration::from_secs(5)) {
+        Ok(output) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).contains(stream_name))
+        }
+        _ => None,
+    }
+}
+
+fn wait_stream_gone(stream_name: &str, pactl: &std::path::Path, timeout: Duration) -> Option<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut last = playback_stream_present(stream_name, pactl);
+    while last == Some(true) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        last = playback_stream_present(stream_name, pactl);
+    }
+    last
+}
+
+fn spawn_playback(
+    binary: &std::path::Path,
+    wav_path: &std::path::Path,
+    stream_name: &str,
+) -> Result<std::process::Child, &'static str> {
+    std::process::Command::new(binary)
+        .arg(format!("--volume={PLAYBACK_VOLUME}"))
+        .arg(format!("--stream-name={stream_name}"))
+        .arg(wav_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| "reproduccion_no_sostenida")
+}
+
+/// Espera acotada a la salida de un hijo ya cortado.
+fn wait_child(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Segunda reproducción breve sobre el mismo WAV largo:
+/// el destino acepta un flujo nuevo tras el corte y ese
+/// también se para — el recurso quedó libre, no ocupado.
+fn second_playback_ok(
+    binary: &std::path::Path,
+    wav_path: &std::path::Path,
+    stream_name: &str,
+) -> bool {
+    let second_name = format!("{stream_name}-second");
+    let Ok(mut child) = spawn_playback(binary, wav_path, &second_name) else {
+        return false;
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return false;
+    }
+    let _ = child.kill();
+    wait_child(&mut child, Duration::from_secs(5))
+}
+
+/// Proceso de reproducción real en curso. La sesión lo
+/// posee; soltar la sesión sin cortar lo mata el `Drop`.
+#[derive(Debug)]
+struct PlaybackHandle {
+    child: std::process::Child,
+    binary: String,
+    binary_path: std::path::PathBuf,
+    started: Instant,
+    stream_name: String,
+    pactl: Option<std::path::PathBuf>,
+    wav_path: std::path::PathBuf,
+    wav_bytes: u64,
+    declared_duration_ms: u64,
+}
+
+impl PlaybackHandle {
+    fn begin(wav_path: &std::path::Path) -> Result<Self, &'static str> {
+        let binary_path = find_binary(PLAYBACK_PLAYER).ok_or(PLAYBACK_NOT_RUN_NO_PLAYER)?;
+        let pactl = playback_dest_gate()?;
+        let wav_bytes = std::fs::metadata(wav_path).map(|m| m.len()).unwrap_or(0);
+        if wav_bytes == 0 {
+            return Err("reproduccion_no_sostenida");
+        }
+        let stream_name = format!("begira-voice-{}", unique_stamp());
+        let child = spawn_playback(&binary_path, wav_path, &stream_name)?;
+        Ok(Self {
+            child,
+            binary: binary_path.display().to_string(),
+            binary_path,
+            started: Instant::now(),
+            stream_name,
+            pactl,
+            wav_path: wav_path.to_path_buf(),
+            wav_bytes,
+            declared_duration_ms: wav_duration_ms(wav_path).unwrap_or(0),
+        })
+    }
+
+    fn started_report(&self) -> PlaybackStarted {
+        PlaybackStarted {
+            engine: PLAYBACK_PLAYER,
+            basis: PLAYBACK_BASIS,
+            binary: self.binary.clone(),
+            child_pid: self.child.id(),
+            stream_name: self.stream_name.clone(),
+            wav_bytes: self.wav_bytes,
+            declared_duration_ms: self.declared_duration_ms,
+        }
+    }
+
+    /// Testigo puntual del flujo antes del corte (`None`
+    /// sin testigo `pactl`).
+    fn stream_seen_now(&self) -> Option<bool> {
+        self.pactl
+            .as_deref()
+            .and_then(|p| playback_stream_present(&self.stream_name, p))
+    }
+
+    /// Corta el proceso al vuelo y espera su salida,
+    /// midiendo jugado y latencia de corte. La verificación
+    /// del recurso va después ([`Self::finish_interrupt`])
+    /// para no retrasar la parada cuando llama el barge-in.
+    fn stop_child_now(&mut self) -> (u64, u64, bool) {
+        let kill_at = Instant::now();
+        let played_ms = kill_at.duration_since(self.started).as_millis() as u64;
+        let _ = self.child.kill();
+        let exited = wait_child(&mut self.child, Duration::from_secs(5));
+        let stop_latency_ms = kill_at.elapsed().as_millis() as u64;
+        (played_ms, stop_latency_ms, exited)
+    }
+
+    fn finish_interrupt(
+        self,
+        played_ms: u64,
+        stop_latency_ms: u64,
+        child_exited: bool,
+        stream_seen_before: Option<bool>,
+        onset_stop_latency_ms: Option<u64>,
+    ) -> PlaybackInterruptReport {
+        let stream_gone_after = self
+            .pactl
+            .as_deref()
+            .and_then(|p| wait_stream_gone(&self.stream_name, p, Duration::from_secs(2)));
+        let second_ok = child_exited
+            && second_playback_ok(&self.binary_path, &self.wav_path, &self.stream_name);
+        let stopped_before_end = child_exited
+            && self.declared_duration_ms > 0
+            && played_ms < self.declared_duration_ms;
+        PlaybackInterruptReport {
+            engine: PLAYBACK_PLAYER,
+            basis: PLAYBACK_BASIS,
+            real: true,
+            binary: self.binary.clone(),
+            child_pid: self.child.id(),
+            stream_name: self.stream_name.clone(),
+            wav_bytes: self.wav_bytes,
+            declared_duration_ms: self.declared_duration_ms,
+            played_ms,
+            stop_latency_ms,
+            onset_stop_latency_ms,
+            stopped_before_end,
+            child_exited,
+            stream_seen_before,
+            stream_gone_after,
+            second_playback_ok: second_ok,
+            resource_free: child_exited && second_ok && stream_gone_after != Some(true),
+            witness: if self.pactl.is_some() {
+                "pactl_list_sink_inputs"
+            } else {
+                "sin_pactl_solo_proceso_hijo"
+            },
+            as_user_response: false,
+            grants_permission: false,
+        }
+    }
+}
+
+/// Sonda de la vía de reproducción real: presencia del
+/// binario `paplay` en el `PATH` (mismo criterio que el
+/// resto de la sonda). Que el servidor responda se prueba
+/// al lanzar; ahí el motivo `sin_destino_audio` separa el
+/// `NOT_RUN` honesto del fallo real.
+pub fn probe_playback() -> EngineProbe {
+    probe_binary(
+        "playback",
+        PLAYBACK_PLAYER,
+        PLAYBACK_PLAYER,
+        "sin binario local: reproduccion real NOT_RUN; la interrupcion en proceso sigue ejercitada sin destino",
+    )
+}
+
+/// Reproduce un WAV por el destino real y lo interrumpe
+/// tras `hold` (debe ser menor que la duración del WAV),
+/// demostrando que la salida se detiene antes del final y
+/// que el recurso queda libre. Sin `paplay` o sin servidor
+/// responde el motivo `NOT_RUN` cerrado; si el proceso no
+/// sostiene la reproducción habiendo servidor, es un
+/// fallo real (`reproduccion_no_sostenida`).
+pub fn play_wav_and_interrupt(
+    wav_path: &std::path::Path,
+    hold: Duration,
+) -> Result<PlaybackInterruptReport, &'static str> {
+    let mut handle = PlaybackHandle::begin(wav_path)?;
+    let deadline = Instant::now() + hold;
+    let mut seen: Option<bool> = None;
+    loop {
+        match handle.child.try_wait() {
+            Ok(Some(_)) => {
+                return Err(if handle.pactl.is_some() {
+                    "reproduccion_no_sostenida"
+                } else {
+                    PLAYBACK_NOT_RUN_NO_DEST
+                });
+            }
+            Ok(None) => {}
+            Err(_) => return Err("reproduccion_no_sostenida"),
+        }
+        if seen != Some(true) {
+            match handle.stream_seen_now() {
+                Some(true) => seen = Some(true),
+                Some(false) => {
+                    if seen.is_none() {
+                        seen = Some(false);
+                    }
+                }
+                None => {}
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let (played_ms, stop_latency_ms, exited) = handle.stop_child_now();
+    Ok(handle.finish_interrupt(played_ms, stop_latency_ms, exited, seen, None))
+}
+
+/// Como [`play_wav_and_interrupt`] pero escribiendo el WAV
+/// desde muestras PCM 16 kHz mono bajo `TMPDIR` y
+/// borrándolo al terminar, haya o no entorno.
+pub fn play_samples_and_interrupt(
+    samples: &[i16],
+    hold: Duration,
+) -> Result<PlaybackInterruptReport, &'static str> {
+    let dir = std::env::temp_dir().join(format!("begira-play-{}", unique_stamp()));
+    std::fs::create_dir_all(&dir).map_err(|_| "temporal_no_escribible")?;
+    let wav = dir.join("reproduccion.wav");
+    let written = write_wav(&wav, samples);
+    let result = match written {
+        Ok(_) => play_wav_and_interrupt(&wav, hold),
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
 
 /// Estado declarado de un componente de voz en la sonda.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -672,6 +1182,20 @@ pub struct BargeInReport {
     pub delegate_cancelled: bool,
     pub intervention_json: String,
     pub acp_cancel_json: Option<String>,
+    /// Había reproducción real en curso y quedó cortada.
+    pub playback_interrupted: bool,
+    /// Del onset de habla al proceso de reproducción parado.
+    pub playback_stop_latency_ms: Option<u64>,
+    /// El destino quedó libre tras el corte (ver
+    /// [`PlaybackInterruptReport::resource_free`]).
+    pub playback_resource_free: Option<bool>,
+    /// El informe completo de la reproducción, si la hubo.
+    pub playback: Option<PlaybackInterruptReport>,
+    /// Siempre `false`: interrumpir no es la respuesta de
+    /// la persona (BEG-148, AC3).
+    pub as_user_response: bool,
+    /// Siempre `false`: interrumpir no concede permiso alguno.
+    pub grants_permission: bool,
 }
 
 impl BargeInReport {
@@ -680,8 +1204,20 @@ impl BargeInReport {
             Some(c) => quoted(c),
             None => "null".to_string(),
         };
+        let opt_u64 = |v: Option<u64>| match v {
+            Some(n) => n.to_string(),
+            None => "null".to_string(),
+        };
+        let opt_bool = |v: Option<bool>| match v {
+            Some(b) => b.to_string(),
+            None => "null".to_string(),
+        };
+        let playback = match &self.playback {
+            Some(p) => p.to_json(),
+            None => "null".to_string(),
+        };
         format!(
-            "{{\"stoppedResponse\":{},\"stopLatencyMs\":{},\"guidePaused\":{},\"turnCancelled\":{},\"delegateCancelled\":{},\"acpCancel\":{},\"intervention\":{}}}",
+            "{{\"stoppedResponse\":{},\"stopLatencyMs\":{},\"guidePaused\":{},\"turnCancelled\":{},\"delegateCancelled\":{},\"acpCancel\":{},\"intervention\":{},\"playbackInterrupted\":{},\"playbackStopLatencyMs\":{},\"playbackResourceFree\":{},\"playback\":{},\"asUserResponse\":{},\"grantsPermission\":{}}}",
             self.stopped_response,
             self.stop_latency_ms,
             self.guide_paused,
@@ -689,6 +1225,12 @@ impl BargeInReport {
             self.delegate_cancelled,
             acp,
             self.intervention_json,
+            self.playback_interrupted,
+            opt_u64(self.playback_stop_latency_ms),
+            opt_bool(self.playback_resource_free),
+            playback,
+            self.as_user_response,
+            self.grants_permission,
         )
     }
 }
@@ -711,6 +1253,7 @@ pub struct VoiceSession {
     retain_approved: bool,
     speech_onset: Option<Instant>,
     speaking_text: Option<String>,
+    playback: Option<PlaybackHandle>,
     pub frames_accepted: u64,
     pub frames_rejected_no_consent: u64,
     pub utterances_completed: u64,
@@ -741,6 +1284,7 @@ impl VoiceSession {
             retain_approved: false,
             speech_onset: None,
             speaking_text: None,
+            playback: None,
             frames_accepted: 0,
             frames_rejected_no_consent: 0,
             utterances_completed: 0,
@@ -779,6 +1323,11 @@ impl VoiceSession {
     /// en curso y borra lo retenido (audio, parciales y
     /// finales en memoria). Reanudar exige un grant nuevo.
     pub fn revoke_mic(&mut self, reason: &str) {
+        // La voz que suena se para ya, sin verificación:
+        // revocar no espera a testigos del servidor.
+        if let Some(mut handle) = self.playback.take() {
+            handle.stop_child_now();
+        }
         let cleared = (self.utterance.len() + self.last_audio.len()) as u64 * 2;
         self.audio_cleared_on_revoke_bytes += cleared;
         self.partials_cleared_on_revoke += self.partials.len() as u64;
@@ -839,6 +1388,61 @@ impl VoiceSession {
 
     pub fn speaking_text(&self) -> Option<&str> {
         self.speaking_text.as_deref()
+    }
+
+    pub fn playback_active(&self) -> bool {
+        self.playback.is_some()
+    }
+
+    /// Empieza a sonar de verdad el WAV dado por el
+    /// destino por defecto del sistema y lo registra como
+    /// la respuesta en curso: el barge-in la cortará al
+    /// vuelo. Con reproducción ya activa falla cerrado
+    /// (`reproduccion_ya_activa`); sin `paplay` o sin
+    /// servidor, el motivo `NOT_RUN` cerrado — jamás un
+    /// destino fingido y jamás texto sin sonido presentado
+    /// como reproducción.
+    pub fn begin_response_playback(
+        &mut self,
+        wav_path: &std::path::Path,
+        text: &str,
+    ) -> Result<PlaybackStarted, &'static str> {
+        if self.playback.is_some() {
+            return Err("reproduccion_ya_activa");
+        }
+        let handle = PlaybackHandle::begin(wav_path)?;
+        let started = handle.started_report();
+        self.speaking_text = Some(text.to_string());
+        self.playback = Some(handle);
+        Ok(started)
+    }
+
+    /// Corta la reproducción real en curso, si la hay, y
+    /// verifica que el recurso quedó libre. No toca guía,
+    /// turno ni delegación: para eso está [`Self::barge_in`],
+    /// que además aplica la intervención humana.
+    pub fn interrupt_playback(&mut self) -> Option<PlaybackInterruptReport> {
+        let mut handle = self.playback.take()?;
+        // Se mata primero: sondear al servidor antes del
+        // corte retrasaría la parada que se está midiendo.
+        // El «visto antes» queda `null` en esta vía (solo
+        // las rutas con espera `play_*` lo sondean sin
+        // retrasar el corte); el «ido después» sí se verifica.
+        let (played_ms, stop_latency_ms, exited) = handle.stop_child_now();
+        // La latencia onset→parado se captura aquí, al
+        // salir el proceso; la verificación posterior no
+        // infla la medida de la parada.
+        let onset_stop = self
+            .speech_onset
+            .map(|o| o.elapsed().as_millis() as u64);
+        self.speaking_text = None;
+        Some(handle.finish_interrupt(
+            played_ms,
+            stop_latency_ms,
+            exited,
+            None,
+            onset_stop,
+        ))
     }
 
     /// Ingiere un frame PCM. Sin grant devuelve
@@ -928,9 +1532,16 @@ impl VoiceSession {
     /// intervención humana existente sobre guía, turno y
     /// delegación (BEG-131) y emite la cancelación ACP de
     /// la sesión indicada. La latencia de parada se mide
-    /// del onset a la intervención ya aplicada. Sin
-    /// respuesta activa devuelve `None`: dictar no interrumpe
-    /// lo que no suena.
+    /// del onset a la intervención ya aplicada. Si la
+    /// respuesta sonaba de verdad ([`Self::begin_response_playback`]),
+    /// su proceso se corta primero y la latencia del onset
+    /// a la salida del proceso va en el informe
+    /// (`playbackStopLatencyMs`), con la verificación de
+    /// recurso libre tras la intervención. Interrumpir
+    /// jamás cuenta como respuesta de la persona ni
+    /// concede permiso: solo revoca (`asUserResponse:false`,
+    /// `grantsPermission:false`). Sin respuesta activa
+    /// devuelve `None`: dictar no interrumpe lo que no suena.
     pub fn barge_in(
         &mut self,
         guide: &mut crate::guide::Guide,
@@ -943,6 +1554,21 @@ impl VoiceSession {
         if self.speaking_text.is_none() {
             return None;
         }
+        // Primero el sonido: el proceso se corta al vuelo
+        // y su latencia se mide del onset a la salida. La
+        // verificación del recurso (testigo y segunda
+        // reproducción) espera a que la intervención ya
+        // esté aplicada, para no retrasar la pausa.
+        let mut pending_playback = None;
+        if let Some(mut handle) = self.playback.take() {
+            // Sin sonda previa: el onset→parado no espera
+            // a un proceso testigo. El «visto antes» va
+            // `null` en esta vía; el recurso se verifica
+            // tras la intervención.
+            let (played_ms, stop_latency_ms, exited) = handle.stop_child_now();
+            let onset_stop = onset.elapsed().as_millis() as u64;
+            pending_playback = Some((handle, played_ms, stop_latency_ms, exited, onset_stop));
+        }
         let intervention = crate::guide::human_intervention(
             crate::guide::HumanGesture::RevokeGesture,
             guide,
@@ -952,6 +1578,16 @@ impl VoiceSession {
         );
         let stop_latency_ms = now.saturating_duration_since(onset).as_millis() as u64;
         self.speaking_text = None;
+        let playback =
+            pending_playback.map(|(handle, played_ms, stop_latency_ms, exited, onset_stop)| {
+                handle.finish_interrupt(
+                    played_ms,
+                    stop_latency_ms,
+                    exited,
+                    None,
+                    Some(onset_stop),
+                )
+            });
         let acp_cancel_json = acp_session_id.map(crate::acp::render_escalation_cancel);
         Some(BargeInReport {
             stopped_response: true,
@@ -961,6 +1597,14 @@ impl VoiceSession {
             delegate_cancelled: intervention.delegate_cancelled,
             intervention_json: intervention.to_json(),
             acp_cancel_json,
+            playback_interrupted: playback.is_some(),
+            playback_stop_latency_ms: playback
+                .as_ref()
+                .and_then(|p| p.onset_stop_latency_ms),
+            playback_resource_free: playback.as_ref().map(|p| p.resource_free),
+            playback,
+            as_user_response: false,
+            grants_permission: false,
         })
     }
 
@@ -987,6 +1631,16 @@ impl VoiceSession {
             self.audio_cleared_on_revoke_bytes,
             self.partials_cleared_on_revoke,
         )
+    }
+}
+
+impl Drop for VoiceSession {
+    fn drop(&mut self) {
+        // Soltar la sesión nunca deja sonar un proceso:
+        // sin corte explícito, el hijo se mata aquí.
+        if let Some(mut handle) = self.playback.take() {
+            handle.stop_child_now();
+        }
     }
 }
 
@@ -1321,5 +1975,445 @@ mod tests {
                 println!("BEG133-TTS-REAL espeak=absent (declarado, sin instalar nada)");
             }
         }
+    }
+
+    // -- BEG-148: reproducción real, corte al vuelo y recurso libre.
+
+    fn tone_samples(seconds: u32) -> Vec<i16> {
+        let total = SAMPLE_RATE as usize * seconds as usize;
+        (0..total)
+            .map(|i| {
+                (1200.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / SAMPLE_RATE as f64)
+                    .sin()) as i16
+            })
+            .collect()
+    }
+
+    fn afirmar_interrupcion_real(
+        rep: &PlaybackInterruptReport,
+        played_min_ms: u64,
+        exigir_visto_antes: bool,
+    ) {
+        assert!(rep.real, "reproduccion real etiquetada: {rep:?}");
+        assert_eq!(rep.engine, PLAYBACK_PLAYER);
+        assert_eq!(rep.basis, PLAYBACK_BASIS);
+        assert!(rep.child_exited, "el proceso paro: {rep:?}");
+        assert!(
+            rep.stopped_before_end,
+            "cortado antes del final (played_ms={}, declared_duration_ms={})",
+            rep.played_ms, rep.declared_duration_ms
+        );
+        assert!(
+            rep.played_ms >= played_min_ms,
+            "sono al menos el tiempo pedido: {} ms",
+            rep.played_ms
+        );
+        assert!(
+            rep.played_ms < rep.declared_duration_ms,
+            "no llego al final del WAV"
+        );
+        assert!(
+            rep.stop_latency_ms < 5000,
+            "corte acotado en el tiempo: {} ms",
+            rep.stop_latency_ms
+        );
+        assert!(
+            rep.second_playback_ok,
+            "el destino acepto una segunda reproduccion tras el corte: {rep:?}"
+        );
+        assert!(rep.resource_free, "recurso libre tras interrumpir: {rep:?}");
+        assert!(!rep.as_user_response && !rep.grants_permission, "{rep:?}");
+        if rep.witness == "pactl_list_sink_inputs" {
+            if exigir_visto_antes {
+                assert_eq!(
+                    rep.stream_seen_before,
+                    Some(true),
+                    "testigo del servidor: el flujo estuvo listado antes del corte"
+                );
+            } else {
+                assert_eq!(
+                    rep.stream_seen_before,
+                    None,
+                    "via de sesion: sin sonda previa declarada (null), nunca fingida"
+                );
+            }
+            assert_eq!(
+                rep.stream_gone_after,
+                Some(false),
+                "testigo del servidor: el flujo salio de la lista tras el corte"
+            );
+        }
+        println!("BEG148-PLAYBACK-REAL {}", rep.to_json());
+    }
+
+    #[test]
+    fn beg148_reproduccion_real_interrumpida_libera_el_destino() {
+        let samples = tone_samples(12);
+        match play_samples_and_interrupt(&samples, Duration::from_millis(600)) {
+            Ok(rep) => afirmar_interrupcion_real(&rep, 500, true),
+            Err(reason) if playback_not_run_reason(reason) => {
+                // NOT_RUN por vía destino, con la sonda como
+                // evidencia; el camino real más cercano (el
+                // barge-in en proceso sobre PCM doble
+                // etiquetado) se ejercita y se etiqueta.
+                let sonda = probe_playback();
+                println!(
+                    "BEG148-PLAYBACK NOT_RUN motivo={reason} sonda={}",
+                    render_probe_json(&[sonda])
+                );
+                let mut g = guide();
+                let mut turn = TurnManager::new("dest-1".to_string());
+                let mut delegate = WebDelegateManager::new();
+                let mut s = VoiceSession::new();
+                s.grant_mic();
+                s.begin_response("respuesta en curso");
+                s.push_frame(&speech_frame(), Instant::now()).unwrap();
+                let report = s
+                    .barge_in(&mut g, &mut turn, &mut delegate, None, Instant::now())
+                    .expect("barge-in en proceso sobre el camino cercano");
+                assert!(report.stopped_response);
+                assert!(!report.playback_interrupted, "sin destino no hay proceso que cortar");
+                println!(
+                    "BEG148-PLAYBACK NOT_RUN camino_cercano=barge_in_sesion_pcm_doble_es_real_proceso reproduccion=not_run"
+                );
+            }
+            Err(other) => {
+                panic!("BEG148-PLAYBACK fallo real no clasificado como NOT_RUN: {other}")
+            }
+        }
+    }
+
+    #[test]
+    fn beg148_sintesis_real_reproducida_e_interrumpida() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let wav = std::env::temp_dir().join(format!(
+            "begira-beg148-tts-{}-{}.wav",
+            std::process::id(),
+            stamp
+        ));
+        let texto = "Pausa la guía, por favor. ".repeat(16);
+        match synthesize_with_espeak_wav(&texto, &wav) {
+            Ok(report) => {
+                let played = play_wav_and_interrupt(&wav, Duration::from_millis(700));
+                let _ = std::fs::remove_file(&wav);
+                assert!(report.real, "sintesis real etiquetada: {report:?}");
+                assert_eq!(report.engine, "espeak-ng");
+                assert!(!report.retained, "el producto no retiene el WAV: {report:?}");
+                assert!(report.wav_bytes > 44, "WAV de voz con datos: {report:?}");
+                println!(
+                    "BEG148-TTS-REAL elapsed_ms={} wav_bytes={} retained={}",
+                    report.elapsed_ms, report.wav_bytes, report.retained
+                );
+                match played {
+                    Ok(rep) => {
+                        assert!(
+                            rep.declared_duration_ms > 7000,
+                            "el WAV espeak es largo: {} ms",
+                            rep.declared_duration_ms
+                        );
+                        afirmar_interrupcion_real(&rep, 600, true);
+                    }
+                    Err(reason) if playback_not_run_reason(reason) => {
+                        println!(
+                            "BEG148-E2E NOT_RUN motivo={reason} (sintesis real medida; reproduccion real not_run)"
+                        );
+                    }
+                    Err(other) => {
+                        panic!("BEG148-E2E fallo real reproduciendo el WAV de espeak: {other}")
+                    }
+                }
+            }
+            Err("espeak_ausente") => {
+                let _ = std::fs::remove_file(&wav);
+                assert!(find_binary("espeak-ng").is_none());
+                println!(
+                    "BEG148-TTS-REAL NOT_RUN motivo=espeak_ausente sonda={}",
+                    render_probe_json(&probe_engines())
+                );
+            }
+            Err(other) => {
+                let _ = std::fs::remove_file(&wav);
+                panic!("BEG148-TTS-REAL fallo real de sintesis: {other}")
+            }
+        }
+    }
+
+    #[test]
+    fn beg148_revocar_detiene_la_reproduccion_real() {
+        let dir = std::env::temp_dir().join(format!("begira-beg148-revoke-{}", unique_stamp()));
+        std::fs::create_dir_all(&dir).expect("temporal de la prueba");
+        let wav = dir.join("tono.wav");
+        write_wav(&wav, &tone_samples(12)).expect("WAV de la prueba");
+        let mut s = VoiceSession::new();
+        s.grant_mic();
+        match s.begin_response_playback(&wav, "respuesta larga en curso") {
+            Ok(started) => {
+                assert!(s.playback_active() && s.response_active(), "reproduccion activa");
+                assert_eq!(
+                    s.begin_response_playback(&wav, "otra respuesta"),
+                    Err("reproduccion_ya_activa"),
+                    "segunda reproduccion simultanea falla cerrado"
+                );
+                std::thread::sleep(Duration::from_millis(300));
+                {
+                    let handle = s.playback.as_mut().expect("proceso en curso");
+                    assert!(
+                        matches!(handle.child.try_wait(), Ok(None)),
+                        "el proceso sigue sonando antes de revocar"
+                    );
+                }
+                s.revoke_mic("prueba beg148");
+                assert!(!s.playback_active(), "revocar paro el proceso");
+                assert!(!s.response_active(), "revocar paro la respuesta");
+                if let Some(pactl) = find_binary("pactl") {
+                    let gone = wait_stream_gone(
+                        &started.stream_name,
+                        &pactl,
+                        Duration::from_secs(2),
+                    );
+                    assert_eq!(gone, Some(false), "testigo: flujo fuera del servidor");
+                }
+                println!(
+                    "BEG148-REVOKE-PLAYBACK proceso_parado stream={} started={}",
+                    started.stream_name,
+                    started.to_json()
+                );
+            }
+            Err(reason) if playback_not_run_reason(reason) => {
+                println!(
+                    "BEG148-REVOKE-PLAYBACK NOT_RUN motivo={reason} sonda={}",
+                    render_probe_json(&[probe_playback()])
+                );
+            }
+            Err(other) => {
+                panic!("BEG148-REVOKE-PLAYBACK fallo real al lanzar: {other}")
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn beg148_barge_in_corta_la_reproduccion_real() {
+        let dir = std::env::temp_dir().join(format!("begira-beg148-barge-{}", unique_stamp()));
+        std::fs::create_dir_all(&dir).expect("temporal de la prueba");
+        let wav = dir.join("tono.wav");
+        write_wav(&wav, &tone_samples(12)).expect("WAV de la prueba");
+        let mut g = guide();
+        let mut turn = TurnManager::new("dest-148c".to_string());
+        let now = Instant::now();
+        turn.grant(now, "agente-a", "demo", 7, 7, Some(4242), 30_000)
+            .expect("concesión de turno");
+        let mut delegate = WebDelegateManager::new();
+        let pres = delegate
+            .present(&delegate_entry(), "doc-1", "exportar el formulario")
+            .expect("presentación");
+        delegate.grant(&pres, true, 0, now).expect("concesión de delegación");
+        let mut s = VoiceSession::new();
+        s.grant_mic();
+        match s.begin_response_playback(&wav, "respuesta larga en curso") {
+            Ok(started) => {
+                assert!(s.playback_active() && s.response_active());
+                std::thread::sleep(Duration::from_millis(300));
+                // Onset de habla sobre la reproducción en curso.
+                let onset_at = Instant::now();
+                let out = s.push_frame(&speech_frame(), onset_at).unwrap();
+                assert!(out.speech_started, "onset registrado");
+                let report = s
+                    .barge_in(&mut g, &mut turn, &mut delegate, Some("sesion-acp-148"), Instant::now())
+                    .expect("barge-in aplicado");
+                assert!(report.stopped_response);
+                assert!(report.playback_interrupted, "habia proceso que cortar: {report:?}");
+                assert!(!s.playback_active() && !s.response_active(), "nada sigue sonando");
+                let latency = report
+                    .playback_stop_latency_ms
+                    .expect("latencia onset→proceso parado medida");
+                assert!(latency < 5000, "corte acotado: {latency} ms");
+                assert_eq!(report.playback_resource_free, Some(true), "{report:?}");
+                assert!(s.finals().is_empty(), "el corte no fabrica respuesta del usuario");
+                assert!(!report.as_user_response && !report.grants_permission);
+                assert!(report.guide_paused && report.turn_cancelled && report.delegate_cancelled);
+                let pb = report.playback.as_ref().expect("informe de reproduccion");
+                assert_eq!(pb.stream_name, started.stream_name);
+                afirmar_interrupcion_real(pb, 200, false);
+                assert!(
+                    pb.onset_stop_latency_ms.is_some_and(|v| v < 5000),
+                    "onset→parado en el informe de reproduccion: {pb:?}"
+                );
+                println!(
+                    "BEG148-BARGE-IN-PLAYBACK onset_stop_latency_ms={latency} stopped_before_end={}",
+                    pb.stopped_before_end
+                );
+            }
+            Err(reason) if playback_not_run_reason(reason) => {
+                println!(
+                    "BEG148-BARGE-IN-PLAYBACK NOT_RUN motivo={reason} sonda={}",
+                    render_probe_json(&[probe_playback()])
+                );
+                // Camino cercano real en proceso, etiquetado.
+                s.begin_response("respuesta larga en curso");
+                s.push_frame(&speech_frame(), Instant::now()).unwrap();
+                let report = s
+                    .barge_in(&mut g, &mut turn, &mut delegate, None, Instant::now())
+                    .expect("barge-in en proceso");
+                assert!(report.stopped_response && !report.playback_interrupted);
+                println!("BEG148-BARGE-IN-PLAYBACK NOT_RUN camino_cercano=barge_in_sesion_sin_destino");
+            }
+            Err(other) => {
+                panic!("BEG148-BARGE-IN-PLAYBACK fallo real al lanzar: {other}")
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn beg148_interrumpir_jamas_es_respuesta_ni_concede_permiso() {
+        use crate::turn::StatusView;
+        // Caso A: nada concedido. Interrumpir no concede
+        // turno ni delegación y no crea ningún final.
+        let mut g = guide();
+        let mut turn = TurnManager::new("dest-148a".to_string());
+        let mut delegate = WebDelegateManager::new();
+        let mut s = VoiceSession::new();
+        s.grant_mic();
+        s.begin_response("respuesta en curso");
+        s.push_frame(&speech_frame(), Instant::now()).unwrap();
+        assert!(s.finals().is_empty() && s.utterances_completed == 0);
+        let report = s
+            .barge_in(
+                &mut g,
+                &mut turn,
+                &mut delegate,
+                Some("sesion-acp-148"),
+                Instant::now(),
+            )
+            .expect("barge-in aplicado");
+        assert!(report.stopped_response);
+        assert!(
+            !report.turn_cancelled && !report.delegate_cancelled,
+            "no había nada que cancelar: {report:?}"
+        );
+        assert!(!report.as_user_response && !report.grants_permission, "{report:?}");
+        assert!(
+            s.finals().is_empty() && s.utterances_completed == 0,
+            "interrumpir no cierra enunciado ni fabrica respuesta del usuario"
+        );
+        assert!(!s.response_active());
+        let (view, _) = turn.status(Instant::now(), 0);
+        assert!(
+            matches!(view, StatusView::None { .. } | StatusView::Dead { .. }),
+            "sin turno vivo tras interrumpir"
+        );
+        assert!(delegate.pending_tool_name().is_none());
+        assert!(delegate.record().is_none(), "ninguna delegación nació de la interrupción");
+        assert_eq!(g.view_now("x", "y").status, "paused");
+        let json = report.to_json();
+        assert!(json.contains("\"asUserResponse\":false"), "{json}");
+        assert!(json.contains("\"grantsPermission\":false"), "{json}");
+        assert!(json.contains("\"playbackInterrupted\":false"), "{json}");
+        println!("BEG148-AC3-A {json}");
+
+        // Caso B: turno y delegación concedidos. Interrumpir
+        // revoca lo pendiente; sigue sin conceder ni responder.
+        let mut g2 = guide();
+        let mut turn2 = TurnManager::new("dest-148b".to_string());
+        let now2 = Instant::now();
+        turn2
+            .grant(now2, "agente-a", "demo", 7, 7, Some(4242), 30_000)
+            .expect("concesión de turno");
+        let mut delegate2 = WebDelegateManager::new();
+        let pres = delegate2
+            .present(&delegate_entry(), "doc-1", "exportar el formulario")
+            .expect("presentación");
+        delegate2.grant(&pres, true, 0, now2).expect("concesión de delegación");
+        let mut s2 = VoiceSession::new();
+        s2.grant_mic();
+        s2.begin_response("respuesta en curso");
+        s2.push_frame(&speech_frame(), Instant::now()).unwrap();
+        let finales_antes = s2.finals().len();
+        let report2 = s2
+            .barge_in(&mut g2, &mut turn2, &mut delegate2, None, Instant::now())
+            .expect("barge-in aplicado");
+        assert!(report2.turn_cancelled && report2.delegate_cancelled, "{report2:?}");
+        assert!(!report2.as_user_response && !report2.grants_permission);
+        assert_eq!(s2.finals().len(), finales_antes, "sin final nuevo por interrumpir");
+        let (view2, _) = turn2.status(Instant::now(), 0);
+        assert!(
+            matches!(view2, StatusView::None { .. } | StatusView::Dead { .. }),
+            "turno revocado, jamás concedido por la interrupción"
+        );
+        assert!(delegate2.pending_tool_name().is_none());
+        println!("BEG148-AC3-B {}", report2.to_json());
+    }
+
+    #[test]
+    fn beg148_dimensiones_asr_tts_playback_medidas_o_not_run() {
+        let probes = probe_engines();
+        let by_id = |id: &str| {
+            probes
+                .iter()
+                .find(|p| p.id == id)
+                .expect("componente en sonda")
+        };
+        // ASR real: medido donde hay binario; NOT_RUN cerrado sin él.
+        let asr = by_id("whisper");
+        match find_binary("whisper") {
+            Some(_) => {
+                assert_eq!(asr.state, EngineState::Real);
+                let started = Instant::now();
+                let texto = recognize_with_whisper(&tone_samples(1))
+                    .expect("whisper real ejercitado con latencia medida");
+                println!(
+                    "BEG148-ASR-REAL elapsed_ms={} chars={}",
+                    started.elapsed().as_millis(),
+                    texto.chars().count()
+                );
+            }
+            None => {
+                assert_eq!(asr.state, EngineState::DoubleOnlyNotRun);
+                assert_eq!(
+                    recognize_with_whisper(&speech_frame()),
+                    Err("whisper_ausente"),
+                    "sin binario jamás un texto fingido"
+                );
+                println!(
+                    "BEG148-ASR-REAL NOT_RUN motivo=sin_binario_whisper nota={}",
+                    asr.note
+                );
+            }
+        }
+        // Piper: sin productor en el crate, NOT_RUN en todo caso.
+        let piper = by_id("piper");
+        match find_binary("piper") {
+            Some(path) => println!(
+                "BEG148-TTS-PIPER NOT_RUN motivo=sin_productor_en_el_crate binario={}",
+                path.display()
+            ),
+            None => {
+                assert_eq!(piper.state, EngineState::DoubleOnlyNotRun);
+                println!(
+                    "BEG148-TTS-PIPER NOT_RUN motivo=sin_binario_piper nota={}",
+                    piper.note
+                );
+            }
+        }
+        // Espeak: la medida está en beg148_sintesis_real_*; aquí, coherencia.
+        let espeak = by_id("espeak-ng");
+        match find_binary("espeak-ng") {
+            Some(_) => assert_eq!(espeak.state, EngineState::Real),
+            None => assert_eq!(espeak.state, EngineState::DoubleOnlyNotRun),
+        }
+        // Reproducción: la sonda casa con el binario presente.
+        let pb = probe_playback();
+        match find_binary(PLAYBACK_PLAYER) {
+            Some(_) => assert_eq!(pb.state, EngineState::Real),
+            None => {
+                assert_eq!(pb.state, EngineState::DoubleOnlyNotRun);
+                assert!(pb.note.contains("NOT_RUN"), "{}", pb.note);
+            }
+        }
+        println!("BEG148-PLAYBACK-SONDA {}", render_probe_json(&[pb]));
     }
 }
