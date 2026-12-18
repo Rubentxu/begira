@@ -1604,7 +1604,7 @@
         "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
         "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
       ],
-      "nota": "Módulo del crate (BEG-133): voz local e interrupción como otra superficie de la guía — VAD por energía en proceso, reconocimiento incremental y síntesis opcional locales sin nube; micrófono opt-in revocable con borrado, sin retención de audio por defecto, barge-in medido reutilizando human_intervention (guía) y session/cancel (ACP), sonda con NOT_RUN declarado por componente sin motor presente. Lo compila el binario `begira`; sus pruebas propias son unitarias Rust (`voice::`), no de la suite Node."
+      "nota": "Módulo del crate (BEG-133): voz local e interrupción como otra superficie de la guía — VAD por energía en proceso, reconocimiento incremental y síntesis opcional locales sin nube; micrófono opt-in revocable con borrado, sin retención de audio por defecto, barge-in medido reutilizando human_intervention (guía) y session/cancel (ACP), sonda con NOT_RUN declarado por componente sin motor presente. BEG-148 añade la reproducción real por paplay sobre el destino por defecto con interrupción al vuelo (barge-in y revoke cortan el proceso, verifican recurso libre con testigo pactl si lo hay y declaran NOT_RUN cerrado sin binario o sin servidor), la síntesis espeak-ng conservada en ruta del llamante para el extremo a extremo y la garantía de que interrumpir jamás cuenta como respuesta ni concede permiso. Lo compila el binario `begira`; sus pruebas propias son unitarias Rust (`voice::`), no de la suite Node."
     },
     "src/predict.rs": {
       "pruebas": [
@@ -1868,7 +1868,7 @@
         "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
         "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
       ],
-      "nota": "Módulo del crate (BEG-143): coste real por seam (preparación/ejecución/espera de BEG-118 sobre histogramas de BEG-125) con NOT_RUN declarado y patrón de honestidad de BEG-138; compone wayland, pipelinek, reflex, decision, decision_compare, perception, voice y turn sin modificarlos; lo compila el binario `begira` que ejercitan las 19 de integración, igual que src/main.rs; sus pruebas propias son unitarias Rust (`seam_measure::`), no de la suite Node."
+      "nota": "Módulo del crate (BEG-143): coste real por seam (preparación/ejecución/espera de BEG-118 sobre histogramas de BEG-125) con NOT_RUN declarado y patrón de honestidad de BEG-138; compone wayland, pipelinek, reflex, decision, decision_compare, perception, voice (incluida su fila BEG-148 de reproducción real interrumpida, NOT_RUN sin destino) y turn sin modificarlos; lo compila el binario `begira` que ejercitan las 19 de integración, igual que src/main.rs; sus pruebas propias son unitarias Rust (`seam_measure::`), no de la suite Node."
     },
     "src/system2.rs": {
       "pruebas": [
