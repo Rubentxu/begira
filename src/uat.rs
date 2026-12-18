@@ -41,6 +41,15 @@
 //! (evaluación completa) para que el corte no dependa de que
 //! alguien haya leído el informe previamente (BEG-041).
 //!
+//! Gesto observado (BEG-088): cada paso del informe separa
+//! actor, medio y gesto ([`ObservedGesture`]) en vez de
+//! reducirlos a la única cadena `channel`. La terminal se
+//! conserva como medio de la captura; el gesto de la persona
+//! que teclea en ella es `teclado`, el delegado con recibo es
+//! `agente`, y el efecto sin actor probado no aporta gesto
+//! (`gesto: null`): sin gesto observado no hay acción única
+//! que repetir después.
+//!
 //! Silencio: en un caso `silent` no se emite ninguna pista ni
 //! ninguna acción. Las vistas ocultan propuesta e pista, pedir
 //! ayuda queda bloqueado (contado en `blocked_help_requests`, sin
@@ -108,6 +117,19 @@ impl Channel {
             _ => None,
         }
     }
+
+    /// Actor del gesto observado (BEG-088), incluido el registro
+    /// `uncertain`: a diferencia de [`Channel::parse`], sí acepta
+    /// `uncertain`, porque un gesto observado puede constatar que
+    /// el actor no quedó probado sin inventar uno.
+    pub fn parse_actor(value: &str) -> Option<Self> {
+        match value {
+            "operator" => Some(Channel::Operator),
+            "agent" => Some(Channel::Agent),
+            "uncertain" => Some(Channel::Uncertain),
+            _ => None,
+        }
+    }
 }
 
 /// Atribución de un paso acreditado según la ayuda pedida hasta ese
@@ -151,6 +173,169 @@ impl Attribution {
             "uncertain" => Some(Attribution::Uncertain),
             _ => None,
         }
+    }
+}
+
+/// Medio en el que ocurre la acción observada (BEG-088): la
+/// superficie, separada del actor y del gesto. La captura UAT
+/// nace en la terminal de Begira, así que `terminal` se conserva
+/// como medio —nunca como gesto—; los gestos sobre páginas web
+/// observados por el arnés (BEG-011) ocurren en la `web`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medium {
+    /// La terminal (PTY) de la persona o del agente.
+    Terminal,
+    /// Una página web en el navegador.
+    Web,
+}
+
+impl Medium {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Medium::Terminal => "terminal",
+            Medium::Web => "web",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "terminal" => Some(Medium::Terminal),
+            "web" => Some(Medium::Web),
+            _ => None,
+        }
+    }
+}
+
+/// Gesto material con el que el actor ejerció la acción
+/// (BEG-088): el vocabulario fino de BEG-011 (`raton`/`teclado`/
+/// `agente`/`lector`), separado del actor que lo ejerce y del
+/// medio en el que ocurre. Escribir en la terminal es el gesto
+/// `teclado` en el medio `terminal`; pulsar Tab+Enter en una
+/// página es el mismo gesto `teclado` en el medio `web`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    Keyboard,
+    Mouse,
+    AgentTool,
+    ScreenReader,
+}
+
+impl Gesture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Gesture::Keyboard => "teclado",
+            Gesture::Mouse => "raton",
+            Gesture::AgentTool => "agente",
+            Gesture::ScreenReader => "lector",
+        }
+    }
+
+    /// Vocabulario de la casa, en español o inglés.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "teclado" | "keyboard" => Some(Gesture::Keyboard),
+            "raton" | "mouse" => Some(Gesture::Mouse),
+            "agente" | "agent" => Some(Gesture::AgentTool),
+            "lector" | "reader" | "screen_reader" | "screen-reader" => {
+                Some(Gesture::ScreenReader)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// El gesto observado de un paso, separado en sus tres ejes
+/// (BEG-088): quién (`actor`: la persona —`operator`—, el agente
+/// o `uncertain` sin actor probado), dónde (`medio`: terminal o
+/// web) y con qué gesto material (`gesto`). `gesto: None` declara
+/// que no hay un gesto único observado que repetir: sin gesto no
+/// hay regresión que ejercer, nunca un verde por defecto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedGesture {
+    pub actor: Channel,
+    pub medio: Medium,
+    pub gesto: Option<Gesture>,
+}
+
+impl ObservedGesture {
+    /// Derivación desde el canal de registro UAT: la captura en
+    /// terminal ejercida por la persona es gesto de teclado en
+    /// la terminal; la delegada con recibo es gesto de agente en
+    /// la terminal; el efecto sin actor probado no aporta gesto.
+    pub fn from_uat_channel(channel: Channel) -> Self {
+        match channel {
+            Channel::Operator => ObservedGesture {
+                actor: Channel::Operator,
+                medio: Medium::Terminal,
+                gesto: Some(Gesture::Keyboard),
+            },
+            Channel::Agent => ObservedGesture {
+                actor: Channel::Agent,
+                medio: Medium::Terminal,
+                gesto: Some(Gesture::AgentTool),
+            },
+            Channel::Uncertain => ObservedGesture {
+                actor: Channel::Uncertain,
+                medio: Medium::Terminal,
+                gesto: None,
+            },
+        }
+    }
+
+    /// Derivación única desde la cadena histórica de canal de un
+    /// hallazgo guardado (`channel` de BEG-025 y su vocabulario
+    /// extendido de BEG-026/BEG-059). Regla: `operator`/`agent`/
+    /// `uncertain` son actores en la terminal; `teclado`/`raton`/
+    /// `agente`/`lector` son gestos en la web ejercidos por la
+    /// persona (salvo `agente`, por el agente); `terminal` se
+    /// conserva como medio —no como gesto— con actor persona y
+    /// gesto de teclado. Un canal desconocido no inventa gesto:
+    /// actor `uncertain` y `gesto: None`.
+    pub fn from_channel_str(channel: &str) -> Self {
+        match channel {
+            "operator" | "terminal" => ObservedGesture::from_uat_channel(Channel::Operator),
+            "agent" => ObservedGesture::from_uat_channel(Channel::Agent),
+            "uncertain" => ObservedGesture::from_uat_channel(Channel::Uncertain),
+            "teclado" | "keyboard" => ObservedGesture {
+                actor: Channel::Operator,
+                medio: Medium::Web,
+                gesto: Some(Gesture::Keyboard),
+            },
+            "raton" | "mouse" => ObservedGesture {
+                actor: Channel::Operator,
+                medio: Medium::Web,
+                gesto: Some(Gesture::Mouse),
+            },
+            "agente" => ObservedGesture {
+                actor: Channel::Agent,
+                medio: Medium::Web,
+                gesto: Some(Gesture::AgentTool),
+            },
+            "lector" | "reader" | "screen_reader" | "screen-reader" => ObservedGesture {
+                actor: Channel::Operator,
+                medio: Medium::Web,
+                gesto: Some(Gesture::ScreenReader),
+            },
+            _ => ObservedGesture {
+                actor: Channel::Uncertain,
+                medio: Medium::Terminal,
+                gesto: None,
+            },
+        }
+    }
+
+    /// Los tres ejes como fragmentos JSON (`actor`, `medio`,
+    /// `gesto`; este último `null` si no hubo gesto observado).
+    pub(crate) fn fields_json(&self) -> (String, String, String) {
+        let gesto = match self.gesto {
+            Some(g) => quoted(g.as_str()),
+            None => "null".to_string(),
+        };
+        (
+            quoted(self.actor.as_str()),
+            quoted(self.medio.as_str()),
+            gesto,
+        )
     }
 }
 
@@ -487,6 +672,9 @@ pub struct HelpOutcome {
 /// Clasificación final de un paso del caso en el informe (AC#3):
 /// éxito, fallo o falta de evidencia, con su canal. Los pasos sin
 /// registro ni observación quedan `no_evidence` del canal del caso.
+/// El gesto observado viaja separado en actor/medio/gesto
+/// (`gesto_observado`, BEG-088): el canal histórico se conserva
+/// por compatibilidad, pero ya no es el único eje de la acción.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepOutcome {
     pub step_id: &'static str,
@@ -494,6 +682,7 @@ pub struct StepOutcome {
     pub outcome: OutcomeKind,
     pub attribution: Option<Attribution>,
     pub reason: String,
+    pub gesto_observado: ObservedGesture,
 }
 
 impl StepOutcome {
@@ -502,10 +691,14 @@ impl StepOutcome {
             Some(a) => quoted(a.as_str()),
             None => "null".to_string(),
         };
+        let (actor, medio, gesto) = self.gesto_observado.fields_json();
         format!(
-            "{{\"step_id\":{},\"channel\":{},\"outcome\":{},\"attribution\":{},\"reason\":{}}}",
+            "{{\"step_id\":{},\"channel\":{},\"actor\":{},\"medio\":{},\"gesto\":{},\"outcome\":{},\"attribution\":{},\"reason\":{}}}",
             quoted(self.step_id),
             quoted(self.channel.as_str()),
+            actor,
+            medio,
+            gesto,
             quoted(self.outcome.as_str()),
             attribution,
             json_string(&self.reason),
@@ -1142,6 +1335,7 @@ impl UatRun {
                     } else {
                         "condition_met".to_string()
                     },
+                    gesto_observado: ObservedGesture::from_uat_channel(record.channel),
                 }
             } else if let Some(obs) = self.observations.get(case_step.id) {
                 StepOutcome {
@@ -1150,6 +1344,7 @@ impl UatRun {
                     outcome: obs.outcome,
                     attribution: None,
                     reason: obs.reason.clone(),
+                    gesto_observado: ObservedGesture::from_uat_channel(obs.channel),
                 }
             } else {
                 StepOutcome {
@@ -1158,6 +1353,7 @@ impl UatRun {
                     outcome: OutcomeKind::NoEvidence,
                     attribution: None,
                     reason: "no_evidence".to_string(),
+                    gesto_observado: ObservedGesture::from_uat_channel(self.case.channel),
                 }
             };
             steps.push(outcome);
@@ -1779,6 +1975,94 @@ mod tests {
                 .unwrap_err()
                 .as_str(),
             "expected_dir_required"
+        );
+    }
+
+    // BEG-088 (AC#1): actor, medio y gesto viajan separados. La
+    // terminal se conserva como medio (nunca como gesto) y un
+    // canal sin actor probado no aporta gesto que repetir.
+    #[test]
+    fn observed_gesture_separates_actor_medium_and_gesture() {
+        let casos: &[(&str, Channel, Medium, Option<Gesture>)] = &[
+            (
+                "operator",
+                Channel::Operator,
+                Medium::Terminal,
+                Some(Gesture::Keyboard),
+            ),
+            (
+                "terminal",
+                Channel::Operator,
+                Medium::Terminal,
+                Some(Gesture::Keyboard),
+            ),
+            (
+                "agent",
+                Channel::Agent,
+                Medium::Terminal,
+                Some(Gesture::AgentTool),
+            ),
+            (
+                "teclado",
+                Channel::Operator,
+                Medium::Web,
+                Some(Gesture::Keyboard),
+            ),
+            (
+                "raton",
+                Channel::Operator,
+                Medium::Web,
+                Some(Gesture::Mouse),
+            ),
+            (
+                "agente",
+                Channel::Agent,
+                Medium::Web,
+                Some(Gesture::AgentTool),
+            ),
+            ("uncertain", Channel::Uncertain, Medium::Terminal, None),
+            ("desconocido", Channel::Uncertain, Medium::Terminal, None),
+        ];
+        for (canal, actor, medio, gesto) in casos {
+            let obs = ObservedGesture::from_channel_str(canal);
+            assert_eq!(
+                obs,
+                ObservedGesture {
+                    actor: *actor,
+                    medio: *medio,
+                    gesto: *gesto
+                },
+                "canal {canal}"
+            );
+        }
+        assert_eq!(
+            ObservedGesture::from_uat_channel(Channel::Operator).gesto,
+            Some(Gesture::Keyboard)
+        );
+        assert_eq!(
+            ObservedGesture::from_uat_channel(Channel::Agent).gesto,
+            Some(Gesture::AgentTool)
+        );
+        assert_eq!(
+            ObservedGesture::from_uat_channel(Channel::Uncertain).gesto,
+            None
+        );
+        // El informe separa los tres ejes sin perder el canal
+        // histórico de compatibilidad.
+        let mut r = run(CaseOptions::default());
+        complete_step1(&mut r);
+        let report = r.report();
+        let paso = report.step_outcome("confirm-folder").unwrap();
+        assert_eq!(
+            paso.gesto_observado,
+            ObservedGesture::from_uat_channel(Channel::Operator)
+        );
+        let json = report.to_json();
+        assert!(
+            json.contains("\"actor\":\"operator\"")
+                && json.contains("\"medio\":\"terminal\"")
+                && json.contains("\"gesto\":\"teclado\""),
+            "tres ejes en el json del informe: {json}"
         );
     }
 }

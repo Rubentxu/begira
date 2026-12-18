@@ -15,15 +15,26 @@ hallazgo aprobado (la de `begira finding show --format json` tras
 BEG-053, con begira_version/app_version distinguidas; la revisión
 efímera de la preview no persiste en la exportación, por diseño
 BEG-053) junto con un escenario de prueba aprobado POR SEPARADO
-(escenario.json, begira.escenario-regresion/1). Ambos quedan
-vinculados por identidad (vinculo.hallazgo_id, si el escenario lo
-fija) y canal (vinculo.canal fino —teclado/raton/agente— coherente
-con el canal declarado del hallazgo según la regla de
-src/channel_compare.rs: operator → ratón/teclado, agent → agente;
-la igualdad directa también vale). La validación del vínculo se
-hace ANTES de abrir ningún navegador: escenario ausente o
-incompatible → veredicto PENDIENTE con navegador_lanzado=false y
-salida 2, sin lanzamiento demostrable. Compatible → se ejecuta; la
+(escenario.json, begira.escenario-regresion/1).
+
+BEG-088: el vínculo separa actor, medio y gesto. La exportación
+lleva los tres ejes del gesto observado (`actor`/`medio`/`gesto`
+junto al `channel` histórico; los ficheros anteriores a BEG-088
+se derivan de `channel` con la regla única de
+`ObservedGesture::from_channel_str` en src/uat.rs, espejada
+aquí) y el escenario declara los suyos en `vinculo`. La
+validación —antes de importar Playwright, levantar servidor o
+abrir navegador— exige: esquema del hallazgo y del escenario,
+identidad (`vinculo.hallazgo_id` == hallazgo.id, obligatoria),
+paso (`vinculo.step_id` == hallazgo.step_id) e igualdad exacta
+de actor, medio y gesto (la terminal se conserva como medio,
+nunca como gesto; sin gesto observado no hay gesto que repetir).
+Si el gesto validado no tiene ejecutor en este laboratorio (hoy
+solo existe el de teclado), el caso queda PENDIENTE por
+`sin_ejecutor_para_el_gesto` —nunca verde ejecutando otro gesto
+en su nombre—. Ausente o incompatible → veredicto PENDIENTE con
+navegador_lanzado=false y salida 2, sin lanzamiento demostrable.
+Compatible y con ejecutor → se ejecuta; la
 huella sha256 del documento inicial se captura en cada perfil
 limpio al cargar la página (antes de toda acción) y la del fichero
 del hallazgo antes/después: el ejecutor jamás reescribe el JSON
@@ -70,14 +81,58 @@ ESCENARIO_DEFECTO = HERE / "escenario.json"
 CENTINELA_COOKIE = "centinela_humana_beg026"
 CENTINELA_LS = "centinela_ls_beg026"
 
-# Canal fino de la regresión coherente con el canal declarado del
-# hallazgo (src/channel_compare.rs, ChannelAttempt::from_uat_record):
-# operator → ratón/teclado, agent → agente, uncertain → ninguno.
-CANALES_FINOS_POR_CANAL = {
-    "operator": {"teclado", "raton"},
-    "agent": {"agente"},
-    "uncertain": set(),
+# BEG-088: actor, medio y gesto separados. Vocabulario cerrado,
+# espejo de src/uat.rs (`ObservedGesture::from_channel_str`):
+# `operator`/`agent`/`uncertain` son actores; `terminal`/`web`
+# son medios (la terminal se conserva como medio, nunca gesto);
+# `teclado`/`raton`/`agente`/`lector` son gestos.
+ACTORES = {"operator", "agent", "uncertain"}
+MEDIOS = {"terminal", "web"}
+GESTOS = {"teclado", "raton", "agente", "lector"}
+# Derivación desde la cadena histórica `channel` cuando la
+# exportación no trae los tres ejes (anterior a BEG-088).
+GESTO_POR_CHANNEL = {
+    "operator": ("operator", "terminal", "teclado"),
+    "terminal": ("operator", "terminal", "teclado"),
+    "agent": ("agent", "terminal", "agente"),
+    "uncertain": ("uncertain", "terminal", None),
+    "teclado": ("operator", "web", "teclado"),
+    "keyboard": ("operator", "web", "teclado"),
+    "raton": ("operator", "web", "raton"),
+    "mouse": ("operator", "web", "raton"),
+    "agente": ("agent", "web", "agente"),
+    "lector": ("operator", "web", "lector"),
+    "reader": ("operator", "web", "lector"),
+    "screen_reader": ("operator", "web", "lector"),
+    "screen-reader": ("operator", "web", "lector"),
 }
+# Único ejecutor real de este laboratorio: el gesto `teclado`
+# (`corrida_teclado`). Un gesto validado sin ejecutor aquí deja
+# el caso pendiente; jamás se ejecuta otro gesto en su nombre.
+EJECUTORES_POR_GESTO = {"teclado": "corrida_teclado"}
+
+
+def gesto_observado(hallazgo):
+    """(actor, medio, gesto, motivo_invalido) del hallazgo.
+
+    Explícitos si la exportación los trae (validados contra el
+    vocabulario cerrado); si no, derivados de `channel` con la
+    regla espejo de `ObservedGesture::from_channel_str`. Un
+    canal desconocido no inventa gesto: gesto None.
+    """
+    if not isinstance(hallazgo, dict):
+        return None, None, None, "hallazgo_ausente_o_ilegible"
+    if any(k in hallazgo for k in ("actor", "medio", "gesto")):
+        actor, medio, gesto = (hallazgo.get("actor"), hallazgo.get("medio"),
+                               hallazgo.get("gesto"))
+        if actor not in ACTORES or medio not in MEDIOS or \
+                (gesto is not None and gesto not in GESTOS):
+            return actor, medio, gesto, \
+                f"gesto_observado_invalido: actor={actor!r} medio={medio!r} gesto={gesto!r}"
+        return actor, medio, gesto, None
+    actor, medio, gesto = GESTO_POR_CHANNEL.get(
+        hallazgo.get("channel"), ("uncertain", "terminal", None))
+    return actor, medio, gesto, None
 
 
 def huella_sha256(data: bytes) -> str:
@@ -211,8 +266,12 @@ def cargar_json(ruta):
 
 
 def validar_vinculo(hallazgo, escenario):
-    """Vínculo hallazgo↔escenario por identidad y canal (BEG-058).
+    """Vínculo hallazgo↔escenario (BEG-058, BEG-088).
 
+    Exige esquema de ambos documentos, identidad obligatoria,
+    paso coincidente e igualdad exacta de actor, medio y gesto
+    entre lo declarado por el escenario (`vinculo`) y lo
+    observado en el hallazgo (explícito o derivado de `channel`).
     Devuelve (compatible, motivos). Se ejecuta antes de importar
     Playwright, de levantar el servidor local y de lanzar navegador
     alguno: lo incompatible se declara pendiente sin ejecución.
@@ -228,22 +287,60 @@ def validar_vinculo(hallazgo, escenario):
         motivos.append("hallazgo_sin_identidad")
     if not isinstance(escenario, dict):
         return False, motivos + ["escenario_ausente"]
-    vinculo = escenario.get("vinculo") or {}
-    # Identidad: si el escenario fija el hallazgo, debe coincidir.
+    if escenario.get("schema") != "begira.escenario-regresion/1":
+        motivos.append(
+            f"esquema_del_escenario_no_reconocido: {escenario.get('schema')!r} "
+            "!= 'begira.escenario-regresion/1'")
+    vinculo = escenario.get("vinculo")
+    if not isinstance(vinculo, dict):
+        return False, motivos + ["vinculo_ausente"]
+    # El vínculo completo es obligatorio (BEG-088): identidad,
+    # paso y los tres ejes, cada uno con su motivo si falta.
+    for campo in ("hallazgo_id", "actor", "medio", "gesto", "step_id"):
+        valor = vinculo.get(campo)
+        if not isinstance(valor, str) or not valor:
+            motivos.append(f"vinculo_sin_{campo}")
+    if isinstance(vinculo.get("actor"), str) and vinculo["actor"] \
+            and vinculo["actor"] not in ACTORES:
+        motivos.append(f"vinculo_actor_no_reconocido:{vinculo['actor']}")
+    if isinstance(vinculo.get("medio"), str) and vinculo["medio"] \
+            and vinculo["medio"] not in MEDIOS:
+        motivos.append(f"vinculo_medio_no_reconocido:{vinculo['medio']}")
+    if isinstance(vinculo.get("gesto"), str) and vinculo["gesto"] \
+            and vinculo["gesto"] not in GESTOS:
+        motivos.append(f"vinculo_gesto_no_reconocido:{vinculo['gesto']}")
+    # Identidad y paso: igualdad exacta con la exportación.
     fijado = vinculo.get("hallazgo_id")
-    if fijado is not None and fijado != hallazgo.get("id"):
+    if isinstance(fijado, str) and fijado and fijado != hallazgo.get("id"):
         motivos.append(
             f"identidad_no_coincidente: el escenario fija '{fijado}' y el "
             f"hallazgo exportado es '{hallazgo.get('id')}'")
-    # Canal: fino del escenario coherente con el declarado.
-    canal_fino = vinculo.get("canal")
-    canal_hallazgo = hallazgo.get("channel")
-    coherente = canal_fino == canal_hallazgo or canal_fino in \
-        CANALES_FINOS_POR_CANAL.get(canal_hallazgo, set())
-    if not coherente:
+    paso_fijado = vinculo.get("step_id")
+    if isinstance(paso_fijado, str) and paso_fijado \
+            and paso_fijado != hallazgo.get("step_id"):
         motivos.append(
-            f"canal_incompatible: escenario '{canal_fino}' frente a canal "
-            f"declarado del hallazgo '{canal_hallazgo}'")
+            f"paso_no_coincidente: el escenario fija '{paso_fijado}' y el "
+            f"hallazgo exportado es '{hallazgo.get('step_id')}'")
+    # Actor/medio/gesto observados: igualdad exacta, eje a eje.
+    actor_obs, medio_obs, gesto_obs, invalido = gesto_observado(hallazgo)
+    if invalido:
+        motivos.append(invalido)
+    elif gesto_obs is None:
+        motivos.append(
+            "sin_gesto_observado_en_el_hallazgo: no hay un gesto único "
+            "que repetir (actor sin probar o canal desconocido)")
+    else:
+        for eje, declarado, observado in (
+                ("actor", vinculo.get("actor"), actor_obs),
+                ("medio", vinculo.get("medio"), medio_obs),
+                ("gesto", vinculo.get("gesto"), gesto_obs)):
+            if isinstance(declarado, str) and declarado \
+                    and declarado in (ACTORES if eje == "actor" else
+                                      MEDIOS if eje == "medio" else GESTOS) \
+                    and declarado != observado:
+                motivos.append(
+                    f"{eje}_no_coincidente: escenario '{declarado}' frente "
+                    f"al gesto observado del hallazgo '{observado}'")
     for campo in ("pagina_defectuosa", "pagina_corregida",
                   "control", "campo_inicial", "max_tab"):
         if campo not in escenario:
@@ -254,14 +351,16 @@ def validar_vinculo(hallazgo, escenario):
     return not motivos, motivos
 
 
-def resultado_pendiente(ruta_hallazgo, ruta_escenario, hallazgo, escenario, motivos):
+def resultado_pendiente(ruta_hallazgo, ruta_escenario, hallazgo, escenario, motivos,
+                        tipo="vinculo_no_valido_antes_de_ejecutar"):
+    actor_obs, medio_obs, gesto_obs, _invalido = gesto_observado(hallazgo)
     return {
         "schema_resultado": "begira.regresion/1",
         "veredicto": "PENDIENTE",
-        "motivo": "vinculo_no_valido_antes_de_ejecutar",
+        "motivo": tipo,
         "motivos": motivos,
         "navegador_lanzado": False,
-        "declaracion": ("pendiente declarado en la validación previa: "
+        "declaracion": ("pendiente declarado antes de ejecutar: "
                         "no se importó Playwright ni se abrió navegador "
                         "alguno en este camino"),
         "hallazgo": {
@@ -270,6 +369,10 @@ def resultado_pendiente(ruta_hallazgo, ruta_escenario, hallazgo, escenario, moti
             "begira_version": hallazgo.get("begira_version") if isinstance(hallazgo, dict) else None,
             "app_version": hallazgo.get("app_version") if isinstance(hallazgo, dict) else None,
             "channel": hallazgo.get("channel") if isinstance(hallazgo, dict) else None,
+            "actor": actor_obs,
+            "medio": medio_obs,
+            "gesto": gesto_obs,
+            "step_id": hallazgo.get("step_id") if isinstance(hallazgo, dict) else None,
             "fichero": Path(ruta_hallazgo).name,
         },
         "escenario": {
@@ -308,6 +411,21 @@ def main():
         motivos = motivos_previos or motivos_vinculo
         pend = resultado_pendiente(args.hallazgo, args.escenario,
                                      fixture, escenario, motivos)
+        args.resultado.write_text(
+            json.dumps(pend, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"verdict=PENDIENTE motivos={'; '.join(motivos)} "
+              f"navegador_lanzado=false resultado={args.resultado}", flush=True)
+        return 2
+
+    # BEG-088 (AC#2): sin ejecutor para el gesto validado el caso
+    # queda pendiente —jamás verde ejecutando otro gesto—. Este
+    # laboratorio solo ejerce de verdad el gesto `teclado`.
+    gesto_validado = escenario["vinculo"]["gesto"]
+    if gesto_validado not in EJECUTORES_POR_GESTO:
+        motivos = [f"sin_ejecutor_para_el_gesto:{gesto_validado}"]
+        pend = resultado_pendiente(args.hallazgo, args.escenario,
+                                     fixture, escenario, motivos,
+                                     tipo="sin_ejecutor_para_el_gesto")
         args.resultado.write_text(
             json.dumps(pend, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"verdict=PENDIENTE motivos={'; '.join(motivos)} "
@@ -423,7 +541,10 @@ def main():
         "via": "Playwright real (Python, sync API)",
         "navegador_lanzado": True,
         "vinculo_validado": {"identidad": (escenario.get("vinculo") or {}).get("hallazgo_id"),
-                             "canal_fino": (escenario.get("vinculo") or {}).get("canal"),
+                             "paso": (escenario.get("vinculo") or {}).get("step_id"),
+                             "actor": (escenario.get("vinculo") or {}).get("actor"),
+                             "medio": (escenario.get("vinculo") or {}).get("medio"),
+                             "gesto": (escenario.get("vinculo") or {}).get("gesto"),
                              "canal_declarado": fixture.get("channel")},
         "hallazgo": {
             "id": fixture.get("id"), "schema": fixture.get("schema"),
@@ -432,6 +553,9 @@ def main():
             "app_version": fixture.get("app_version"),
             "journey": fixture.get("journey"),
             "step_id": fixture.get("step_id"), "channel": fixture.get("channel"),
+            "actor": gesto_observado(fixture)[0],
+            "medio": gesto_observado(fixture)[1],
+            "gesto": gesto_observado(fixture)[2],
             "fichero": args.hallazgo.name,
             "huella_sha256_antes": huella_hallazgo_antes,
             "huella_sha256_despues": huella_hallazgo_despues,
@@ -497,14 +621,14 @@ def informe(r):
         "## Vínculo hallazgo↔escenario (validado antes de abrir el navegador)",
         "",
         f"- El ejecutor consumió sin cambios la exportación real `{h['fichero']}` (identidad `{h['id']}`) junto al escenario aprobado por separado `escenario.json`.",
-        f"- Identidad fijada por el escenario: `{r['vinculo_validado']['identidad']}`; canal fino del escenario: `{r['vinculo_validado']['canal_fino']}`, coherente con el canal declarado del hallazgo `{r['vinculo_validado']['canal_declarado']}` (regla operator→ratón/teclado, agent→agente).",
+        f"- Identidad fijada por el escenario: `{r['vinculo_validado']['identidad']}`; paso fijado: `{r['vinculo_validado']['paso']}`; actor `{r['vinculo_validado']['actor']}`, medio `{r['vinculo_validado']['medio']}` y gesto `{r['vinculo_validado']['gesto']}` iguales a los observados en el hallazgo (canal histórico `{r['vinculo_validado']['canal_declarado']}`): la regresión repite el mismo gesto, sin sustituirlo.",
         f"- Huella sha256 del fichero del hallazgo antes/después de las corridas: `{h['huella_sha256_antes']}` → `{h['huella_sha256_despues']}` (sin cambios: {h['sin_cambios']}). El ejecutor nunca reescribe el JSON del hallazgo.",
         f"- Huella sha256 del documento inicial (al cargar, antes de toda acción): perfil limpio 1 `{d['huella_documento_inicial_sha256']}`, perfil limpio 2 `{d2['huella_documento_inicial_sha256']}` (idénticas: {d['huella_documento_inicial_sha256'] == d2['huella_documento_inicial_sha256']}); corregida `{c['huella_documento_inicial_sha256']}`.",
-        "- Escenario ausente o incompatible → PENDIENTE declarado en la validación previa, con navegador_lanzado=false (salida 2; ver verificacion-beg058.md).",
+        "- Escenario ausente o incompatible, o gesto validado sin ejecutor en este laboratorio → PENDIENTE declarado antes de ejecutar, con navegador_lanzado=false (salida 2; ver verificacion-beg058.md).",
         "",
         "## Revisión y entorno",
         "",
-        f"- Hallazgo: `{h['id']}` (esquema `{h['schema']}`, begira_version `{h['begira_version']}`, app_version `{h['app_version']}`, canal `{h['channel']}`, caso `{h['journey']}`, paso `{h['step_id']}`, fichero `{h['fichero']}`). La revisión efímera de la preview (BEG-053) no persiste en la exportación, por diseño.",
+        f"- Hallazgo: `{h['id']}` (esquema `{h['schema']}`, begira_version `{h['begira_version']}`, app_version `{h['app_version']}`, canal `{h['channel']}`, actor `{h.get('actor')}`, medio `{h.get('medio')}`, gesto `{h.get('gesto')}`, caso `{h['journey']}`, paso `{h['step_id']}`, fichero `{h['fichero']}`). La revisión efímera de la preview (BEG-053) no persiste en la exportación, por diseño.",
         f"- Revisión git: `{r['revision']['git']}` (rama `{r['revision']['rama']}`).",
         f"- Navegador: {r['entorno']['navegador']}; Playwright Python {r['entorno']['playwright_python']}.",
         f"- PLAYWRIGHT_BROWSERS_PATH: `{r['entorno']['playwright_browsers_path']}` (descarga contenida fuera del perfil del usuario).",

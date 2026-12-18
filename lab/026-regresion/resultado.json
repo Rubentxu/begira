@@ -4,12 +4,15 @@
   "via": "Playwright real (Python, sync API)",
   "navegador_lanzado": true,
   "vinculo_validado": {
-    "identidad": "finding-2632576-1797551696863196554-0",
-    "canal_fino": "teclado",
+    "identidad": "finding-658820-1797583944292619291-0",
+    "paso": "confirm-folder",
+    "actor": "operator",
+    "medio": "terminal",
+    "gesto": "teclado",
     "canal_declarado": "operator"
   },
   "hallazgo": {
-    "id": "finding-2632576-1797551696863196554-0",
+    "id": "finding-658820-1797583944292619291-0",
     "schema": "begira.finding/1",
     "build": "0.1.0",
     "begira_version": "0.1.0",
@@ -17,16 +20,19 @@
     "journey": "locate-project",
     "step_id": "confirm-folder",
     "channel": "operator",
+    "actor": "operator",
+    "medio": "terminal",
+    "gesto": "teclado",
     "fichero": "hallazgo-exportado.json",
-    "huella_sha256_antes": "d481367a3a73d47b3e2a41ddeb01b2f3a4944b9b956aef5de808ed1e07a620ed",
-    "huella_sha256_despues": "d481367a3a73d47b3e2a41ddeb01b2f3a4944b9b956aef5de808ed1e07a620ed",
+    "huella_sha256_antes": "abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c",
+    "huella_sha256_despues": "abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c",
     "sin_cambios": true,
     "atribucion_humana": null,
     "atribucion_humana_reescrita": false
   },
   "revision": {
-    "git": "19a2a70846c426b2353159461a7ff882bc07662c",
-    "rama": "feat/beg-058-regresion"
+    "git": "b85c5aa39a6316ca9b39d3a418b3efd202a8f83c",
+    "rama": "fix/beg-088-gesto"
   },
   "entorno": {
     "playwright_python": "1.66.0",
@@ -34,15 +40,18 @@
     "playwright_browsers_path": "/tmp/beg026-pw-browsers",
     "canal": "teclado real page.keyboard (Tab/Enter); click solo para el foco inicial en el campo y en el adverso de atajo, nunca sobre el control bajo regresión",
     "perfil": "un browser.new_context() nuevo por corrida (vacío: sin cookies ni storage heredados)",
-    "origen": "http://127.0.0.1:38385 (servidor local efímero del arnés)",
+    "origen": "http://127.0.0.1:41925 (servidor local efímero del arnés)",
     "datos": "100 % sintéticos de ensayo; sin credenciales ni producción"
   },
   "escenario": {
     "schema": "begira.escenario-regresion/1",
-    "nota": "Escenario de prueba aprobado por separado del hallazgo (BEG-058): el ejecutor lo consume junto a la exportación real sin escribir nada dentro del JSON del hallazgo. La revisión efímera de la preview (BEG-053) no persiste en la exportación; el vínculo es identidad + canal.",
+    "nota": "Escenario de prueba aprobado por separado del hallazgo (BEG-058): el ejecutor lo consume junto a la exportación real sin escribir nada dentro del JSON del hallazgo. BEG-088: el vínculo separa actor, medio y gesto y fija el paso; los tres ejes igualan a los observados en el hallazgo exportado (operator/terminal/teclado).",
     "vinculo": {
-      "hallazgo_id": "finding-2632576-1797551696863196554-0",
-      "canal": "teclado"
+      "hallazgo_id": "finding-658820-1797583944292619291-0",
+      "actor": "operator",
+      "medio": "terminal",
+      "gesto": "teclado",
+      "step_id": "confirm-folder"
     },
     "pagina_defectuosa": "tests/pages/channel-form-bloqueado.html",
     "pagina_corregida": "tests/pages/channel-form-corregido.html",
@@ -186,13 +195,13 @@
     "cookie_centinela": "centinela_humana_beg026",
     "localstorage_centinela": "centinela_ls_beg026",
     "snapshot_humano_antes": {
-      "url": "http://127.0.0.1:38385/tests/pages/channel-form-corregido.html",
+      "url": "http://127.0.0.1:41925/tests/pages/channel-form-corregido.html",
       "nombre": "persona-sintetica",
       "contador_teclado": "0",
       "estado": "Sin exportar"
     },
     "snapshot_humano_despues": {
-      "url": "http://127.0.0.1:38385/tests/pages/channel-form-corregido.html",
+      "url": "http://127.0.0.1:41925/tests/pages/channel-form-corregido.html",
       "nombre": "persona-sintetica",
       "contador_teclado": "0",
       "estado": "Sin exportar"
@@ -248,12 +257,12 @@
     {
       "check": "pestaña humana intacta tras ambas corridas",
       "ok": true,
-      "detalle": "antes={'url': 'http://127.0.0.1:38385/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'} despues={'url': 'http://127.0.0.1:38385/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'}"
+      "detalle": "antes={'url': 'http://127.0.0.1:41925/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'} despues={'url': 'http://127.0.0.1:41925/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'}"
     },
     {
       "check": "fichero del hallazgo sin cambios tras las corridas (huella sha256)",
       "ok": true,
-      "detalle": "antes=d481367a3a73d47b3e2a41ddeb01b2f3a4944b9b956aef5de808ed1e07a620ed despues=d481367a3a73d47b3e2a41ddeb01b2f3a4944b9b956aef5de808ed1e07a620ed"
+      "detalle": "antes=abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c despues=abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c"
     }
   ]
 }
