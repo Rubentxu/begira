@@ -1,0 +1,434 @@
+{
+  "tarea": "BEG-110",
+  "descripcion": "Mapa fichero→pruebas del modo impacto de lab/042-puertas/run-puertas.mjs. Clave de prueba: «fichero.test.mjs::nombre» tal como los declara extension/tests/puertas.json. Reglas: la puerta pura (53) se ejecuta siempre; un fichero tocado sin entrada en este mapa ejecuta la suite completa y declara la ausencia; las pruebas no seleccionadas se declaran omitidas con motivo antes de ejecutar. El runner valida que toda clave exista en el manifiesto y falla si no.",
+  "ficheros": {
+    "src/tabhost.rs": {
+      "pruebas": [
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "Contrato anfitrión↔extensión (BEG-111): despacha grant/change/revoke/delegate-*, valida eventos y construye respuestas. El binario `begira tab-host` lo ejecuta en las 19 pruebas de integración; sus consumidores son background/web-delegate/webmcp de integración."
+    },
+    "src/jsonwire.rs": {
+      "pruebas": [
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "Contrato JSON wire (BEG-111): variantes, funciones públicas y cotas del frameado LE+JSON del anfitrión. Toda prueba de integración cruza el anfitrión real por stdio, luego lo consume."
+    },
+    "src/main.rs": {
+      "pruebas": [
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "Despacho del binario: selecciona el modo tab-host que ejercitan las 19 de integración. Se mapea entero por conservador (un cambio aquí puede romper el arranque del anfitrión)."
+    },
+    "src/webmcp.rs": {
+      "pruebas": [
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero"
+      ],
+      "nota": "Catálogo WebMCP del anfitrión (to_json de la respuesta status): lo ejercitan las 4 de webmcp de integración y las 3 BEG-043 de background (instantánea vigente en status/reconexión)."
+    },
+    "src/web_delegate.rs": {
+      "pruebas": [
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras"
+      ],
+      "nota": "Delegación web del anfitrión: solo las 5 de integración de web-delegate.test.mjs hablan con el anfitrión real por este módulo; las puras son el espejo JS en content.js."
+    },
+    "extension/background.js": {
+      "pruebas": [
+        "background.test.mjs::sin gesto no hay observación ni mensajes al anfitrión",
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "Service worker: loadBackground()/shareFixture lo carga en «sin gesto» y en las 10 de integración de background, y shareFixture de webmcp en sus 4 de integración. Espejo JS del contrato (validateEvent, postToHost)."
+    },
+    "extension/content.js": {
+      "pruebas": [
+        "content.test.mjs::probe describe origen, documento y capacidades sin valores",
+        "content.test.mjs::route lleva solo pathname, nombres de clave y hash-ruta limpia",
+        "content.test.mjs::foco en un control emite tag/role, jamás su valor",
+        "content.test.mjs::cambio de ruta detectado por sondeo; parar silencia todo",
+        "webmcp-content.test.mjs::clasifica declarativa con formulario e imperativa con efectos declarados, sin ejecutar",
+        "webmcp-content.test.mjs::sin anotaciones afirmativas los efectos son desconocidos, nunca seguros",
+        "webmcp-content.test.mjs::sin superficie: supported:false y la observación básica sigue emitiendo",
+        "webmcp-content.test.mjs::superficie histórica en navigator se reconoce como tal",
+        "webmcp-content.test.mjs::superficie sin getTools: apoyada pero no enumerable, sin inventar herramientas",
+        "webmcp-content.test.mjs::sustitución y retirada emiten instantáneas nuevas; contadores a cero",
+        "web-delegate.test.mjs::ejecutor: identidad concedida coincide y despacha una sola vez",
+        "web-delegate.test.mjs::ejecutor: sustituida tras el permiso no despacha (identidad distinta)",
+        "web-delegate.test.mjs::ejecutor: sin superficie no despacha; rechazo de executeTool es incierto",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "ax-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions",
+        "style-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions"
+      ],
+      "nota": "Observador en página: lo cargan content (4), webmcp-content (6) y web-delegate (8, espejo JS); BEG-043 AC1 lo instancia como observador real; ax/style lo leen en «producción intacta». Emite los kind del contrato."
+    },
+    "extension/popup.js": {
+      "pruebas": [
+        "background.test.mjs::panel: muestra origen, documento, capacidades y cobertura (AC#1)",
+        "webmcp.test.mjs::panel: muestra declarativa/imperativa, formulario, efectos y degradación"
+      ],
+      "nota": "Panel: solo las dos pruebas «panel:» lo cargan (background y webmcp, ambas puras; la red pura las cubre siempre)."
+    },
+    "extension/atspi-guide.js": {
+      "pruebas": [
+        "atspi-guide.test.mjs::guía: ráfaga idéntica anuncia una sola vez y cuenta el resto",
+        "atspi-guide.test.mjs::guía: pausa por teclado detiene anuncios sin mover el foco",
+        "atspi-guide.test.mjs::guía: consulta por teclado no roba el foco ni repite sola",
+        "atspi-guide.test.mjs::guía: vacío nunca se anuncia ni se inventa",
+        "atspi-guide.test.mjs::guía: teclas ajenas a la guía no anuncian",
+        "atspi-guide.test.mjs::guía: el manifiesto de producción sigue sin debugger ni host_permissions"
+      ],
+      "nota": "Guía AT-SPI: su único consumidor en la suite es atspi-guide.test.mjs (6 puras)."
+    },
+    "extension/ax-inspect.js": {
+      "pruebas": [
+        "ax-inspect.test.mjs::nombre: aria-labelledby une las fuentes en orden",
+        "ax-inspect.test.mjs::nombre: aria-label gana al contenido; <label> nombra al input",
+        "ax-inspect.test.mjs::sin nombre: null declarado y el value jamás es el nombre",
+        "ax-inspect.test.mjs::roles implícitos y explícito; estados focused/disabled/checked",
+        "ax-inspect.test.mjs::contexto mínimo: fieldset con leyenda como contenedor",
+        "ax-inspect.test.mjs::tabulación observable: tabindex>0 primero; -1, disabled y oculto fuera",
+        "ax-inspect.test.mjs::BEG-093 AC1: identidad anónima estable y sin depender del índice",
+        "ax-inspect.test.mjs::BEG-093 AC2: reordenar anónimos altera la secuencia; sustituir informa identidad nueva",
+        "ax-inspect.test.mjs::BEG-093 AC3: un documento nuevo no hereda la identidad del anterior",
+        "ax-inspect.test.mjs::veredicto de retorno: vuelve/no vuelve y orden conservado",
+        "ax-inspect.test.mjs::escape de tabulación: primer id fuera del diálogo",
+        "ax-inspect.test.mjs::panel por teclado: flechas/Home/End/Enter sin envoltura",
+        "ax-inspect.test.mjs::panel real: navegar jamás llama a focus() sobre las opciones",
+        "ax-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions"
+      ],
+      "nota": "Inspector AX (QA): su único consumidor es ax-inspect.test.mjs (14 puras)."
+    },
+    "extension/style-inspect.js": {
+      "pruebas": [
+        "style-inspect.test.mjs::truncamiento: medición con tolerancia y recorte exigido",
+        "style-inspect.test.mjs::token: defecto solo con referencia aplicable y desviación real",
+        "style-inspect.test.mjs::evidencia visual: omitida con excluidos, clip acotado si no",
+        "style-inspect.test.mjs::inspección correlaciona geometría, estilo, fuente, variante, tema y regla",
+        "style-inspect.test.mjs::sin referencia en la página: propuesta, jamás defecto",
+        "style-inspect.test.mjs::control negativo sin truncamiento: geometría limpia y token conforme",
+        "style-inspect.test.mjs::campo excluido en la región: visual omitida y ningún valor filtrado",
+        "style-inspect.test.mjs::tema oscuro por clase en la raíz",
+        "style-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions",
+        "style-inspect.test.mjs::token: sin referencia identificable solo propuesta y sin medida pendiente",
+        "style-inspect.test.mjs::token: equivalencia px/rem con raíz 16 solo cuando propiedad y contexto permiten",
+        "style-inspect.test.mjs::token: desigualdad comparable registra regla, variante y dimensión",
+        "style-inspect.test.mjs::zoom: escala e innerWidth distintos en dos temas no crean desviación",
+        "style-inspect.test.mjs::cascada BEG-092 AC1: con .base y #titulo la ganadora es #titulo, no la perdedora",
+        "style-inspect.test.mjs::cascada BEG-092: sin ganadora decidible hay incertidumbre y ninguna atribución",
+        "style-inspect.test.mjs::em BEG-092 AC2: el inspector resuelve el em contra el padre y sin padre no afirma",
+        "style-inspect.test.mjs::zoom BEG-092 AC3: variar solo el zoom no convierte ni desconierte un token"
+      ],
+      "nota": "Inspector de estilos (QA): su único consumidor es style-inspect.test.mjs (17 puras)."
+    },
+    "extension/manifest.json": {
+      "pruebas": [
+        "atspi-guide.test.mjs::guía: el manifiesto de producción sigue sin debugger ni host_permissions",
+        "ax-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions",
+        "style-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions"
+      ],
+      "nota": "Manifiesto de producción: lo leen las tres pruebas de producción intacta (sin debugger ni host_permissions)."
+    },
+    "extension/tests/host-bin.mjs": {
+      "pruebas": [
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "Ayudante compartido resolveBin/assertHostOnce: lo importan background, web-delegate y webmcp; sin binario no hay integración posible."
+    },
+    "extension/tests/puertas.json": {
+      "pruebas": [
+        "atspi-guide.test.mjs::guía: ráfaga idéntica anuncia una sola vez y cuenta el resto",
+        "atspi-guide.test.mjs::guía: pausa por teclado detiene anuncios sin mover el foco",
+        "atspi-guide.test.mjs::guía: consulta por teclado no roba el foco ni repite sola",
+        "atspi-guide.test.mjs::guía: vacío nunca se anuncia ni se inventa",
+        "atspi-guide.test.mjs::guía: teclas ajenas a la guía no anuncian",
+        "atspi-guide.test.mjs::guía: el manifiesto de producción sigue sin debugger ni host_permissions",
+        "ax-inspect.test.mjs::nombre: aria-labelledby une las fuentes en orden",
+        "ax-inspect.test.mjs::nombre: aria-label gana al contenido; <label> nombra al input",
+        "ax-inspect.test.mjs::sin nombre: null declarado y el value jamás es el nombre",
+        "ax-inspect.test.mjs::roles implícitos y explícito; estados focused/disabled/checked",
+        "ax-inspect.test.mjs::contexto mínimo: fieldset con leyenda como contenedor",
+        "ax-inspect.test.mjs::tabulación observable: tabindex>0 primero; -1, disabled y oculto fuera",
+        "ax-inspect.test.mjs::BEG-093 AC1: identidad anónima estable y sin depender del índice",
+        "ax-inspect.test.mjs::BEG-093 AC2: reordenar anónimos altera la secuencia; sustituir informa identidad nueva",
+        "ax-inspect.test.mjs::BEG-093 AC3: un documento nuevo no hereda la identidad del anterior",
+        "ax-inspect.test.mjs::veredicto de retorno: vuelve/no vuelve y orden conservado",
+        "ax-inspect.test.mjs::escape de tabulación: primer id fuera del diálogo",
+        "ax-inspect.test.mjs::panel por teclado: flechas/Home/End/Enter sin envoltura",
+        "ax-inspect.test.mjs::panel real: navegar jamás llama a focus() sobre las opciones",
+        "ax-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions",
+        "background.test.mjs::sin gesto no hay observación ni mensajes al anfitrión",
+        "background.test.mjs::panel: muestra origen, documento, capacidades y cobertura (AC#1)",
+        "content.test.mjs::probe describe origen, documento y capacidades sin valores",
+        "content.test.mjs::route lleva solo pathname, nombres de clave y hash-ruta limpia",
+        "content.test.mjs::foco en un control emite tag/role, jamás su valor",
+        "content.test.mjs::cambio de ruta detectado por sondeo; parar silencia todo",
+        "style-inspect.test.mjs::truncamiento: medición con tolerancia y recorte exigido",
+        "style-inspect.test.mjs::token: defecto solo con referencia aplicable y desviación real",
+        "style-inspect.test.mjs::evidencia visual: omitida con excluidos, clip acotado si no",
+        "style-inspect.test.mjs::inspección correlaciona geometría, estilo, fuente, variante, tema y regla",
+        "style-inspect.test.mjs::sin referencia en la página: propuesta, jamás defecto",
+        "style-inspect.test.mjs::control negativo sin truncamiento: geometría limpia y token conforme",
+        "style-inspect.test.mjs::campo excluido en la región: visual omitida y ningún valor filtrado",
+        "style-inspect.test.mjs::tema oscuro por clase en la raíz",
+        "style-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions",
+        "style-inspect.test.mjs::token: sin referencia identificable solo propuesta y sin medida pendiente",
+        "style-inspect.test.mjs::token: equivalencia px/rem con raíz 16 solo cuando propiedad y contexto permiten",
+        "style-inspect.test.mjs::token: desigualdad comparable registra regla, variante y dimensión",
+        "style-inspect.test.mjs::zoom: escala e innerWidth distintos en dos temas no crean desviación",
+        "style-inspect.test.mjs::cascada BEG-092 AC1: con .base y #titulo la ganadora es #titulo, no la perdedora",
+        "style-inspect.test.mjs::cascada BEG-092: sin ganadora decidible hay incertidumbre y ninguna atribución",
+        "style-inspect.test.mjs::em BEG-092 AC2: el inspector resuelve el em contra el padre y sin padre no afirma",
+        "style-inspect.test.mjs::zoom BEG-092 AC3: variar solo el zoom no convierte ni desconierte un token",
+        "web-delegate.test.mjs::ejecutor: identidad concedida coincide y despacha una sola vez",
+        "web-delegate.test.mjs::ejecutor: sustituida tras el permiso no despacha (identidad distinta)",
+        "web-delegate.test.mjs::ejecutor: sin superficie no despacha; rechazo de executeTool es incierto",
+        "webmcp-content.test.mjs::clasifica declarativa con formulario e imperativa con efectos declarados, sin ejecutar",
+        "webmcp-content.test.mjs::sin anotaciones afirmativas los efectos son desconocidos, nunca seguros",
+        "webmcp-content.test.mjs::sin superficie: supported:false y la observación básica sigue emitiendo",
+        "webmcp-content.test.mjs::superficie histórica en navigator se reconoce como tal",
+        "webmcp-content.test.mjs::superficie sin getTools: apoyada pero no enumerable, sin inventar herramientas",
+        "webmcp-content.test.mjs::sustitución y retirada emiten instantáneas nuevas; contadores a cero",
+        "webmcp.test.mjs::panel: muestra declarativa/imperativa, formulario, efectos y degradación",
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "Manifiesto de la suite: define niveles, nombres y conteos (53+19). Un cambio aquí invalida cualquier selección fina; se selecciona todo."
+    },
+    "extension/tests/atspi-guide.test.mjs": {
+      "pruebas": [
+        "atspi-guide.test.mjs::guía: ráfaga idéntica anuncia una sola vez y cuenta el resto",
+        "atspi-guide.test.mjs::guía: pausa por teclado detiene anuncios sin mover el foco",
+        "atspi-guide.test.mjs::guía: consulta por teclado no roba el foco ni repite sola",
+        "atspi-guide.test.mjs::guía: vacío nunca se anuncia ni se inventa",
+        "atspi-guide.test.mjs::guía: teclas ajenas a la guía no anuncian",
+        "atspi-guide.test.mjs::guía: el manifiesto de producción sigue sin debugger ni host_permissions"
+      ],
+      "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
+    },
+    "extension/tests/ax-inspect.test.mjs": {
+      "pruebas": [
+        "ax-inspect.test.mjs::nombre: aria-labelledby une las fuentes en orden",
+        "ax-inspect.test.mjs::nombre: aria-label gana al contenido; <label> nombra al input",
+        "ax-inspect.test.mjs::sin nombre: null declarado y el value jamás es el nombre",
+        "ax-inspect.test.mjs::roles implícitos y explícito; estados focused/disabled/checked",
+        "ax-inspect.test.mjs::contexto mínimo: fieldset con leyenda como contenedor",
+        "ax-inspect.test.mjs::tabulación observable: tabindex>0 primero; -1, disabled y oculto fuera",
+        "ax-inspect.test.mjs::BEG-093 AC1: identidad anónima estable y sin depender del índice",
+        "ax-inspect.test.mjs::BEG-093 AC2: reordenar anónimos altera la secuencia; sustituir informa identidad nueva",
+        "ax-inspect.test.mjs::BEG-093 AC3: un documento nuevo no hereda la identidad del anterior",
+        "ax-inspect.test.mjs::veredicto de retorno: vuelve/no vuelve y orden conservado",
+        "ax-inspect.test.mjs::escape de tabulación: primer id fuera del diálogo",
+        "ax-inspect.test.mjs::panel por teclado: flechas/Home/End/Enter sin envoltura",
+        "ax-inspect.test.mjs::panel real: navegar jamás llama a focus() sobre las opciones",
+        "ax-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions"
+      ],
+      "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
+    },
+    "extension/tests/background.test.mjs": {
+      "pruebas": [
+        "background.test.mjs::sin gesto no hay observación ni mensajes al anfitrión",
+        "background.test.mjs::panel: muestra origen, documento, capacidades y cobertura (AC#1)",
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero"
+      ],
+      "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
+    },
+    "extension/tests/content.test.mjs": {
+      "pruebas": [
+        "content.test.mjs::probe describe origen, documento y capacidades sin valores",
+        "content.test.mjs::route lleva solo pathname, nombres de clave y hash-ruta limpia",
+        "content.test.mjs::foco en un control emite tag/role, jamás su valor",
+        "content.test.mjs::cambio de ruta detectado por sondeo; parar silencia todo"
+      ],
+      "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
+    },
+    "extension/tests/style-inspect.test.mjs": {
+      "pruebas": [
+        "style-inspect.test.mjs::truncamiento: medición con tolerancia y recorte exigido",
+        "style-inspect.test.mjs::token: defecto solo con referencia aplicable y desviación real",
+        "style-inspect.test.mjs::evidencia visual: omitida con excluidos, clip acotado si no",
+        "style-inspect.test.mjs::inspección correlaciona geometría, estilo, fuente, variante, tema y regla",
+        "style-inspect.test.mjs::sin referencia en la página: propuesta, jamás defecto",
+        "style-inspect.test.mjs::control negativo sin truncamiento: geometría limpia y token conforme",
+        "style-inspect.test.mjs::campo excluido en la región: visual omitida y ningún valor filtrado",
+        "style-inspect.test.mjs::tema oscuro por clase en la raíz",
+        "style-inspect.test.mjs::producción intacta: manifiesto sin debugger ni host_permissions",
+        "style-inspect.test.mjs::token: sin referencia identificable solo propuesta y sin medida pendiente",
+        "style-inspect.test.mjs::token: equivalencia px/rem con raíz 16 solo cuando propiedad y contexto permiten",
+        "style-inspect.test.mjs::token: desigualdad comparable registra regla, variante y dimensión",
+        "style-inspect.test.mjs::zoom: escala e innerWidth distintos en dos temas no crean desviación",
+        "style-inspect.test.mjs::cascada BEG-092 AC1: con .base y #titulo la ganadora es #titulo, no la perdedora",
+        "style-inspect.test.mjs::cascada BEG-092: sin ganadora decidible hay incertidumbre y ninguna atribución",
+        "style-inspect.test.mjs::em BEG-092 AC2: el inspector resuelve el em contra el padre y sin padre no afirma",
+        "style-inspect.test.mjs::zoom BEG-092 AC3: variar solo el zoom no convierte ni desconierte un token"
+      ],
+      "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
+    },
+    "extension/tests/web-delegate.test.mjs": {
+      "pruebas": [
+        "web-delegate.test.mjs::ejecutor: identidad concedida coincide y despacha una sola vez",
+        "web-delegate.test.mjs::ejecutor: sustituida tras el permiso no despacha (identidad distinta)",
+        "web-delegate.test.mjs::ejecutor: sin superficie no despacha; rechazo de executeTool es incierto",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras"
+      ],
+      "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
+    },
+    "extension/tests/webmcp-content.test.mjs": {
+      "pruebas": [
+        "webmcp-content.test.mjs::clasifica declarativa con formulario e imperativa con efectos declarados, sin ejecutar",
+        "webmcp-content.test.mjs::sin anotaciones afirmativas los efectos son desconocidos, nunca seguros",
+        "webmcp-content.test.mjs::sin superficie: supported:false y la observación básica sigue emitiendo",
+        "webmcp-content.test.mjs::superficie histórica en navigator se reconoce como tal",
+        "webmcp-content.test.mjs::superficie sin getTools: apoyada pero no enumerable, sin inventar herramientas",
+        "webmcp-content.test.mjs::sustitución y retirada emiten instantáneas nuevas; contadores a cero"
+      ],
+      "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
+    },
+    "extension/tests/webmcp.test.mjs": {
+      "pruebas": [
+        "webmcp.test.mjs::panel: muestra declarativa/imperativa, formulario, efectos y degradación",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
+    },
+    "wit/analyzer.wit": {
+      "pruebas": [],
+      "nota": "Sin pruebas Node directas: la red pura lo cubre siempre — la deriva de contratos (BEG-111) regenera docs/contratos.md desde el WIT y falla el nivel puro si difiere de lo commiteado."
+    },
+    "docs/contratos.md": {
+      "pruebas": [],
+      "nota": "Documento generado: sin pruebas directas; la red pura lo compara siempre contra lo regenerado desde las fuentes (BEG-111)."
+    }
+  }
+}
