@@ -42,6 +42,21 @@ export function parsearTap(salida) {
   };
 }
 
+// BEG-118: fases del crudo con reserva para crudos sintéticos sin
+// medir (comprobar-unidades): el proceso es entonces todo el muro y
+// el descubrimiento aplicado sale de infoDescubrimiento.
+function fasesDe(crudo) {
+  if (crudo.fases) return crudo.fases;
+  const desc = crudo.infoDescubrimiento ?? null;
+  return {
+    contratos_ms: 0, contratos_reutilizado: false,
+    descubrimiento_ms: desc?.reutilizado ? 0 : (desc?.duracion_ms ?? 0),
+    descubrimiento_reutilizado: desc?.reutilizado ?? false,
+    descubrimiento_crudo_ms: desc?.duracion_ms ?? null,
+    proceso_ms: crudo.duracion_ms ?? 0,
+  };
+}
+
 // Convierte un CrudoEjecucion en ResultadoNivel según el PlanNivel.
 // Entrada: { plan, crudo }. Sin ejecutar nada: se puede ejercitar
 // solo con un TAP grabado (comprobar-unidades.mjs).
@@ -54,7 +69,7 @@ export function evaluarNivel({ plan, crudo }) {
         pruebas_planificadas: planificadas,
         pruebas_ejecutadas: 0,
         aprobadas: 0, fallidas: 0, bloqueadas: 0,
-        duracion_ms: crudo.duracion_ms,
+        duracion_ms: crudo.duracion_ms, fases: fasesDe(crudo),
         ficheros: [],
         contratos: crudo.contratos,
         descubrimiento: {
@@ -71,7 +86,7 @@ export function evaluarNivel({ plan, crudo }) {
       pruebas_planificadas: planificadas,
       pruebas_ejecutadas: 0,
       aprobadas: 0, fallidas: 0, bloqueadas: 0,
-      duracion_ms: crudo.duracion_ms,
+      duracion_ms: crudo.duracion_ms, fases: fasesDe(crudo),
       costes_pruebas: [],
       ficheros: [],
       descubrimiento: crudo.descubrimiento,
@@ -187,7 +202,7 @@ export function evaluarNivel({ plan, crudo }) {
     pruebas_planificadas: planificadas,
     pruebas_ejecutadas: ejecutadas,
     aprobadas, fallidas: fallidasN, bloqueadas: 0,
-    duracion_ms: crudo.duracion_ms,
+    duracion_ms: crudo.duracion_ms, fases: fasesDe(crudo),
     costes_pruebas: costesPruebas,
     ficheros: detalle,
     ...(crudo.infoContratos ? { contratos: crudo.infoContratos } : {}),
@@ -206,6 +221,11 @@ export function nivelBloqueado(nivel, manifiesto, comp, planificadasOverride = n
     pruebas_ejecutadas: 0,
     aprobadas: 0, fallidas: 0, bloqueadas: n,
     duracion_ms: comp.duracion_ms,
+    fases: {
+      contratos_ms: 0, contratos_reutilizado: false,
+      descubrimiento_ms: 0, descubrimiento_reutilizado: false,
+      descubrimiento_crudo_ms: null, proceso_ms: 0,
+    },
     motivo: `${comp.motivo} — comprobado una vez al inicio; no se lanzó ningún test del nivel. `
       + `Para ejecutar la integración compila el binario («cargo build») o fija BEGIRA_BIN.`,
     costes_pruebas: [],
@@ -219,20 +239,36 @@ export function nivelNoEjecutado(nivel, manifiesto, motivo) {
     pruebas_planificadas: manifiesto.niveles[nivel].esperadas,
     pruebas_ejecutadas: 0,
     aprobadas: 0, fallidas: 0, bloqueadas: 0,
-    duracion_ms: 0, motivo, costes_pruebas: [], ficheros: [],
+    duracion_ms: 0, fases: {
+      contratos_ms: 0, contratos_reutilizado: false,
+      descubrimiento_ms: 0, descubrimiento_reutilizado: false,
+      descubrimiento_crudo_ms: null, proceso_ms: 0,
+    }, motivo, costes_pruebas: [], ficheros: [],
   };
 }
 
-// Presupuestos de la pirámide (BEG-106): básico 30–90 s para el nivel
-// puro, medio 2–5 min para integración y pesado 5–15 min para el
-// conjunto. Se comparan contra la SUMA de las duraciones individuales
-// (el coste total de los cuerpos); el muro por nivel se declara aparte
-// porque los ficheros corren en paralelo y la suma lo puede superar.
-const PRESUPUESTOS_PIRAMIDE = {
-  puro: { nivel_piramide: "básico", min_ms: 30000, max_ms: 90000 },
-  integracion: { nivel_piramide: "medio", min_ms: 120000, max_ms: 300000 },
-  conjunto: { nivel_piramide: "pesado", min_ms: 300000, max_ms: 900000 },
-};
+// Pirámide objetivo de la auditoría (BEG-118, sección 7): puros 30 s,
+// replay semántico 30 s (sin nivel separado en este runner: ver
+// mapa-garantias.md), integración seleccionada 2 min, integración
+// completa 5 min, UAT/distribución bajo demanda (sin presupuesto).
+// La suma de los tres costes de cada nivel se compara contra el
+// objetivo de su fila; el muro se declara aparte porque los ficheros
+// corren en paralelo y la suma de cuerpos lo puede superar.
+function objetivosPiramide(informe) {
+  const seleccion = informe.impacto?.modo === "seleccion";
+  const puro = { nivel_piramide: "puros", objetivo_ms: 30000 };
+  const integracion = seleccion
+    ? { nivel_piramide: "integración seleccionada", objetivo_ms: 120000 }
+    : { nivel_piramide: "integración completa", objetivo_ms: 300000 };
+  return {
+    puro,
+    integracion,
+    conjunto: {
+      nivel_piramide: "conjunto (puro + integración)",
+      objetivo_ms: puro.objetivo_ms + integracion.objetivo_ms,
+    },
+  };
+}
 
 function redondearMs(x) {
   return Math.round(x * 1000) / 1000;
@@ -252,6 +288,7 @@ function compararTexto(a, b) {
 export function construirCoste(informe, manifiesto) {
   const entradas = [];
   const sumas = {};
+  const objetivos = objetivosPiramide(informe);
   for (const nivel of ["puro", "integracion"]) {
     const n = informe.niveles[nivel] ?? null;
     const porClave = new Map();
@@ -318,10 +355,41 @@ export function construirCoste(informe, manifiesto) {
         }
       }
     }
+    // BEG-118: tres costes por nivel. Preparación = fases previas al
+    // proceso (contratos + descubrimiento aplicado a este nivel; la
+    // comprobación del binario, una vez por corrida, se atribuye a
+    // integración, el único nivel que la necesita). Ejecución = suma
+    // de cuerpos (BEG-106). Espera = muro del proceso menos la suma
+    // de cuerpos, acotada a >= 0: recoge carga de módulos, cola del
+    // planificador y cierre del proceso. Si la suma de cuerpos supera
+    // el muro del proceso, el exceso es solape por paralelismo y se
+    // declara aparte (solape_ms); la suma de los tres costes puede
+    // superar entonces el muro del nivel en ese exceso.
+    const fasesN = n?.fases ?? {};
+    const binarioMs = nivel === "integracion"
+      ? (informe.binario?.duracion_comprobacion_ms ?? 0)
+      : 0;
+    const preparacionMs = redondearMs(
+      (fasesN.contratos_ms ?? 0) + (fasesN.descubrimiento_ms ?? 0) + binarioMs,
+    );
+    const ejecucionMs = redondearMs(suma);
+    const procesoMs = fasesN.proceso_ms ?? 0;
+    const esperaMs = redondearMs(Math.max(0, procesoMs - ejecucionMs));
+    const solapeMs = redondearMs(Math.max(0, ejecucionMs - procesoMs));
     sumas[nivel] = {
-      suma_ms: redondearMs(suma),
+      suma_ms: ejecucionMs,
       muro_ms: n?.duracion_ms ?? 0,
-      presupuesto: PRESUPUESTOS_PIRAMIDE[nivel],
+      presupuesto: objetivos[nivel],
+      tres_costes: {
+        preparacion_ms: preparacionMs,
+        ejecucion_ms: ejecucionMs,
+        espera_ms: esperaMs,
+        suma_tres_ms: redondearMs(preparacionMs + ejecucionMs + esperaMs),
+        proceso_ms: procesoMs,
+        solape_ms: solapeMs,
+        objetivo_ms: objetivos[nivel].objetivo_ms,
+        nivel_piramide: objetivos[nivel].nivel_piramide,
+      },
       planificadas,
       con_coste: conCoste,
       sin_coste: planificadas - conCoste,
@@ -335,7 +403,17 @@ export function construirCoste(informe, manifiesto) {
   sumas.conjunto = {
     suma_ms: redondearMs(sumas.puro.suma_ms + sumas.integracion.suma_ms),
     muro_ms: sumas.puro.muro_ms + sumas.integracion.muro_ms,
-    presupuesto: PRESUPUESTOS_PIRAMIDE.conjunto,
+    presupuesto: objetivos.conjunto,
+    tres_costes: {
+      preparacion_ms: redondearMs(sumas.puro.tres_costes.preparacion_ms + sumas.integracion.tres_costes.preparacion_ms),
+      ejecucion_ms: redondearMs(sumas.puro.tres_costes.ejecucion_ms + sumas.integracion.tres_costes.ejecucion_ms),
+      espera_ms: redondearMs(sumas.puro.tres_costes.espera_ms + sumas.integracion.tres_costes.espera_ms),
+      suma_tres_ms: redondearMs(sumas.puro.tres_costes.suma_tres_ms + sumas.integracion.tres_costes.suma_tres_ms),
+      proceso_ms: redondearMs(sumas.puro.tres_costes.proceso_ms + sumas.integracion.tres_costes.proceso_ms),
+      solape_ms: redondearMs(sumas.puro.tres_costes.solape_ms + sumas.integracion.tres_costes.solape_ms),
+      objetivo_ms: objetivos.conjunto.objetivo_ms,
+      nivel_piramide: objetivos.conjunto.nivel_piramide,
+    },
     planificadas: sumas.puro.planificadas + sumas.integracion.planificadas,
     con_coste: sumas.puro.con_coste + sumas.integracion.con_coste,
     sin_coste: sumas.puro.sin_coste + sumas.integracion.sin_coste,
@@ -347,10 +425,11 @@ function escaparMd(s) {
   return String(s).replace(/\|/g, "\\|").replace(/\n/g, " ");
 }
 
-function veredictoPresupuesto(sumaMs, presupuesto) {
-  if (sumaMs < presupuesto.min_ms) return "por debajo";
-  if (sumaMs > presupuesto.max_ms) return "por encima";
-  return "dentro";
+// BEG-118: veredicto contra el objetivo único de la pirámide de la
+// auditoría (no horquillas): cumple si la suma de los tres costes no
+// supera el objetivo del nivel.
+function veredictoPresupuesto(sumaTresMs, objetivoMs) {
+  return sumaTresMs <= objetivoMs ? "cumple" : "supera el objetivo";
 }
 
 // Informe Markdown del coste (BEG-106): totales por nivel frente a la
@@ -361,7 +440,12 @@ export function informeMdCoste(informe) {
   const filasTotales = ["puro", "integracion", "conjunto"].map((clave) => {
     const s = coste.sumas[clave];
     const etiqueta = clave === "conjunto" ? "conjunto (puro + integración)" : clave;
-    return `| ${etiqueta} | ${s.presupuesto.nivel_piramide} | ${s.suma_ms} | ${s.muro_ms} | ${s.presupuesto.min_ms}–${s.presupuesto.max_ms} | ${veredictoPresupuesto(s.suma_ms, s.presupuesto)} | ${s.con_coste}/${s.planificadas} |`;
+    return `| ${etiqueta} | ${s.presupuesto.nivel_piramide} | ${s.suma_ms} | ${s.muro_ms} | ${s.presupuesto.objetivo_ms} | ${veredictoPresupuesto(s.tres_costes.suma_tres_ms, s.presupuesto.objetivo_ms)} | ${s.con_coste}/${s.planificadas} |`;
+  });
+  const filasTres = ["puro", "integracion", "conjunto"].map((clave) => {
+    const t = coste.sumas[clave].tres_costes;
+    const etiqueta = clave === "conjunto" ? "conjunto (puro + integración)" : clave;
+    return `| ${etiqueta} | ${t.preparacion_ms} | ${t.ejecucion_ms} | ${t.espera_ms} | ${t.suma_tres_ms} | ${coste.sumas[clave].muro_ms} | ${t.solape_ms} | ${t.objetivo_ms} | ${veredictoPresupuesto(t.suma_tres_ms, t.objetivo_ms)} |`;
   });
   const medidas = coste.ranking.filter((e) => e.registrada);
   const filasRanking = medidas.map((e, i) =>
@@ -373,20 +457,30 @@ export function informeMdCoste(informe) {
       `| ${e.nivel} | ${escaparMd(e.fichero)} | ${escaparMd(e.nombre)} | ${e.estado} | ${escaparMd(e.motivo ?? "")} |`);
   const eq = informe.equipo;
   return [
-    "# BEG-106 — Coste individual de la suite de puertas",
+    "# BEG-118 — Coste completo de la suite de puertas (tres costes por nivel)",
     "",
     `Generado en la corrida ${informe.corrida} (${informe.generado_en}) con \`node lab/042-puertas/run-puertas.mjs --coste <ruta>\` (nivel pedido: ${informe.nivel_pedido}).`,
     `Equipo: ${eq.anfitrion}, ${eq.cpu} (${eq.nucleos} núcleos), Node ${eq.node}, ${eq.cargo}.`,
     "",
     eq.declaracion,
     "",
-    "Cada duración es el tiempo del cuerpo de la prueba medido con `performance.now()` por el preload `medir-tiempos.mjs`.",
+    "Tres costes por nivel (BEG-118): preparación = fases previas al proceso (deriva de contratos en puro + descubrimiento aplicado a ese nivel + comprobación del binario atribuida a integración); ejecución = suma de los cuerpos medidos con `performance.now()` (BEG-106); espera = muro del proceso `node --test` menos la suma de cuerpos, acotada a >= 0 (carga de módulos, cola del planificador y cierre).",
+    "Si la suma de cuerpos supera el muro del proceso, el exceso es solape por paralelismo (columna aparte) y la suma de los tres costes supera el muro del nivel en ese exceso: se declara, no se oculta.",
+    "La compilación Rust («cargo build») no la paga este runner: se mide aparte (véase BEG-118-VERIFICACION.md) y no entra en la preparación de abajo.",
+    "Pirámide objetivo de la auditoría: puros 30 s, replay semántico 30 s (sin nivel separado en este runner), integración seleccionada 2 min, integración completa 5 min, UAT bajo demanda (sin presupuesto).",
+    "",
+    "## Tres costes por nivel frente a la pirámide objetivo",
+    "",
+    "| Nivel | Preparación (ms) | Ejecución (ms) | Espera (ms) | Suma tres costes (ms) | Muro del nivel (ms) | Solape (ms) | Objetivo pirámide (ms) | Veredicto |",
+    "|---|---|---|---|---|---|---|---|---|",
+    ...filasTres,
+    "",
+    "## Totales por nivel frente a la pirámide (ejecución BEG-106)",
+    "",
+    "Cada duración del ranking es el tiempo del cuerpo de la prueba medido por el preload `medir-tiempos.mjs`.",
     "La suma de costes individuales no es el muro del nivel: los ficheros corren en paralelo, así que la suma lo puede superar.",
-    "El presupuesto de la pirámide se compara contra la suma; el muro se declara en su columna.",
     "",
-    "## Totales por nivel frente a la pirámide",
-    "",
-    "| Nivel | Pirámide | Suma de costes (ms) | Muro del nivel (ms) | Presupuesto (ms) | Frente a la suma | Con coste |",
+    "| Nivel | Pirámide | Suma de costes (ms) | Muro del nivel (ms) | Objetivo (ms) | Frente a la suma de tres | Con coste |",
     "|---|---|---|---|---|---|---|",
     ...filasTotales,
     "",

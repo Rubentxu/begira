@@ -40,3 +40,5 @@ Thumbs.db
 # BEG-116: temporales locales de verificación (`TMPDIR` en el worktree
 # cuando `/tmp` está lleno); nunca versionar ni contar como trabajo.
 .tmp-beg116/
+# BEG-118: TMPDIR de medición local del worktree
+.tmp/

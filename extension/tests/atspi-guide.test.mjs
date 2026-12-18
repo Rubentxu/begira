@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { comprobarManifiestoProduccion } from "./produccion-intacta.mjs";
 
 const EXT = fileURLToPath(new URL("../", import.meta.url));
 
@@ -131,13 +132,8 @@ test("guía: teclas ajenas a la guía no anuncian", () => {
 });
 
 test("guía: el manifiesto de producción sigue sin debugger ni host_permissions", () => {
-  const manifest = JSON.parse(readFileSync(`${EXT}manifest.json`, "utf8"));
-  const perms = [
-    ...(manifest.permissions ?? []),
-    ...(manifest.host_permissions ?? []),
-  ];
-  assert.ok(!perms.includes("debugger"), "sin debugger (BEG-007)");
-  assert.ok(!perms.includes("host_permissions"), "sin host_permissions");
+  // BEG-118/G2: aserción de manifiesto en el artefacto compartido.
+  comprobarManifiestoProduccion(EXT);
   const content = readFileSync(`${EXT}atspi-guide.js`, "utf8");
   assert.ok(!content.includes(".focus("), "la guía jamás llama a focus()");
 });

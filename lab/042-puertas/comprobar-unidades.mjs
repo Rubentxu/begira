@@ -26,7 +26,10 @@ import {
   resolverFicherosImpacto, seleccionarImpacto,
 } from "./seleccionar.mjs";
 import { comprobarBinarioUnaVez, ejecutarNivelCrudo } from "./ejecutar.mjs";
-import { evaluarNivel, parsearTap } from "./evaluar.mjs";
+import { huellaCorrida, mismaHuella } from "./huella.mjs";
+import {
+  construirCoste, evaluarNivel, nivelNoEjecutado, parsearTap,
+} from "./evaluar.mjs";
 
 const LAB = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(LAB, "..", "..");
@@ -169,6 +172,25 @@ console.log("unidad evaluacion (TAP grabado, sin ejecutar nada):");
   comprobar(ok.costes_pruebas.length === 2 && ok.costes_pruebas[0].duracion_ms === 1.5,
     "coste_ms atribuido por (fichero, nombre) sin ejecutar");
   comprobar(ok.ficheros[0].aprobadas === 2, "atribución por fichero del TAP plano");
+  // BEG-118: tres costes del crudo sintético (sin fases medidas):
+  // preparación = descubrimiento aplicado (1 ms), ejecución = suma
+  // de cuerpos (1,5 + 2,5), espera = proceso (10) - ejecución.
+  {
+    const infMini = {
+      corrida: 1, generado_en: "sintético", nivel_pedido: "puro",
+      binario: { duracion_comprobacion_ms: 0 },
+      niveles: {
+        puro: ok,
+        integracion: nivelNoEjecutado("integracion", manifiestoMini, "sintético"),
+      },
+    };
+    const tc = construirCoste(infMini, manifiestoMini).sumas.puro.tres_costes;
+    comprobar(tc.preparacion_ms === 1 && tc.ejecucion_ms === 4 && tc.espera_ms === 6
+      && tc.suma_tres_ms === 11 && tc.solape_ms === 0,
+    `tres costes sintéticos cuadran (es ${JSON.stringify(tc)})`);
+    comprobar(tc.objetivo_ms === 30000 && tc.nivel_piramide === "puros",
+      "objetivo pirámide puros 30 s en el nivel puro");
+  }
   {
     const crudoKo = {
       ...crudoBase,
@@ -212,6 +234,28 @@ console.log("unidad ejecucion (crudo de una prueba real, sin veredicto):");
   const resultado = evaluarNivel({ plan, crudo });
   comprobar(resultado.estado === "ok" && resultado.pruebas_ejecutadas === 1,
     "el crudo ejecutado se evalúa ok en solitario");
+  // BEG-118/AC3: huella estable y caché llaveada por huella. Con la
+  // misma huella el descubrimiento se reusa (declarado); con una
+  // distinta se redescubre (reutilizado=false), nunca en silencio.
+  const h1 = huellaCorrida({ raiz: ROOT, manifiesto, bin: comp.bin });
+  const h2 = huellaCorrida({ raiz: ROOT, manifiesto, bin: comp.bin });
+  comprobar(mismaHuella(h1, h2) && h1.entradas.length >= 15,
+    `huella reproducible con ${h1.entradas.length} entradas declaradas`);
+  comprobar(!mismaHuella(h1, { ...h1, huella: "0".repeat(64) })
+    && !mismaHuella(h1, null),
+  "huella distinta o ausente nunca cuenta como misma");
+  const conHuella = (huella) => ejecutarNivelCrudo(plan, {
+    manifiesto, bin: comp.bin, raiz: ROOT, huella,
+  }).infoDescubrimiento;
+  const d1 = conHuella("umbral-1");
+  comprobar(d1.reutilizado === false && d1.huella === "umbral-1",
+    "primera vez con una huella: descubrimiento ejecutado y declarado");
+  const d2 = conHuella("umbral-1");
+  comprobar(d2.reutilizado === true,
+    "misma huella dentro de la invocación: descubrimiento reusado y declarado");
+  const d3 = conHuella("umbral-2");
+  comprobar(d3.reutilizado === false && d3.huella === "umbral-2",
+    "huella distinta: se redescubre, nunca se reusa en silencio");
 }
 
 if (fallos > 0) {
