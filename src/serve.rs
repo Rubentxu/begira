@@ -2422,8 +2422,29 @@ impl Inner {
     /// Exporta el informe local (JSON o Markdown, BEG-025, AC#3):
     /// identidad y procedencia, fragmentos no autorizados omitidos,
     /// y ninguna publicación. Sin PTY: lee el almacén local.
+    ///
+    /// BEG-108: `format=procedencia` no devuelve el informe sino
+    /// el veredicto de procedencia **por separado**, calculado
+    /// sobre el artefacto tal cual está persistido (sin derivar
+    /// ejes ausentes) y sin tocar su fichero (AC3); un hallazgo
+    /// con la procedencia rota se declara `invalida` con
+    /// motivos en vez de fallar como corrupto genérico.
     fn findings_export(&self, target: &str) -> Result<String, FindingHttpError> {
         let format = query_value(target, "format").unwrap_or("json");
+        if format == "procedencia" {
+            let Some(raw_id) = query_value(target, "id") else {
+                return Err(FindingHttpError::BadRequest("missing_finding_id"));
+            };
+            let id = percent_decode(raw_id);
+            if !crate::findings::valid_finding_id(&id) {
+                return Err(FindingHttpError::BadRequest("invalid_finding_id"));
+            }
+            let text = self.findings.read_artefact(&id).map_err(|e| match e {
+                FindingError::NotFound(_) => FindingHttpError::NotFound,
+                other => FindingHttpError::Store(other),
+            })?;
+            return Ok(crate::findings::validate_provenance_json(&text).to_json());
+        }
         if format != "json" && format != "md" {
             return Err(FindingHttpError::BadRequest("invalid_format"));
         }

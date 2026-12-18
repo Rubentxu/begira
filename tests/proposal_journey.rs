@@ -38,6 +38,25 @@ fn cli(args: &[&str]) -> (bool, String) {
     )
 }
 
+/// Ejes actor/medio/gesto coherentes con el `channel` dado,
+/// con la regla única de BEG-088 (`ObservedGesture::
+/// from_channel_str`): desde BEG-108 un artefacto sin estos
+/// ejes se declara de procedencia invalida al reproducir (AC2)
+/// en vez de completarse por deducción en el borrador.
+fn ejes_para_canal(channel: &str) -> (&'static str, &'static str, &'static str) {
+    match channel {
+        "teclado" | "keyboard" => ("operator", "web", "\"teclado\""),
+        "raton" | "mouse" => ("operator", "web", "\"raton\""),
+        "agente" => ("agent", "web", "\"agente\""),
+        "lector" | "reader" | "screen_reader" | "screen-reader" => {
+            ("operator", "web", "\"lector\"")
+        }
+        "agent" => ("agent", "terminal", "\"agente\""),
+        "uncertain" => ("uncertain", "terminal", "null"),
+        _ => ("operator", "terminal", "\"teclado\""),
+    }
+}
+
 /// Hallazgo persistido (forma `begira.finding/1` de BEG-025) con
 /// criterio, hechos, hipótesis, reproducción y marcas
 /// autorizados; la pantalla solo entra si se pasa `pantalla`.
@@ -63,8 +82,9 @@ fn finding_json(
             3,
         ),
     };
+    let (actor, medio, gesto) = ejes_para_canal(channel);
     format!(
-        "{{\"schema\":\"begira.finding/1\",\"id\":\"{id}\",\"build\":\"{build}\",\"created_at_ms\":{created_at_ms},\"instance\":\"inst-test\",\"journey\":\"locate-project\",\"step_id\":\"{step_id}\",\"channel\":\"{channel}\",\"silent\":false,\"mark_ids\":[7],\"authorized_fragments\":[{authorized}],\"omitted_fragments\":[\"pantalla\"],\"pantalla_lineas_no_guardadas\":{no_guardadas},\"criterio\":\"la pantalla muestra la carpeta del proyecto\",\"hechos\":{{\"channel\":\"{channel}\",\"outcome\":\"failure\",\"attribution\":\"autonomous\",\"reason\":\"screen_contradicts_condition\",\"evidence_present\":[\"screen\"],\"evidence_satisfied\":false,\"hints_emitted_before\":0,\"hints_emitted\":0,\"actions_emitted\":0,\"blocked_help_requests\":0,\"minimum_evidence_met\":false}},\"hipotesis\":[\"condition_contradicted_unconfirmed\"],\"reproduccion\":[\"Iniciar el caso\",\"Recorrer los pasos hasta el paso\"],\"marcas\":[{{\"mark_id\":7,\"frozen_at_ms\":123456,\"fact_count\":3,\"dropped_facts\":0,\"complete\":true}}],\"pantalla\":{pantalla_json},\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}"
+        "{{\"schema\":\"begira.finding/1\",\"id\":\"{id}\",\"build\":\"{build}\",\"created_at_ms\":{created_at_ms},\"instance\":\"inst-test\",\"journey\":\"locate-project\",\"step_id\":\"{step_id}\",\"channel\":\"{channel}\",\"actor\":\"{actor}\",\"medio\":\"{medio}\",\"gesto\":{gesto},\"silent\":false,\"mark_ids\":[7],\"authorized_fragments\":[{authorized}],\"omitted_fragments\":[\"pantalla\"],\"pantalla_lineas_no_guardadas\":{no_guardadas},\"criterio\":\"la pantalla muestra la carpeta del proyecto\",\"hechos\":{{\"channel\":\"{channel}\",\"outcome\":\"failure\",\"attribution\":\"autonomous\",\"reason\":\"screen_contradicts_condition\",\"evidence_present\":[\"screen\"],\"evidence_satisfied\":false,\"hints_emitted_before\":0,\"hints_emitted\":0,\"actions_emitted\":0,\"blocked_help_requests\":0,\"minimum_evidence_met\":false}},\"hipotesis\":[\"condition_contradicted_unconfirmed\"],\"reproduccion\":[\"Iniciar el caso\",\"Recorrer los pasos hasta el paso\"],\"marcas\":[{{\"mark_id\":7,\"frozen_at_ms\":123456,\"fact_count\":3,\"dropped_facts\":0,\"complete\":true}}],\"pantalla\":{pantalla_json},\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}"
     )
 }
 
@@ -344,8 +364,9 @@ fn finding_json_repro(
     created_at_ms: u64,
     repro_first: &str,
 ) -> String {
+    let (actor, medio, gesto) = ejes_para_canal(channel);
     format!(
-        "{{\"schema\":\"begira.finding/1\",\"id\":\"{id}\",\"build\":\"{build}\",\"app_version\":\"app-ensayo-1.0\",\"created_at_ms\":{created_at_ms},\"instance\":\"inst-test\",\"journey\":\"locate-project\",\"step_id\":\"{step_id}\",\"channel\":\"{channel}\",\"silent\":false,\"mark_ids\":[7],\"authorized_fragments\":[\"criterio\",\"hechos\",\"hipotesis\",\"reproduccion\",\"marcas\"],\"omitted_fragments\":[\"pantalla\"],\"pantalla_lineas_no_guardadas\":3,\"criterio\":\"la pantalla muestra la carpeta del proyecto\",\"hechos\":{{\"channel\":\"{channel}\",\"outcome\":\"failure\",\"attribution\":\"autonomous\",\"reason\":\"screen_contradicts_condition\",\"evidence_present\":[\"screen\"],\"evidence_satisfied\":false,\"hints_emitted_before\":0,\"hints_emitted\":0,\"actions_emitted\":0,\"blocked_help_requests\":0,\"minimum_evidence_met\":false}},\"hipotesis\":[\"condition_contradicted_unconfirmed\"],\"reproduccion\":[\"{repro_first}\",\"Recorrer los pasos hasta el paso\"],\"marcas\":[{{\"mark_id\":7,\"frozen_at_ms\":123456,\"fact_count\":3,\"dropped_facts\":0,\"complete\":true}}],\"pantalla\":null,\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}"
+        "{{\"schema\":\"begira.finding/1\",\"id\":\"{id}\",\"build\":\"{build}\",\"app_version\":\"app-ensayo-1.0\",\"created_at_ms\":{created_at_ms},\"instance\":\"inst-test\",\"journey\":\"locate-project\",\"step_id\":\"{step_id}\",\"channel\":\"{channel}\",\"actor\":\"{actor}\",\"medio\":\"{medio}\",\"gesto\":{gesto},\"silent\":false,\"mark_ids\":[7],\"authorized_fragments\":[\"criterio\",\"hechos\",\"hipotesis\",\"reproduccion\",\"marcas\"],\"omitted_fragments\":[\"pantalla\"],\"pantalla_lineas_no_guardadas\":3,\"criterio\":\"la pantalla muestra la carpeta del proyecto\",\"hechos\":{{\"channel\":\"{channel}\",\"outcome\":\"failure\",\"attribution\":\"autonomous\",\"reason\":\"screen_contradicts_condition\",\"evidence_present\":[\"screen\"],\"evidence_satisfied\":false,\"hints_emitted_before\":0,\"hints_emitted\":0,\"actions_emitted\":0,\"blocked_help_requests\":0,\"minimum_evidence_met\":false}},\"hipotesis\":[\"condition_contradicted_unconfirmed\"],\"reproduccion\":[\"{repro_first}\",\"Recorrer los pasos hasta el paso\"],\"marcas\":[{{\"mark_id\":7,\"frozen_at_ms\":123456,\"fact_count\":3,\"dropped_facts\":0,\"complete\":true}}],\"pantalla\":null,\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}"
     )
 }
 

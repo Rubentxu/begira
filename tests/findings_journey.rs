@@ -512,3 +512,86 @@ fn toctou_screen_change_between_preview_and_save_is_rejected() {
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// BEG-108: la exportación declara la procedencia completa por
+/// separado (`format=procedencia`) sin tocar el artefacto; la
+/// contradictoria invalida el hecho al reproducir (`draft`) y
+/// se declara con motivo, sin completarla por deducción.
+#[test]
+fn provenance_verdict_export_draft_gate_and_artefact_intact() {
+    fn artefact(id: &str, actor: &str) -> String {
+        format!(
+            "{{\"schema\":\"begira.finding/1\",\"id\":\"{id}\",\"build\":\"0.1.0\",\"begira_version\":\"0.1.0\",\"app_version\":\"demo-1.0\",\"created_at_ms\":1700000000000,\"instance\":\"begira-1-2-0\",\"journey\":\"locate-project\",\"step_id\":\"confirm-folder\",\"channel\":\"operator\",\"actor\":\"{actor}\",\"medio\":\"terminal\",\"gesto\":\"teclado\",\"silent\":false,\"mark_ids\":[],\"authorized_fragments\":[\"hechos\",\"hipotesis\",\"reproduccion\",\"marcas\"],\"omitted_fragments\":[\"criterio\",\"pantalla\"],\"pantalla_lineas_no_guardadas\":0,\"criterio\":null,\"hechos\":{{\"channel\":\"operator\",\"outcome\":\"failure\",\"attribution\":null,\"reason\":\"awaiting_command\",\"evidence_present\":[],\"evidence_satisfied\":null,\"hints_emitted_before\":null,\"hints_emitted\":0,\"actions_emitted\":0,\"blocked_help_requests\":0,\"minimum_evidence_met\":false}},\"hipotesis\":[],\"reproduccion\":[\"Iniciar el caso\"],\"marcas\":[],\"pantalla\":null,\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}"
+        )
+    }
+    let data = std::env::temp_dir().join(format!("begira-beg108-data-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let bueno = "finding-111111-1-0";
+    let roto = "finding-222222-1-0";
+    std::fs::write(data.join(format!("{bueno}.json")), artefact(bueno, "operator")).unwrap();
+    std::fs::write(data.join(format!("{roto}.json")), artefact(roto, "agent")).unwrap();
+    let roto_before = std::fs::read(data.join(format!("{roto}.json"))).unwrap();
+
+    let (socket, mut serve) = spawn_serve2("beg108", &data);
+    let sock_s = socket.to_string_lossy().into_owned();
+    let (status, body) = http(
+        &socket,
+        "GET",
+        &format!("/findings/export?id={bueno}&format=procedencia"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"veredicto\":\"completa\""), "caso completo: {body}");
+    assert!(body.contains("\"artefacto_intacto\":true"), "{body}");
+    let (status, body) = http(
+        &socket,
+        "GET",
+        &format!("/findings/export?id={roto}&format=procedencia"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"veredicto\":\"invalida\""), "procedencia rota: {body}");
+    assert!(
+        body.contains("canal_no_coincide_con_actor_medio_gesto"),
+        "motivo declarado: {body}"
+    );
+    // La CLI reenvía el formato tal cual al mismo export.
+    let (ok, out) = cli(&[
+        "finding", "--socket", &sock_s, "show", "--id", roto, "--format", "procedencia",
+    ]);
+    assert!(ok && out.contains("\"veredicto\":\"invalida\""), "show procedencia: {out}");
+    kill_child(&mut serve);
+    let _ = std::fs::remove_file(&socket);
+
+    // AC3: ni exportar el veredicto ni el resto toca el fichero.
+    let roto_after = std::fs::read(data.join(format!("{roto}.json"))).unwrap();
+    assert_eq!(roto_before, roto_after, "el artefacto roto queda intacto");
+
+    let proposals = std::env::temp_dir().join(format!("begira-beg108-prop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&proposals);
+    let data_s = data.to_string_lossy().into_owned();
+    let prop_s = proposals.to_string_lossy().into_owned();
+    // AC2: reproducir el hecho roto se rechaza declarado; sin
+    // borrador y con el artefacto intacto.
+    let (ok, out) = cli(&[
+        "finding", "draft", "--id", roto, "--findings-dir", &data_s, "--proposals-dir", &prop_s,
+    ]);
+    assert!(!ok, "draft del roto debe fallar: {out}");
+    assert!(out.contains("procedencia_invalida"), "declarado: {out}");
+    assert!(out.contains("canal_no_coincide_con_actor_medio_gesto"), "{out}");
+    let drafts = std::fs::read_dir(&proposals)
+        .map(|rd| rd.filter_map(|e| e.ok()).count())
+        .unwrap_or(0);
+    assert_eq!(drafts, 0, "sin borrador desde procedencia rota");
+    assert_eq!(roto_before, std::fs::read(data.join(format!("{roto}.json"))).unwrap());
+    // El caso completo sí reproduce.
+    let (ok, out) = cli(&[
+        "finding", "draft", "--id", bueno, "--findings-dir", &data_s, "--proposals-dir", &prop_s,
+    ]);
+    assert!(ok, "draft del completo: {out}");
+    let drafts = std::fs::read_dir(&proposals)
+        .map(|rd| rd.filter_map(|e| e.ok()).count())
+        .unwrap_or(0);
+    assert_eq!(drafts, 1, "un borrador desde el caso completo");
+    let _ = std::fs::remove_dir_all(&proposals);
+    let _ = std::fs::remove_dir_all(&data);
+}
