@@ -109,7 +109,8 @@ await sleep(200);
 const defClaro = await evaluate(INSPECT("truncado-defecto", { visual: true }));
 console.log("defecto-claro=" + JSON.stringify(defClaro));
 check("AC1 claro: rect medido", defClaro?.geometry?.rect?.width > 0, JSON.stringify(defClaro?.geometry?.rect));
-check("AC1 claro: escala presente", (defClaro?.geometry?.scale?.devicePixelRatio || 0) >= 1, JSON.stringify(defClaro?.geometry?.scale));
+// Tolerancia: headless puede devolver 0.999999999 en vez de 1 exacto.
+check("AC1 claro: escala presente", (defClaro?.geometry?.scale?.devicePixelRatio || 0) >= 1 - 1e-6, JSON.stringify(defClaro?.geometry?.scale));
 check("AC1 claro: truncado (texto largo)", defClaro?.geometry?.truncation?.isTruncated === true && defClaro?.geometry?.truncation?.axis === "horizontal", JSON.stringify(defClaro?.geometry?.truncation));
 check("AC1 claro: medidas de truncamiento", defClaro?.geometry?.truncation?.scrollWidth > defClaro?.geometry?.truncation?.clientWidth, `${defClaro?.geometry?.truncation?.scrollWidth}>${defClaro?.geometry?.truncation?.clientWidth}`);
 check("AC1 claro: CSS calculado relevante", defClaro?.computed?.whiteSpace === "nowrap" && defClaro?.computed?.textOverflow === "ellipsis" && !!defClaro?.computed?.fontSize, JSON.stringify(defClaro?.computed));
@@ -196,7 +197,8 @@ await send("Emulation.setDeviceMetricsOverride", {
 await sleep(300);
 const despuesZoom = await evaluate(INSPECT("truncado-propuesta"));
 console.log(`zoom=viewport ${800}→${wideWidth} dpr=${despuesZoom?.geometry?.scale?.devicePixelRatio} truncado=${antesZoom?.geometry?.truncation?.isTruncated}→${despuesZoom?.geometry?.truncation?.isTruncated}`);
-check("zoom distinto: escala DPR=2 aplicada", despuesZoom?.geometry?.scale?.devicePixelRatio === 2, JSON.stringify(despuesZoom?.geometry?.scale));
+// Tolerancia: la emulación devuelve 1.999999998 en vez de 2 exacto.
+check("zoom distinto: escala DPR=2 aplicada", Math.abs((despuesZoom?.geometry?.scale?.devicePixelRatio || 0) - 2) < 1e-6, JSON.stringify(despuesZoom?.geometry?.scale));
 check("zoom adverso: el truncamiento desaparece por geometría", antesZoom?.geometry?.truncation?.isTruncated === true && despuesZoom?.geometry?.truncation?.isTruncated === false, JSON.stringify(despuesZoom?.geometry?.truncation));
 check("zoom adverso: no se convierte en defecto de token", despuesZoom?.token?.classification === "design-proposal" && despuesZoom?.token?.isDefect === false, JSON.stringify(despuesZoom?.token));
 const cascadaZoom = await evaluate(INSPECT("titulo-cascada"));
