@@ -21,6 +21,11 @@ mem-bomb = []
 importer = []
 oversize = []
 bad-code = []
+wrong-analyze = []
+wrong-alloc = []
+extra-export = []
+slow-version = []
+split-burn = []
 
 [profile.release]
 panic = "abort"
