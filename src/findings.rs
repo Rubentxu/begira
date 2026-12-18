@@ -58,6 +58,20 @@
 //! lugar de re-derivarlo de una sola cadena. Los ficheros
 //! anteriores sin los tres ejes cargan derivándolos de `channel`.
 //!
+//! BEG-136: regresiones mínimas desde hallazgos. [`minimize_sequence`]
+//! reduce una secuencia de forma voraz y determinista (eliminar de
+//! uno en uno, pasadas hasta una sin eliminaciones, presupuesto de
+//! intentos acotado y contado) verificando cada candidato con el
+//! predicado que dé quien llama —en producción, el replay semántico
+//! de BEG-114 reutilizado, nunca una copia de sus reglas—. Un
+//! elemento cuyo fragmento no está aprobado se descarta **antes**
+//! de la primera evaluación y jamás llega al predicado
+//! ([`fragmentos_no_aprobados`]): el mismo catálogo cerrado de
+//! fragmentos de BEG-119 que exige el recorder de BEG-123
+//! (`Fragment::Marcas` antes que la existencia), sin canal nuevo.
+//! El adaptador de fixture vive en `lab/105-sesion-fixture/`
+//! (`reducir_sesion.py`), que reutiliza `reproducir_sesion.py`.
+//!
 //! BEG-108: validación unificada de la procedencia completa
 //! (actor, canal, versión del sujeto e instante) en la
 //! exportación e importación de evidencias. El veredicto
@@ -1484,6 +1498,182 @@ fn jmarcas(obj: &[(String, Json)]) -> Result<Option<Vec<MarkSummary>>, FindingEr
     }
 }
 
+/// Presupuesto por defecto de intentos de reducción (BEG-136):
+/// evaluaciones del predicado, incluida la verificación inicial de
+/// que la secuencia original reproduce.
+pub const MINIMIZE_DEFAULT_ATTEMPTS: usize = 512;
+/// Techo declarado del presupuesto: por encima se rechaza en vez de
+/// reducir sin cota.
+pub const MINIMIZE_MAX_ATTEMPTS: usize = 10_000;
+
+/// Error de la reducción a regresión mínima (BEG-136), cerrado y
+/// declarado: nunca se reduce en silencio una secuencia que no
+/// reproduce ni se supera el presupuesto sin decirlo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinimizeError {
+    /// Presupuesto cero: ni la verificación inicial cabe.
+    EmptyBudget,
+    /// Presupuesto por encima de [`MINIMIZE_MAX_ATTEMPTS`].
+    BudgetTooLarge,
+    /// `fragments` no tiene un elemento por ítem de la secuencia.
+    LengthMismatch,
+    /// La secuencia elegible original no reproduce el veredicto:
+    /// no hay nada que minimizar (p. ej. una regla mutada ya la
+    /// hace fallar, que es justo lo que una regresión debe notar).
+    OriginalDoesNotReproduce,
+}
+
+impl MinimizeError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MinimizeError::EmptyBudget => "presupuesto_vacio",
+            MinimizeError::BudgetTooLarge => "presupuesto_excesivo",
+            MinimizeError::LengthMismatch => "longitudes_no_coinciden",
+            MinimizeError::OriginalDoesNotReproduce => "original_no_reproduce",
+        }
+    }
+}
+
+/// Resultado de [`minimize_sequence`]: la secuencia reducida y la
+/// contabilidad completa de su coste. `attempts` cuenta **toda**
+/// evaluación del predicado, incluida la inicial, y siempre
+/// `attempts == 1 + accepted_removals + rejected_removals`.
+/// `one_minimal` solo es verdadero si una pasada entera terminó
+/// sin aceptar ninguna eliminación dentro del presupuesto: es el
+/// mínimo-1 alcanzado, no una promesa de mínimo global.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Minimized<T> {
+    pub kept: Vec<T>,
+    pub attempts: u64,
+    pub accepted_removals: u64,
+    pub rejected_removals: u64,
+    /// Posiciones de la secuencia original descartadas antes de la
+    /// primera evaluación por llevar un fragmento no aprobado:
+    /// jamás llegaron al predicado ni al resultado.
+    pub discarded_unapproved: Vec<usize>,
+    pub budget_exhausted: bool,
+    pub one_minimal: bool,
+}
+
+/// Fragmentos con contenido presente en un hallazgo, en el orden
+/// del catálogo cerrado. `assemble_finding` garantiza que ninguno
+/// falta a la autorización, pero un artefacto cargado puede traer
+/// contenido sin autorizar: esta lectura lo declara.
+pub fn fragmentos_con_contenido(finding: &SavedFinding) -> Vec<Fragment> {
+    let has = |f: Fragment| match f {
+        Fragment::Criterio => finding.criterio.is_some(),
+        Fragment::Hechos => finding.hechos.is_some(),
+        Fragment::Hipotesis => finding.hipotesis.is_some(),
+        Fragment::Reproduccion => finding.reproduccion.is_some(),
+        Fragment::Marcas => finding.marcas.is_some(),
+        Fragment::Pantalla => finding.pantalla.is_some(),
+    };
+    ALL_FRAGMENTS.iter().copied().filter(|f| has(*f)).collect()
+}
+
+/// Fragmentos con contenido presente pero **no** en
+/// `authorized_fragments` (BEG-136): el conjunto que jamás puede
+/// entrar en una regresión reducida. Vacío en todo hallazgo
+/// construido por [`assemble_finding`]; no vacío delata un
+/// artefacto manipulado o cargado de otra procedencia.
+pub fn fragmentos_no_aprobados(finding: &SavedFinding) -> Vec<Fragment> {
+    fragmentos_con_contenido(finding)
+        .into_iter()
+        .filter(|f| !finding.authorized_fragments.contains(f))
+        .collect()
+}
+
+/// Minimización voraz y determinista de una secuencia que
+/// reproduce (BEG-136): elimina elementos de uno en uno en el
+/// orden original, verificando **cada** candidato con
+/// `reproduces`, y repite pasadas hasta que una pasada completa no
+/// acepta ninguna eliminación (`one_minimal`) o se agota el
+/// presupuesto de intentos (`budget_exhausted`, declarado en el
+/// resultado, nunca silencioso). El predicado es de quien llama:
+/// aquí no se reimplementa regla de producción alguna — en el
+/// fixture BEG-105 es el replay semántico importado de
+/// `reproducir_sesion.py` (BEG-114), en `reflex` el mismo
+/// `replay`/`Engine` de producción (BEG-126)—.
+///
+/// `fragments[i]` declara el fragmento del elemento `i` (`None` =
+/// elemento sin fragmento, siempre elegible, p. ej. un evento de
+/// puerta o de regresión ya registrada). Los elementos con
+/// `Some(f)` y `f` fuera de `approved` se descartan antes de la
+/// primera evaluación — comprobado antes que la reproducción,
+/// como el recorder de BEG-123 comprueba `Fragment::Marcas`
+/// antes que la existencia — y sus posiciones vuelven en
+/// `discarded_unapproved`. Reutiliza el catálogo cerrado
+/// [`Fragment`] y su conjunto autorizado existente: no abre canal
+/// de aprobación nuevo. Si la secuencia elegible no reproduce,
+/// `Err(OriginalDoesNotReproduce)` y no se devuelve mínimo alguno.
+pub fn minimize_sequence<T: Clone>(
+    items: &[T],
+    fragments: &[Option<Fragment>],
+    approved: &[Fragment],
+    max_attempts: usize,
+    reproduces: &mut dyn FnMut(&[T]) -> bool,
+) -> Result<Minimized<T>, MinimizeError> {
+    if max_attempts == 0 {
+        return Err(MinimizeError::EmptyBudget);
+    }
+    if max_attempts > MINIMIZE_MAX_ATTEMPTS {
+        return Err(MinimizeError::BudgetTooLarge);
+    }
+    if fragments.len() != items.len() {
+        return Err(MinimizeError::LengthMismatch);
+    }
+    let mut discarded_unapproved: Vec<usize> = Vec::new();
+    let mut kept: Vec<T> = Vec::new();
+    for (idx, (item, fragment)) in items.iter().zip(fragments.iter()).enumerate() {
+        match fragment {
+            Some(f) if !approved.contains(f) => discarded_unapproved.push(idx),
+            _ => kept.push(item.clone()),
+        }
+    }
+    let mut attempts: u64 = 1;
+    if !reproduces(&kept) {
+        return Err(MinimizeError::OriginalDoesNotReproduce);
+    }
+    let mut accepted_removals: u64 = 0;
+    let mut rejected_removals: u64 = 0;
+    let mut budget_exhausted = false;
+    let mut one_minimal = false;
+    'passes: loop {
+        let mut accepted_this_pass: u64 = 0;
+        let mut i: usize = 0;
+        while i < kept.len() {
+            if attempts >= max_attempts as u64 {
+                budget_exhausted = true;
+                break 'passes;
+            }
+            let mut trial: Vec<T> = kept.clone();
+            trial.remove(i);
+            attempts += 1;
+            if reproduces(&trial) {
+                kept = trial;
+                accepted_removals += 1;
+                accepted_this_pass += 1;
+            } else {
+                rejected_removals += 1;
+                i += 1;
+            }
+        }
+        if accepted_this_pass == 0 {
+            one_minimal = true;
+            break;
+        }
+    }
+    Ok(Minimized {
+        kept,
+        attempts,
+        accepted_removals,
+        rejected_removals,
+        discarded_unapproved,
+        budget_exhausted,
+        one_minimal,
+    })
+}
+
 /// Almacén local de hallazgos: un directorio, un fichero
 /// `<identidad>.json` por hallazgo (`0600`, escritura por renombre
 /// desde un temporal del mismo directorio). Sin índice compartido:
@@ -2156,6 +2346,251 @@ mod tests {
         let verdict = validate_provenance_json("basura");
         assert_eq!(verdict.veredicto(), "invalida");
         assert_eq!(verdict.motivos, vec!["artefacto_no_reconocido"]);
+    }
+
+    // BEG-136: un elemento con fragmento no aprobado se descarta
+    // antes de la primera evaluación (el predicado jamás lo ve),
+    // el presupuesto se cuenta entero y lo inválido falla cerrado.
+    #[test]
+    fn minimize_excludes_unapproved_before_predicate_and_counts() {
+        let items: Vec<String> = vec![
+            "con-pantalla-no-aprobada".to_string(),
+            "disparador".to_string(),
+            "cierre".to_string(),
+        ];
+        let fragments = vec![Some(Fragment::Pantalla), None, None];
+        let mut pred = |slice: &[String]| -> bool {
+            assert!(
+                !slice.iter().any(|s| s == "con-pantalla-no-aprobada"),
+                "el predicado vio contenido no aprobado: {slice:?}"
+            );
+            slice.iter().any(|s| s == "disparador") && slice.iter().any(|s| s == "cierre")
+        };
+        let out = minimize_sequence(&items, &fragments, &[], 512, &mut pred).unwrap();
+        assert_eq!(
+            out.kept,
+            vec!["disparador".to_string(), "cierre".to_string()]
+        );
+        assert_eq!(out.discarded_unapproved, vec![0]);
+        assert_eq!(out.attempts, 3, "inicial + 2 rechazos de la pasada final");
+        assert_eq!(out.accepted_removals, 0);
+        assert_eq!(out.rejected_removals, 2);
+        assert_eq!(
+            out.attempts,
+            1 + out.accepted_removals + out.rejected_removals
+        );
+        assert!(out.one_minimal && !out.budget_exhausted);
+        // Presupuesto de un solo intento: solo cabe la verificación
+        // inicial; agotado declarado, sin mínimo-1.
+        let out = minimize_sequence(&items, &fragments, &[], 1, &mut pred).unwrap();
+        assert_eq!(out.kept.len(), 2, "los elegibles intactos: {out:?}");
+        assert_eq!(out.attempts, 1);
+        assert!(out.budget_exhausted && !out.one_minimal);
+        // Errores cerrados de presupuesto y forma.
+        assert_eq!(
+            minimize_sequence(&items, &fragments, &[], 0, &mut pred).unwrap_err(),
+            MinimizeError::EmptyBudget
+        );
+        assert_eq!(
+            minimize_sequence(
+                &items,
+                &fragments,
+                &[],
+                MINIMIZE_MAX_ATTEMPTS + 1,
+                &mut pred
+            )
+            .unwrap_err(),
+            MinimizeError::BudgetTooLarge
+        );
+        assert_eq!(
+            minimize_sequence(&items, &fragments[..2], &[], 8, &mut pred).unwrap_err(),
+            MinimizeError::LengthMismatch
+        );
+        let mut nunca = |_: &[String]| false;
+        assert_eq!(
+            minimize_sequence(&items, &fragments, &[], 8, &mut nunca).unwrap_err(),
+            MinimizeError::OriginalDoesNotReproduce
+        );
+        assert_eq!(MinimizeError::EmptyBudget.as_str(), "presupuesto_vacio");
+        assert_eq!(
+            MinimizeError::OriginalDoesNotReproduce.as_str(),
+            "original_no_reproduce"
+        );
+    }
+
+    // BEG-136: la puerta de fragmentos reutiliza el catálogo y la
+    // autorización ya guardada; el contenido presente sin
+    // autorizar (artefacto cargado/manipulado) se declara.
+    #[test]
+    fn fragment_gate_declares_content_without_authorization() {
+        let p = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        let auth = select(&[Fragment::Hechos]);
+        let limpia = assemble_finding(&p, &auth, "inst-1", &marks(), &screen_lines(), 1).unwrap();
+        assert_eq!(fragmentos_con_contenido(&limpia), vec![Fragment::Hechos]);
+        assert!(fragmentos_no_aprobados(&limpia).is_empty());
+        let mut sucia = limpia.clone();
+        sucia.criterio = Some("criterio no autorizado".to_string());
+        sucia.pantalla = Some(vec![format!("linea {SENTINEL}")]);
+        assert_eq!(
+            fragmentos_no_aprobados(&sucia),
+            vec![Fragment::Criterio, Fragment::Pantalla],
+            "orden del catálogo cerrado, contenido jamás admisible"
+        );
+    }
+
+    // BEG-136 con BEG-126: el predicado es el `replay`/`Engine` de
+    // producción (sin segunda evaluación); la reducción conserva
+    // solo declaración de cobertura, disparador y avance que vence.
+    #[test]
+    fn minimize_with_reflex_replay_keeps_only_trigger_steps() {
+        use crate::reflex::{builtin_rules, replay, ReflexEvent, ReplayStep, Value};
+        use crate::situation::{SourceId, SubjectKey};
+        use std::collections::BTreeMap;
+        let subject = SubjectKey {
+            app_name: "app".to_string(),
+            window_id: "w1".to_string(),
+            pid: 7,
+            generation: 1,
+        };
+        let feed = SourceId::new("feed").unwrap();
+        let ev = |seq: u64, at_ms: u64, kind: &str, op: &str| {
+            ReplayStep::Event(ReflexEvent {
+                source: feed.clone(),
+                seq,
+                at_ms,
+                kind: kind.to_string(),
+                subject: subject.clone(),
+                fields: BTreeMap::from([("operation".to_string(), Value::Str(op.to_string()))]),
+            })
+        };
+        let steps = vec![
+            ReplayStep::DeclareSource(feed.clone()),
+            ev(1, 0, "operation.started", "op1"),
+            ev(2, 100, "operation.completed", "op9"),
+            ev(3, 150, "operation.started", "op2"),
+            ev(4, 300, "operation.completed", "op2"),
+            ReplayStep::AdvanceTo(2_000),
+        ];
+        let mut pred = |slice: &[ReplayStep]| -> bool {
+            match replay(builtin_rules(), slice) {
+                Ok(out) => out
+                    .candidates
+                    .iter()
+                    .any(|c| c.emit_kind == "operation_timeout" && c.correlation.contains("s:op1")),
+                Err(_) => false,
+            }
+        };
+        assert!(pred(&steps), "la secuencia original reproduce el candidato");
+        let fragments = vec![None; steps.len()];
+        let out = minimize_sequence(&steps, &fragments, &[], 512, &mut pred).unwrap();
+        assert_eq!(
+            out.kept.len(),
+            3,
+            "declaración + disparador + avance: {out:?}"
+        );
+        assert!(matches!(out.kept[0], ReplayStep::DeclareSource(_)));
+        assert!(matches!(out.kept[1], ReplayStep::Event(_)));
+        assert_eq!(out.kept[2], ReplayStep::AdvanceTo(2_000));
+        assert!(out.one_minimal && !out.budget_exhausted);
+        assert_eq!(out.accepted_removals, 3, "los tres eventos de ruido");
+        assert_eq!(
+            out.attempts,
+            1 + out.accepted_removals + out.rejected_removals
+        );
+        assert!(out.attempts <= 512);
+        // La regresión reducida, replayada tal cual, emite lo mismo.
+        let replayed = replay(builtin_rules(), &out.kept).unwrap();
+        assert_eq!(replayed.candidates.len(), 1);
+        assert_eq!(replayed.candidates[0].emit_kind, "operation_timeout");
+    }
+
+    // BEG-136 AC1: mutar la regla (ventana 2000 → 2001) hace fallar
+    // el replay tal cual; la reducción lo declara
+    // `original_no_reproduce` en vez de minimizar un fantasma.
+    #[test]
+    fn mutated_reflex_rule_fails_replay_and_minimization() {
+        use crate::reflex::{builtin_rules, replay, ReflexEvent, ReplayStep, Value};
+        use crate::situation::{SourceId, SubjectKey};
+        use std::collections::BTreeMap;
+        let feed = SourceId::new("feed").unwrap();
+        let steps = vec![
+            ReplayStep::DeclareSource(feed.clone()),
+            ReplayStep::Event(ReflexEvent {
+                source: feed,
+                seq: 1,
+                at_ms: 0,
+                kind: "operation.started".to_string(),
+                subject: SubjectKey {
+                    app_name: "app".to_string(),
+                    window_id: "w1".to_string(),
+                    pid: 7,
+                    generation: 1,
+                },
+                fields: BTreeMap::from([("operation".to_string(), Value::Str("op1".to_string()))]),
+            }),
+            ReplayStep::AdvanceTo(2_000),
+        ];
+        let mut mutadas = builtin_rules();
+        for r in mutadas.iter_mut() {
+            if r.id == "reflex.operation_timeout" {
+                r.window_ms = Some(2_001);
+            }
+        }
+        let mut pred = |slice: &[ReplayStep]| -> bool {
+            match replay(mutadas.clone(), slice) {
+                Ok(out) => !out.candidates.is_empty(),
+                Err(_) => false,
+            }
+        };
+        assert!(
+            !pred(&steps),
+            "con la regla mutada ya no hay candidato a los 2000 ms"
+        );
+        let fragments = vec![None; steps.len()];
+        assert_eq!(
+            minimize_sequence(&steps, &fragments, &[], 512, &mut pred).unwrap_err(),
+            MinimizeError::OriginalDoesNotReproduce
+        );
+        // Y la regla sin mutar sí emite sobre el mismo guion.
+        assert_eq!(replay(builtin_rules(), &steps).unwrap().candidates.len(), 1);
+    }
+
+    // BEG-136 con BEG-108: el predicado es la validación de
+    // procedencia de producción; el hallazgo de ruido (procedencia
+    // completa pero no necesario) sale y el veredicto se conserva.
+    #[test]
+    fn minimize_with_provenance_predicate_removes_noise_finding() {
+        let p = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        let auth = select(&[Fragment::Hechos]);
+        let objetivo = assemble_finding(&p, &auth, "inst-1", &marks(), &screen_lines(), 1).unwrap();
+        let ruido = assemble_finding(&p, &auth, "inst-2", &marks(), &screen_lines(), 2).unwrap();
+        let items = vec![ruido, objetivo.clone()];
+        let fragments = vec![Some(Fragment::Hechos); items.len()];
+        let mut pred = |slice: &[SavedFinding]| -> bool {
+            !slice.is_empty()
+                && slice.iter().all(|f| validate_provenance(f).completa())
+                && slice.iter().any(|f| f.id == objetivo.id)
+        };
+        let out = minimize_sequence(&items, &fragments, &auth, 512, &mut pred).unwrap();
+        assert_eq!(out.kept, vec![objetivo]);
+        assert!(out.one_minimal);
+        assert!(validate_provenance(&out.kept[0]).completa());
     }
 
     #[test]
