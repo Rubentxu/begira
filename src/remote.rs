@@ -824,16 +824,34 @@ fn interruption(detail: &str) -> std::io::Error {
     )
 }
 
-/// Parsea una respuesta del proxy solo si es HTTP de verdad:
-/// línea de estado `HTTP/...` con código 100..=599. Una salida
-/// vacía o sin cabecera devuelve `None` (interrupción), nunca un
-/// estado inventado como el antiguo `status: 0`.
+/// Parsea una respuesta del proxy solo si es HTTP completa según
+/// el protocolo de este transporte (BEG-082): línea de estado
+/// `HTTP/...` con código 100..=599, cabeceras cerradas con la
+/// línea en blanco y, si se declara `Content-Length`, el cuerpo
+/// entero (al menos los bytes declarados; manda la longitud
+/// declarada). Sin cierre de cabeceras o con el cuerpo truncado
+/// por debajo de lo declarado devuelve `None` (interrupción),
+/// nunca un estado inventado como el antiguo `status: 0` ni un
+/// 200 vacío fingido: una respuesta vacía legítima llega con
+/// `Content-Length: 0` y cabeceras cerradas, y así se distingue
+/// del corte. Sin longitud declarada manda el cierre del canal
+/// (`Connection: close`). `Transfer-Encoding: chunked` no es el
+/// enmarcado de este protocolo (el proxy siempre emite
+/// `Content-Length`): inválido.
 fn parse_remote_response(raw: &[u8]) -> Option<RemoteResponse> {
     if raw.is_empty() {
         return None;
     }
-    let text = String::from_utf8_lossy(raw).to_string();
-    let status_line = text.lines().next()?;
+    // El blanco que cierra las cabeceras tiene que estar: sin él,
+    // la respuesta llegó cortada a mitad de cabeceras aunque la
+    // línea de estado ya se leyera completa.
+    let find_sep = |needle: &[u8]| raw.windows(needle.len()).position(|w| w == needle);
+    let (head_end, sep_len) = match find_sep(b"\r\n\r\n") {
+        Some(idx) => (idx, 4),
+        None => (find_sep(b"\n\n")?, 2),
+    };
+    let headers_part = String::from_utf8_lossy(&raw[..head_end]).to_string();
+    let status_line = headers_part.lines().next()?;
     if !status_line.starts_with("HTTP/") {
         return None;
     }
@@ -841,28 +859,49 @@ fn parse_remote_response(raw: &[u8]) -> Option<RemoteResponse> {
     if !(100..=599).contains(&status) {
         return None;
     }
-    let (headers_part, body) = match text.find("\r\n\r\n") {
-        Some(idx) => (&text[..idx], text[idx + 4..].to_string()),
-        None => match text.find("\n\n") {
-            Some(idx) => (&text[..idx], text[idx + 2..].to_string()),
-            None => (text.as_str(), String::new()),
-        },
-    };
-    let get = |name: &str| -> Option<String> {
-        for line in headers_part.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case(name) {
-                    return Some(v.trim().to_string());
-                }
+    let mut declared: Option<usize> = None;
+    let mut transport_label: Option<String> = None;
+    let mut instance: Option<String> = None;
+    for line in headers_part.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            return None;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let n: usize = value.parse().ok()?;
+            match declared {
+                Some(prev) if prev != n => return None,
+                _ => declared = Some(n),
             }
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            return None;
+        } else if name.eq_ignore_ascii_case("x-begira-transport") {
+            transport_label = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("x-begira-instance") {
+            instance = Some(value.to_string());
         }
-        None
+    }
+    let body_bytes = &raw[head_end + sep_len..];
+    let body = match declared {
+        Some(n) => {
+            // Cuerpo incompleto respecto a lo declarado: corte a
+            // mitad del cuerpo (o tras las cabeceras, con el 200
+            // ya leído). No es una respuesta vacía: es interrupción.
+            if body_bytes.len() < n {
+                return None;
+            }
+            String::from_utf8_lossy(&body_bytes[..n]).to_string()
+        }
+        None => String::from_utf8_lossy(body_bytes).to_string(),
     };
     Some(RemoteResponse {
         status,
         body,
-        transport_label: get("x-begira-transport"),
-        instance: get("x-begira-instance"),
+        transport_label,
+        instance,
     })
 }
 
@@ -1190,6 +1229,155 @@ mod tests {
         assert!(!p.contains("\"result\""), "{p}");
     }
 
+    /// BEG-082 (AC1): un corte antes de cerrar las cabeceras, justo
+    /// después de ellas (estado 200 sin cuerpo recibido) o a mitad
+    /// del cuerpo no es una respuesta válida aunque la línea de
+    /// estado se lea completa; una respuesta vacía legítima
+    /// (`Content-Length: 0` con cabeceras cerradas) sí lo es y se
+    /// distingue del corte.
+    #[test]
+    fn truncated_headers_or_body_are_not_valid_responses() {
+        let body = r#"{"events":[{"seq":5,"kind":"command_finished"}],"next_cursor":9,"head":9,"truncated":false,"closed":false}"#;
+        let full = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Begira-Transport: relayed\r\n\r\n{body}",
+            body.len()
+        );
+        let sep = full.find("\r\n\r\n").unwrap();
+        // Completa: válida, cuerpo entero y etiquetas conservadas.
+        let resp = parse_remote_response(full.as_bytes()).expect("respuesta completa válida");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, body);
+        assert_eq!(resp.transport_label.as_deref(), Some("relayed"));
+        // Corte antes de cerrar las cabeceras (falta el blanco final).
+        assert!(parse_remote_response(full[..sep + 2].as_bytes()).is_none());
+        // Corte tras las cabeceras: 200 declarado, cero bytes de cuerpo.
+        assert!(parse_remote_response(full[..sep + 4].as_bytes()).is_none());
+        // Corte a mitad del cuerpo.
+        assert!(parse_remote_response(full[..sep + 4 + 20].as_bytes()).is_none());
+        // Corte incluso a mitad de la línea de estado.
+        assert!(parse_remote_response(b"HTTP/1.1 20".as_slice()).is_none());
+        // Longitud declarada no numérica o duplicada en conflicto: inválida.
+        assert!(
+            parse_remote_response(b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n{}").is_none()
+        );
+        assert!(
+            parse_remote_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}"
+            )
+            .is_none()
+        );
+        // Chunked no es el enmarcado de este protocolo (aquí manda Content-Length).
+        assert!(
+            parse_remote_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            )
+            .is_none()
+        );
+        // Vacía legítima: cabeceras cerradas y Content-Length 0.
+        let empty = parse_remote_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .expect("vacía legítima");
+        assert_eq!(empty.status, 200);
+        assert_eq!(empty.body, "");
+        // Sin longitud declarada manda el cierre (dobles de BEG-050).
+        let eof = parse_remote_response(
+            b"HTTP/1.1 200 OK\r\nX-Begira-Transport: relayed\r\n\r\n{\"state\":\"running\"}",
+        )
+        .expect("sin longitud: el cierre enmarca");
+        assert_eq!(eof.body, "{\"state\":\"running\"}");
+        // Declarada y recibida de más: manda la longitud declarada.
+        let extra = parse_remote_response(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}EXTRA", body.len())
+                .as_bytes(),
+        )
+        .expect("sobran bytes tras el cuerpo declarado");
+        assert_eq!(extra.body, body);
+    }
+
+    /// BEG-082 (AC1–AC3): doble directo loopback con cortes en los
+    /// tres puntos (antes de cerrar cabeceras, tras ellas con 200 y
+    /// a mitad del cuerpo). Los tres son interrupción: conservan el
+    /// cursor conocido (4) sin declarar continuidad ni resultado.
+    /// La reconexión completa entrega lo pendiente desde ese cursor
+    /// y una vacía legítima (`Content-Length: 0`) se acepta como tal.
+    #[test]
+    fn direct_double_cuts_keep_cursor_and_reconnect_delivers_pending() {
+        use std::net::TcpListener;
+        let body = r#"{"events":[{"seq":5,"kind":"command_finished"}],"next_cursor":9,"head":9,"truncated":false,"closed":false}"#;
+        let full = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Begira-Transport: direct\r\nX-Begira-Instance: inst-doble\r\n\r\n{body}",
+            body.len()
+        );
+        let sep = full.find("\r\n\r\n").unwrap();
+        let mut scripted: Vec<Vec<u8>> = vec![
+            full[..sep + 2].as_bytes().to_vec(),
+            full[..sep + 4].as_bytes().to_vec(),
+            full[..sep + 4 + 20].as_bytes().to_vec(),
+            full.as_bytes().to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nX-Begira-Transport: direct\r\n\r\n".to_vec(),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for resp in scripted.drain(..) {
+                let (mut stream, _) = listener.accept().unwrap();
+                // Lee la petición hasta el blanco final antes de responder.
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 256];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            seen.extend_from_slice(&chunk[..n]);
+                            if seen.windows(4).any(|w| w == b"\r\n\r\n") || seen.len() > 8192 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        });
+        let endpoint = Endpoint::Url {
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        // Los tres cortes: interrupción con el cursor 4 intacto.
+        for cut in ["antes de cabeceras", "tras cabeceras (200)", "mitad del cuerpo"] {
+            let result = query(&endpoint, "ana", &"0".repeat(32), "/events?since=4");
+            let err = result.expect_err("un corte debe ser interrupción, no resultado vacío");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted,
+                "{cut}: {err:?}"
+            );
+            let p = connection_lost_presentation(Transport::Direct, "ana", Some(4));
+            assert!(p.contains("\"error\":\"connection_lost\""), "{cut}: {p}");
+            assert!(p.contains("\"resume\":\"cursor\""), "{cut}: {p}");
+            assert!(p.contains("\"cursor\":4"), "{cut}: {p}");
+            assert!(!p.contains("\"result\""), "{cut}: {p}");
+            assert!(!p.contains("gap"), "{cut}: {p}");
+        }
+        // Reconexión completa desde el cursor conservado: entrega lo pendiente.
+        let resp = query(&endpoint, "ana", &"0".repeat(32), "/events?since=4")
+            .expect("la reconexión completa entrega lo pendiente");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, body);
+        let p = presentation(Transport::Direct, "ana", &resp);
+        assert!(p.contains("\"cursor\":9"), "{p}");
+        assert!(p.contains("\"resume\":\"cursor\""), "{p}");
+        assert!(p.contains("\"gap\":false"), "{p}");
+        assert!(p.contains("\"instance\":\"inst-doble\""), "{p}");
+        // Vacía legítima: aceptada como 200 sin cuerpo, no como corte.
+        let empty = query(&endpoint, "ana", &"0".repeat(32), "/status")
+            .expect("Content-Length: 0 completo es respuesta vacía legítima");
+        assert_eq!(empty.status, 200);
+        assert_eq!(empty.body, "");
+        server.join().unwrap();
+    }
+
     /// Doble de transporte retransmitido: un falso `ssh` en una
     /// carpeta al principio del PATH con salidas controladas por
     /// entorno. Sin respuesta (salga bien o con error) o con salida
@@ -1209,6 +1397,10 @@ mod tests {
             garbage) printf 'sin cabecera http'; exit 0 ;;\n\
             valid403) printf 'HTTP/1.1 403 Forbidden\\r\\nX-Begira-Transport: relayed\\r\\n\\r\\n{\"error\":\"invite_revoked\",\"access\":\"read_only\"}'; exit 1 ;;\n\
             valid200) printf 'HTTP/1.1 200 OK\\r\\nX-Begira-Transport: relayed\\r\\nX-Begira-Instance: inst-doble\\r\\n\\r\\n{\"state\":\"running\"}'; exit 0 ;;\n\
+            cut_before_headers) printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 80\\r\\nX-Begira-Transport: relayed\\r\\n'; exit 0 ;;\n\
+            cut_after_headers) printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 80\\r\\nX-Begira-Transport: relayed\\r\\n\\r\\n'; exit 0 ;;\n\
+            cut_mid_body) printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 80\\r\\nX-Begira-Transport: relayed\\r\\n\\r\\n{\"events\":[{\"seq\":5}],\"next_cursor\":9}'; exit 0 ;;\n\
+            complete_events) body='{\"events\":[{\"seq\":5,\"kind\":\"command_finished\"}],\"next_cursor\":9,\"head\":9,\"truncated\":false,\"closed\":false}'; printf 'HTTP/1.1 200 OK\\r\\nContent-Length: %s\\r\\nX-Begira-Transport: relayed\\r\\nX-Begira-Instance: inst-doble\\r\\n\\r\\n%s' \"${#body}\" \"$body\"; exit 0 ;;\n\
             esac\n";
         let ssh_path = dir.join("ssh");
         std::fs::write(&ssh_path, script).unwrap();
@@ -1224,7 +1416,17 @@ mod tests {
             options: Vec::new(),
         };
         let mut outcomes = Vec::new();
-        for mode in ["empty0", "empty255", "garbage", "valid403", "valid200"] {
+        for mode in [
+            "empty0",
+            "empty255",
+            "garbage",
+            "valid403",
+            "valid200",
+            "cut_before_headers",
+            "cut_after_headers",
+            "cut_mid_body",
+            "complete_events",
+        ] {
             std::env::set_var("FAKE_BEGIRA_SSH_MODE", mode);
             let r = query(&endpoint, "ana", &"0".repeat(32), "/status");
             outcomes.push((mode, r));
@@ -1233,7 +1435,16 @@ mod tests {
         std::env::remove_var("FAKE_BEGIRA_SSH_MODE");
         let _ = std::fs::remove_dir_all(&dir);
         let by_mode: std::collections::HashMap<_, _> = outcomes.into_iter().collect();
-        for mode in ["empty0", "empty255", "garbage"] {
+        for mode in [
+            "empty0",
+            "empty255",
+            "garbage",
+            // BEG-082: cortes con estado 200 en los tres puntos no
+            // son respuestas vacías válidas: son interrupción.
+            "cut_before_headers",
+            "cut_after_headers",
+            "cut_mid_body",
+        ] {
             let err = by_mode[mode]
                 .as_ref()
                 .expect_err("sin respuesta válida debe ser interrupción");
@@ -1253,6 +1464,20 @@ mod tests {
         let resp = by_mode["valid200"].as_ref().unwrap();
         assert_eq!(resp.status, 200);
         assert!(resp.body.contains("running"), "{}", resp.body);
+        // BEG-082 (AC2/AC3): tras los cortes, la reconexión completa
+        // por SSH entrega lo pendiente; su cuerpo y cursor coinciden
+        // con la ruta directa completa (mismo literal en ambos dobles).
+        let resp = by_mode["complete_events"].as_ref().unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.body,
+            r#"{"events":[{"seq":5,"kind":"command_finished"}],"next_cursor":9,"head":9,"truncated":false,"closed":false}"#
+        );
+        let p = presentation(Transport::Relayed, "ana", resp);
+        assert!(p.contains("\"cursor\":9"), "{p}");
+        assert!(p.contains("\"resume\":\"cursor\""), "{p}");
+        assert!(p.contains("\"gap\":false"), "{p}");
+        assert!(p.contains("\"connection\":\"retransmitida\""), "{p}");
     }
 
     #[test]
