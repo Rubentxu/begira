@@ -47,11 +47,45 @@
 //! (`abstained`) y las demas preguntas del lote siguen. Sin
 //! disco y sin dependencias nuevas; memoria acotada por
 //! `MAX_QUESTIONS_PER_BATCH` y `MAX_OPTIONS`.
+//!
+//! Presupuesto de tiempo (BEG-140): [`evaluate`] sigue
+//! siendo el camino inmediato y determinista —llama a
+//! `decide` en el hilo llamante y contrasta con el reloj
+//! logico `now_ms` que recibe—; no cambia de firma ni de
+//! semantica. La ejecucion cancelable con presupuesto real
+//! es [`evaluate_bounded`]: el proveedor corre en un hilo
+//! lanzado por llamada y entrega el sobre por un canal
+//! acotado de capacidad 1 (`sync_channel(1)`); el
+//! consumidor espera como maximo el presupuesto dado
+//! (`recv_timeout`). Si el proveedor lo excede, el
+//! consumidor no se bloquea: devuelve un timeout declarado
+//! (`timeout_batches = 1`, sin candidatos y coste 0 —sin
+//! sobre recibido el coste es desconocido y se declara
+//! asi—). Limite honesto de `std`: un hilo no se puede
+//! matar; tras el timeout el trabajador queda desacoplado,
+//! su resultado se descarta al fallar el envio contra el
+//! receptor retirado y el hilo termina cuando `decide`
+//! retorna. La vigencia en la via acotada se contrasta
+//! contra el reloj real al recibir: el tiempo real
+//! transcurrido (`Instant`) se proyecta sobre la linea del
+//! lote (`issued_at_ms + elapsed`) y ese instante de
+//! recepcion gobierna la caducidad y el `at_ms` del
+//! candidato; identidad, revision y plazo logico se
+//! contrastan igual que en [`evaluate`]. Un proveedor que
+//! entra en panico en el trabajador hace fallar el canal:
+//! `evaluate_bounded` devuelve `proveedor_sin_respuesta`;
+//! si el hilo no puede lanzarse, `hilo_no_disponible`.
+//! Presupuesto cero significa timeout inmediato salvo
+//! entrega ya encolada. Por llamada hay como maximo una
+//! inferencia en curso y el lote clonado al trabajador
+//! esta acotado por `MAX_QUESTIONS_PER_BATCH`.
 
 #![allow(dead_code)]
 
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use crate::evidence::json_string;
 use crate::ontology::{basis_registration, BasisKind, BasisRef, Classified, ObservationLevel};
@@ -63,6 +97,10 @@ pub const MAX_QUESTIONS_PER_BATCH: usize = 64;
 pub const MAX_OPTIONS: usize = 16;
 /// Longitud maxima de identificadores y referencias.
 pub const MAX_ID_LEN: usize = 64;
+/// Presupuesto por defecto sugerido para
+/// [`evaluate_bounded`] cuando el llamante no tiene un
+/// plazo real mas fino que declarar.
+pub const DEFAULT_INFERENCE_BUDGET_MS: u64 = 5_000;
 
 /// Nombre propio del sobre de candidatos. Sin literal de
 /// tarea en el payload (contrato BEG-113).
@@ -612,6 +650,12 @@ pub struct EvaluationReport {
 /// invalida el lote ni a las demas preguntas. Fronteras
 /// inclusivas: responder exactamente en el plazo aplica y
 /// aplicar exactamente en la caducidad aplica.
+///
+/// Esta es la via inmediata y determinista: `decide` corre
+/// en el hilo llamante y el reloj es el logico `now_ms`
+/// recibido. Para inferencias que pueden tardar en tiempo
+/// real sin bloquear al consumidor, la via con presupuesto
+/// es [`evaluate_bounded`].
 pub fn evaluate<P: DecisionProvider + ?Sized>(
     provider: &P,
     batch: &DecisionBatch,
@@ -622,48 +666,167 @@ pub fn evaluate<P: DecisionProvider + ?Sized>(
         return Err("reloj_no_monotono");
     }
     let outcome = provider.decide(batch);
+    Ok(apply_outcome(
+        provider.provider_id(),
+        provider.provider_version(),
+        batch,
+        outcome,
+        now_ms,
+    ))
+}
+
+/// Ejecuta la inferencia de forma cancelable con
+/// presupuesto de tiempo real (BEG-140): el proveedor (en
+/// un [`Arc`], por llamada) corre en un hilo trabajador
+/// que entrega el sobre por un canal acotado de capacidad
+/// 1, y el consumidor espera como maximo `budget`. Un
+/// proveedor que lo excede no bloquea al consumidor: el
+/// resultado es un timeout declarado (`timeout_batches =
+/// 1`, sin candidatos, coste 0 por desconocido). El hilo
+/// trabajador no se puede matar en `std`: queda
+/// desacoplado, su envio falla contra el receptor retirado
+/// y termina cuando `decide` retorna. Al recibir a tiempo,
+/// la vigencia se valida contra el reloj real de
+/// recepcion —`issued_at_ms + elapsed` medido con
+/// [`Instant`]— y ese instante gobierna caducidad y
+/// `at_ms`; las demas validaciones son las de
+/// [`evaluate`] compartidas en `apply_outcome`. Errores
+/// declarados: lote invalido (las de `DecisionBatch::
+/// validate`), `hilo_no_disponible` si el trabajador no
+/// puede lanzarse y `proveedor_sin_respuesta` si el canal
+/// se cierra sin sobre (panico del proveedor en el hilo).
+pub fn evaluate_bounded<P>(
+    provider: Arc<P>,
+    batch: &DecisionBatch,
+    budget: Duration,
+) -> Result<EvaluationReport, &'static str>
+where
+    P: DecisionProvider + Send + Sync + 'static,
+{
+    batch.validate()?;
+    let started = Instant::now();
+    let (sender, receiver) = mpsc::sync_channel::<BatchOutcome>(1);
+    let worker_provider = Arc::clone(&provider);
+    let worker_batch = batch.clone();
+    let spawned = std::thread::Builder::new()
+        .name("begira-decision".to_string())
+        .spawn(move || {
+            let outcome = worker_provider.decide(&worker_batch);
+            // Si el consumidor ya agoto el presupuesto, el
+            // receptor se retiro: el sobre se descarta aqui
+            // y el trabajador termina sin bloquear a nadie.
+            let _ = sender.send(outcome);
+        });
+    if spawned.is_err() {
+        return Err("hilo_no_disponible");
+    }
+    let outcome = match receiver.recv_timeout(budget) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let mut counters = DecisionCounters {
+                batches: 1,
+                questions_asked: batch.questions.len() as u64,
+                ..DecisionCounters::default()
+            };
+            counters.timeout_batches += 1;
+            return Ok(EvaluationReport {
+                candidates: Vec::new(),
+                counters,
+            });
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err("proveedor_sin_respuesta");
+        }
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let receipt_ms = batch.issued_at_ms.saturating_add(elapsed_ms);
+    Ok(apply_outcome(
+        provider.provider_id(),
+        provider.provider_version(),
+        batch,
+        outcome,
+        receipt_ms,
+    ))
+}
+
+/// Nucleo comun de validacion y aplicacion de un sobre ya
+/// recibido: identidad, revision, plazo, vigencia frente
+/// al instante de aplicacion dado y reglas por respuesta,
+/// en ese orden declarado. Lo comparten la via inmediata
+/// ([`evaluate`], reloj logico del llamante) y la acotada
+/// ([`evaluate_bounded`], reloj real de recepcion).
+fn apply_outcome(
+    expected_provider_id: &str,
+    expected_provider_version: u32,
+    batch: &DecisionBatch,
+    outcome: BatchOutcome,
+    now_ms: u64,
+) -> EvaluationReport {
     let mut counters = DecisionCounters {
         batches: 1,
         questions_asked: batch.questions.len() as u64,
         ..DecisionCounters::default()
     };
-    if outcome.provider_id != provider.provider_id()
-        || outcome.provider_version != provider.provider_version()
+    if outcome.provider_id != expected_provider_id
+        || outcome.provider_version != expected_provider_version
     {
         counters.mismatch_batches += 1;
-        return Ok(EvaluationReport {
+        return EvaluationReport {
             candidates: Vec::new(),
             counters,
-        });
+        };
     }
     counters.cost_units = outcome.cost_units;
     if outcome.computed_revision != batch.expected_revision {
         counters.stale_batches += 1;
-        return Ok(EvaluationReport {
+        return EvaluationReport {
             candidates: Vec::new(),
             counters,
-        });
+        };
     }
     if outcome.answered_at_ms > batch.deadline_ms {
         counters.timeout_batches += 1;
-        return Ok(EvaluationReport {
+        return EvaluationReport {
             candidates: Vec::new(),
             counters,
-        });
+        };
     }
     if now_ms > outcome.expires_at_ms {
         counters.expired_batches += 1;
-        return Ok(EvaluationReport {
+        return EvaluationReport {
             candidates: Vec::new(),
             counters,
-        });
+        };
     }
     let basis = provider_basis(&outcome.provider_id, outcome.provider_version);
     let basis_ok = basis_registration(BasisKind::Rule, basis.id()).is_some();
+    // Localizacion de la pregunta de cada respuesta,
+    // medida (BEG-140 AC3; cifras en BEG-140-VERIFICACION):
+    // con respuestas <= preguntas la busqueda lineal
+    // gana o empata al indice en todo el rango del
+    // contrato (<= MAX_QUESTIONS_PER_BATCH), porque el
+    // coste de construir el indice domina en lotes
+    // pequenos. El numero de respuestas no lo acota el
+    // sobre y lo controla el proveedor: solo cuando hay
+    // mas respuestas que preguntas se construye el indice
+    // por identificador, regimen donde la medicion si
+    // muestra ganancia (~4x en el barrido). Su coste de
+    // construccion esta acotado por el lote.
+    let use_index = outcome.answers.len() > batch.questions.len();
+    let index: HashMap<&str, &DecisionQuestion> = if use_index {
+        batch.questions.iter().map(|q| (q.id.as_str(), q)).collect()
+    } else {
+        HashMap::new()
+    };
     let mut candidates: Vec<DecisionCandidate> = Vec::new();
     let mut seen_answers: HashSet<&str> = HashSet::new();
     for answer in &outcome.answers {
-        let Some(question) = batch.questions.iter().find(|q| q.id == answer.question_id) else {
+        let found = if use_index {
+            index.get(answer.question_id.as_str()).copied()
+        } else {
+            batch.questions.iter().find(|q| q.id == answer.question_id)
+        };
+        let Some(question) = found else {
             counters.discarded_unknown_question += 1;
             continue;
         };
@@ -703,10 +866,10 @@ pub fn evaluate<P: DecisionProvider + ?Sized>(
             }
         }
     }
-    Ok(EvaluationReport {
+    EvaluationReport {
         candidates,
         counters,
-    })
+    }
 }
 
 /// Respuesta programada del proveedor simulado para una
@@ -757,8 +920,12 @@ pub struct SimulatedProvider {
     computed_revision: Option<u64>,
     ttl_ms: u64,
     script: BTreeMap<String, ScriptedAnswer>,
-    calls: Cell<usize>,
-    questions_seen: Cell<usize>,
+    // Atomicos (no `Cell`): la via acotada (BEG-140) mueve
+    // el proveedor en un `Arc` a un hilo trabajador, lo que
+    // exige `Send + Sync`; los contadores lo siguen siendo
+    // sin cambiar la API (`calls()`/`questions_seen()`).
+    calls: AtomicUsize,
+    questions_seen: AtomicUsize,
 }
 
 impl SimulatedProvider {
@@ -770,8 +937,8 @@ impl SimulatedProvider {
             computed_revision: None,
             ttl_ms: 60_000,
             script: BTreeMap::new(),
-            calls: Cell::new(0),
-            questions_seen: Cell::new(0),
+            calls: AtomicUsize::new(0),
+            questions_seen: AtomicUsize::new(0),
         }
     }
 
@@ -799,11 +966,11 @@ impl SimulatedProvider {
     }
 
     pub fn calls(&self) -> usize {
-        self.calls.get()
+        self.calls.load(Ordering::Relaxed)
     }
 
     pub fn questions_seen(&self) -> usize {
-        self.questions_seen.get()
+        self.questions_seen.load(Ordering::Relaxed)
     }
 }
 
@@ -817,9 +984,9 @@ impl DecisionProvider for SimulatedProvider {
     }
 
     fn decide(&self, batch: &DecisionBatch) -> BatchOutcome {
-        self.calls.set(self.calls.get() + 1);
+        self.calls.fetch_add(1, Ordering::Relaxed);
         self.questions_seen
-            .set(self.questions_seen.get() + batch.questions.len());
+            .fetch_add(batch.questions.len(), Ordering::Relaxed);
         let mut answers: Vec<QuestionAnswer> = Vec::with_capacity(batch.questions.len());
         let mut cost_units: u64 = 0;
         for question in &batch.questions {
@@ -966,6 +1133,8 @@ impl DecisionProvider for LocalDeterministicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     const RULE: &str = "reflex.operation_timeout";
 
@@ -1518,5 +1687,338 @@ mod tests {
             "{}",
             boolean.to_json()
         );
+    }
+
+    /// Proveedor de prueba que tarda en tiempo real de
+    /// verdad (duerme en `decide`), para ejercitar el
+    /// presupuesto real de [`evaluate_bounded`] (BEG-140):
+    /// su latencia declarada en el sobre es cero, asi que
+    /// solo el reloj real de recepcion puede descartarlo
+    /// por caducidad, y solo el presupuesto acota su
+    /// espera. Responde `Bool` a cualquier pregunta.
+    struct SlowProvider {
+        delay: Duration,
+        ttl_ms: u64,
+        computed_revision: Option<u64>,
+    }
+
+    impl DecisionProvider for SlowProvider {
+        fn provider_id(&self) -> &str {
+            "simulated"
+        }
+
+        fn provider_version(&self) -> u32 {
+            1
+        }
+
+        fn decide(&self, batch: &DecisionBatch) -> BatchOutcome {
+            std::thread::sleep(self.delay);
+            BatchOutcome {
+                provider_id: self.provider_id().to_string(),
+                provider_version: 1,
+                computed_revision: self.computed_revision.unwrap_or(batch.expected_revision),
+                answered_at_ms: batch.issued_at_ms,
+                expires_at_ms: batch.issued_at_ms.saturating_add(self.ttl_ms),
+                cost_units: 4,
+                answers: batch
+                    .questions
+                    .iter()
+                    .map(|q| QuestionAnswer {
+                        question_id: q.id.clone(),
+                        outcome: QuestionOutcome::Answered {
+                            value: AnswerValue::Bool { p_true: pm(500) },
+                            calibration: Calibration::Unknown,
+                        },
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    struct PanicProvider;
+
+    impl DecisionProvider for PanicProvider {
+        fn provider_id(&self) -> &str {
+            "simulated"
+        }
+
+        fn provider_version(&self) -> u32 {
+            1
+        }
+
+        fn decide(&self, _batch: &DecisionBatch) -> BatchOutcome {
+            panic!("proveedor de prueba en panico");
+        }
+    }
+
+    #[test]
+    fn presupuesto_acotado_no_bloquea_al_consumidor() {
+        // El proveedor duerme 3 s reales; el presupuesto es
+        // de 150 ms: el consumidor vuelve con timeout
+        // declarado mucho antes de que `decide` retorne.
+        let slow = Arc::new(SlowProvider {
+            delay: Duration::from_millis(3_000),
+            ttl_ms: 60_000,
+            computed_revision: None,
+        });
+        let only_bool = batch(vec![question("q-bool", QuestionKind::Bool, true)]);
+        let started = Instant::now();
+        let report = evaluate_bounded(slow, &only_bool, Duration::from_millis(150)).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "el consumidor espero {elapsed:?} con presupuesto de 150 ms"
+        );
+        assert!(report.candidates.is_empty(), "{report:?}");
+        assert_eq!(report.counters.timeout_batches, 1);
+        assert_eq!(report.counters.batches, 1);
+        assert_eq!(report.counters.questions_asked, 1);
+        assert_eq!(
+            report.counters.cost_units, 0,
+            "sin sobre recibido el coste es desconocido y se declara 0"
+        );
+    }
+
+    #[test]
+    fn acotado_rapido_aplica_y_revision_obsoleta_descarta() {
+        let provider = Arc::new(simulated());
+        let report = evaluate_bounded(
+            Arc::clone(&provider),
+            &mixed_batch(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(report.candidates.len(), 3, "{report:?}");
+        assert_eq!(provider.calls(), 1, "una inferencia en el trabajador");
+        for candidate in &report.candidates {
+            assert!(
+                candidate.at_ms >= 1_000,
+                "at_ms es la recepcion real: {candidate:?}"
+            );
+            assert_eq!(candidate.validate(), Ok(()), "{candidate:?}");
+        }
+
+        let stale = Arc::new(
+            SimulatedProvider::new("simulated", 1)
+                .with_computed_revision(6)
+                .script(
+                    "q-bool",
+                    answered(
+                        AnswerValue::Bool { p_true: pm(500) },
+                        Calibration::Unknown,
+                        4,
+                    ),
+                ),
+        );
+        let only_bool = batch(vec![question("q-bool", QuestionKind::Bool, true)]);
+        let report = evaluate_bounded(stale, &only_bool, Duration::from_secs(5)).unwrap();
+        assert!(report.candidates.is_empty(), "{report:?}");
+        assert_eq!(report.counters.stale_batches, 1);
+    }
+
+    #[test]
+    fn acotado_caducidad_contra_reloj_real_al_recibir() {
+        // TTL logico de 100 ms desde la emision (1000): el
+        // sobre llega en tiempo real unos 300 ms despues,
+        // asi que al recibir ya caduco, aunque su latencia
+        // declarada en el sobre sea cero.
+        let slow = Arc::new(SlowProvider {
+            delay: Duration::from_millis(300),
+            ttl_ms: 100,
+            computed_revision: None,
+        });
+        let only_bool = batch(vec![question("q-bool", QuestionKind::Bool, true)]);
+        let report = evaluate_bounded(slow, &only_bool, Duration::from_secs(5)).unwrap();
+        assert!(report.candidates.is_empty(), "{report:?}");
+        assert_eq!(report.counters.expired_batches, 1);
+        assert_eq!(
+            report.counters.cost_units, 4,
+            "el sobre era del proveedor: el coste se declara"
+        );
+    }
+
+    #[test]
+    fn acotado_panico_del_proveedor_es_error_declarado() {
+        let only_bool = batch(vec![question("q-bool", QuestionKind::Bool, true)]);
+        let started = Instant::now();
+        let result = evaluate_bounded(Arc::new(PanicProvider), &only_bool, Duration::from_secs(5));
+        assert_eq!(result.unwrap_err(), "proveedor_sin_respuesta");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn acotado_lote_invalido_no_lanza_al_proveedor() {
+        let provider = Arc::new(simulated());
+        let result = evaluate_bounded(
+            Arc::clone(&provider),
+            &batch(vec![]),
+            Duration::from_secs(5),
+        );
+        assert_eq!(result.unwrap_err(), "batch_vacio");
+        assert_eq!(provider.calls(), 0, "ningun hilo llamo a `decide`");
+    }
+
+    /// Proveedor que devuelve muchas mas respuestas que
+    /// preguntas (repetidas y desconocidas incluidas): el
+    /// regimen donde `apply_outcome` construye el indice
+    /// por identificador (BEG-140 AC3).
+    struct ManyAnswersProvider;
+
+    impl DecisionProvider for ManyAnswersProvider {
+        fn provider_id(&self) -> &str {
+            "simulated"
+        }
+
+        fn provider_version(&self) -> u32 {
+            1
+        }
+
+        fn decide(&self, batch: &DecisionBatch) -> BatchOutcome {
+            let mut answers: Vec<QuestionAnswer> = Vec::with_capacity(5_000);
+            for i in 0..5_000 {
+                let question_id = if i % 10 == 9 {
+                    "q-desconocida".to_string()
+                } else {
+                    batch.questions[0].id.clone()
+                };
+                answers.push(QuestionAnswer {
+                    question_id,
+                    outcome: QuestionOutcome::Answered {
+                        value: AnswerValue::Bool { p_true: pm(500) },
+                        calibration: Calibration::Unknown,
+                    },
+                });
+            }
+            BatchOutcome {
+                provider_id: self.provider_id().to_string(),
+                provider_version: 1,
+                computed_revision: batch.expected_revision,
+                answered_at_ms: batch.issued_at_ms,
+                expires_at_ms: batch.issued_at_ms + 60_000,
+                cost_units: 1,
+                answers,
+            }
+        }
+    }
+
+    #[test]
+    fn indice_por_identificador_con_respuestas_en_exceso() {
+        let only_bool = batch(vec![question("q-bool", QuestionKind::Bool, true)]);
+        let report = evaluate(&ManyAnswersProvider, &only_bool, 2_000).unwrap();
+        assert_eq!(report.candidates.len(), 1, "{report:?}");
+        assert_eq!(report.counters.answers_applied, 1);
+        // 500 desconocidas (cada decima) y 4499 duplicadas
+        // de la unica pregunta: contadas, nunca aplicadas.
+        assert_eq!(report.counters.discarded_unknown_question, 500);
+        assert_eq!(report.counters.discarded_invalid, 4_499);
+    }
+
+    #[test]
+    fn coste_localizacion_medido_lotes_crecientes() {
+        use std::collections::HashMap;
+        // BEG-140 AC3: medir antes de introducir indice.
+        // Se comparan las dos estrategias de localizacion
+        // de la pregunta de cada respuesta —busqueda
+        // lineal `iter().find` frente a indice `HashMap`
+        // por identificador construido por lote— con
+        // lotes crecientes hasta el maximo del contrato y,
+        // aparte, con respuestas crecientes del proveedor
+        // (su numero no lo acota el sobre). Los tiempos se
+        // imprimen para el informe de verificacion; las
+        // aserciones solo exigen acuerdo entre estrategias
+        // y cotas amplias, nunca tiempos exactos.
+        for &n in &[1usize, 8, 16, 32, 64] {
+            let questions: Vec<DecisionQuestion> = (0..n)
+                .map(|i| question(&format!("q-{i:03}"), QuestionKind::Bool, true))
+                .collect();
+            // Peor orden para la busqueda lineal: inverso.
+            let ids: Vec<String> = questions.iter().map(|q| q.id.clone()).rev().collect();
+            let reps = 2_000u32;
+            let started = Instant::now();
+            let mut hits_lineal = 0usize;
+            for _ in 0..reps {
+                for id in &ids {
+                    if questions.iter().find(|q| &q.id == id).is_some() {
+                        hits_lineal += 1;
+                    }
+                }
+            }
+            let lineal = started.elapsed();
+            let started = Instant::now();
+            let mut hits_indice = 0usize;
+            for _ in 0..reps {
+                let index: HashMap<&str, &DecisionQuestion> =
+                    questions.iter().map(|q| (q.id.as_str(), q)).collect();
+                for id in &ids {
+                    if index.get(id.as_str()).is_some() {
+                        hits_indice += 1;
+                    }
+                }
+            }
+            let indice = started.elapsed();
+            eprintln!(
+                "[beg-140] preguntas={n} reps={reps} lineal={lineal:?} \
+                 indice={indice:?} hits={hits_lineal}/{hits_indice}"
+            );
+            assert_eq!(hits_lineal, hits_indice);
+            assert_eq!(hits_lineal as u64, u64::from(reps) * n as u64);
+        }
+        // Respuestas crecientes con el lote en el maximo
+        // (64): el indice se construye una sola vez por
+        // lote, igual que en `apply_outcome` si se adopta.
+        let questions: Vec<DecisionQuestion> = (0..64)
+            .map(|i| question(&format!("q-{i:03}"), QuestionKind::Bool, true))
+            .collect();
+        let index: HashMap<&str, &DecisionQuestion> =
+            questions.iter().map(|q| (q.id.as_str(), q)).collect();
+        for &answers in &[64usize, 640, 6_400, 64_000] {
+            // Cada respuesta busca la ultima pregunta: el
+            // peor caso de la busqueda lineal.
+            let last = &questions[63].id;
+            let started = Instant::now();
+            let mut hits_lineal = 0usize;
+            for _ in 0..answers {
+                if questions.iter().find(|q| &q.id == last).is_some() {
+                    hits_lineal += 1;
+                }
+            }
+            let lineal = started.elapsed();
+            let started = Instant::now();
+            let mut hits_indice = 0usize;
+            for _ in 0..answers {
+                if index.get(last.as_str()).is_some() {
+                    hits_indice += 1;
+                }
+            }
+            let indice = started.elapsed();
+            eprintln!(
+                "[beg-140] respuestas={answers} preguntas=64 lineal={lineal:?} \
+                 indice={indice:?} hits={hits_lineal}/{hits_indice}"
+            );
+            assert_eq!(hits_lineal, hits_indice);
+            assert_eq!(hits_lineal, answers);
+        }
+        // Coste de extremo a extremo por la via inmediata
+        // con el lote maximo del contrato.
+        let mut provider = SimulatedProvider::new("simulated", 1);
+        let mut max_questions: Vec<DecisionQuestion> = Vec::new();
+        for i in 0..64 {
+            let id = format!("q-{i:03}");
+            provider = provider.script(
+                &id,
+                answered(
+                    AnswerValue::Bool { p_true: pm(500) },
+                    Calibration::Unknown,
+                    1,
+                ),
+            );
+            max_questions.push(question(&id, QuestionKind::Bool, true));
+        }
+        let started = Instant::now();
+        let report = evaluate(&provider, &batch(max_questions), 2_000).unwrap();
+        let extremo_a_extremo = started.elapsed();
+        eprintln!("[beg-140] evaluate 64 preguntas: {extremo_a_extremo:?}");
+        assert_eq!(report.candidates.len(), 64);
+        assert!(extremo_a_extremo < Duration::from_secs(5));
     }
 }
