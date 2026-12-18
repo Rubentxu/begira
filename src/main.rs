@@ -369,10 +369,12 @@ fn print_help() {
          \x20                                 elección explícita no se guarda nada. `pantalla` es\n\
          \x20                                 texto libre y solo entra si se elige. Si el contenido\n\
          \x20                                 cambió desde la preview, el guardado se rechaza (409).\n\
-         begira finding --socket RUTA list | show --id ID [--format json|md] | delete --id ID\n\
+         begira finding --socket RUTA list | show --id ID [--format json|md|procedencia] | delete --id ID\n\
          \x20                                 CONSULTA (observador): lista (resúmenes) y\n\
          \x20                                 exporta el informe local (JSON o Markdown,\n\
-         \x20                                 sin publicar nada). CONTROL local (propietario):\n\
+         \x20                                 sin publicar nada); format=procedencia emite\n\
+         \x20                                 por separado el veredicto de procedencia\n\
+         \x20                                 del artefacto (BEG-108), sin tocarlo. CONTROL local (propietario):\n\
          \x20                                 delete borra sin tocar a los demás. Sobrevive\n\
          \x20                                 al reinicio del supervisor.\n\
          begira finding draft --id ID [--id ID...] [--cause-key CLAVE] [--code-ref RUTA@REV] [--revision REV] [--format json|md]\n\
@@ -2869,10 +2871,38 @@ fn cmd_finding_proposal(args: &[String], verb: &str) -> i32 {
         let mut inputs: Vec<proposal::ProposalInput> = Vec::new();
         for id in &ids {
             match store.get(id) {
-                Ok(finding) => inputs.push(proposal::ProposalInput {
-                    finding,
-                    cause: cause.clone(),
-                }),
+                Ok(finding) => {
+                    // BEG-108 (AC2): reproducir exige procedencia
+                    // íntegra en el artefacto tal cual está
+                    // escrito; la contradictoria o ausente en el
+                    // núcleo invalida el hecho y se declara aquí,
+                    // sin completar por deducción ni tocar el
+                    // fichero. La parcialidad declarable (p. ej.
+                    // versión del sujeto sin declarar) no bloquea
+                    // ni se inventa.
+                    match store.read_artefact(id) {
+                        Ok(text) => {
+                            let verdict =
+                                findings::validate_provenance_json(&text);
+                            if verdict.invalida() {
+                                eprintln!(
+                                    "begira finding draft: procedencia_invalida {} (motivos: {}) — el hecho no se reproduce; el artefacto queda intacto",
+                                    id,
+                                    verdict.motivos.join(",")
+                                );
+                                return 1;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("begira finding draft: {} ({})", e.as_str(), e.as_str());
+                            return 1;
+                        }
+                    }
+                    inputs.push(proposal::ProposalInput {
+                        finding,
+                        cause: cause.clone(),
+                    });
+                }
                 Err(e) => {
                     eprintln!("begira finding draft: {} ({})", e.as_str(), e.as_str());
                     return 1;

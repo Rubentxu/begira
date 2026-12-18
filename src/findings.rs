@@ -57,6 +57,20 @@
 //! para que la regresión repita el mismo gesto observado en
 //! lugar de re-derivarlo de una sola cadena. Los ficheros
 //! anteriores sin los tres ejes cargan derivándolos de `channel`.
+//!
+//! BEG-108: validación unificada de la procedencia completa
+//! (actor, canal, versión del sujeto e instante) en la
+//! exportación e importación de evidencias. El veredicto
+//! ([`ProvenanceVerdict`]) viaja **por separado** del artefacto:
+//! validar nunca reescribe el JSON original (AC3). Sin
+//! procedencia completa la exportación se declara parcial con
+//! motivo (p. ej. versión del sujeto no declarada: jamás se
+//! inventa); al importar o reproducir, una procedencia
+//! contradictoria o ausente en el núcleo (actor, canal,
+//! instante) invalida el hecho y se declara, sin completarla
+//! por deducción —en contraste con la carga legada de
+//! BEG-088, que deriva los ejes solo para mostrar el hallazgo
+//! guardado, nunca para dar por válido su artefacto—.
 
 #![allow(dead_code)]
 
@@ -870,6 +884,23 @@ impl SavedFinding {
         ));
         out.push_str(&format!("- Creado (ms unix): {}\n", self.created_at_ms));
         out.push_str(&format!("- Instancia: {}\n", self.instance));
+        // BEG-108 (AC1): la exportación declara su procedencia;
+        // sin versión del sujeto declarada se publica parcial
+        // con motivo, nunca inventada.
+        let verdict = validate_provenance(self);
+        if verdict.completa() {
+            out.push_str("- Procedencia de la exportación: completa\n");
+        } else if verdict.invalida() {
+            out.push_str(&format!(
+                "- Procedencia de la exportación: invalida (motivos: {})\n",
+                verdict.motivos.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Procedencia de la exportación: parcial (motivos: {})\n",
+                verdict.avisos.join(", ")
+            ));
+        }
         if self.mark_ids.is_empty() {
             out.push_str("- Marcas de evidencia al guardar: ninguna\n");
         } else {
@@ -1041,6 +1072,285 @@ impl SavedFinding {
             pantalla,
             pantalla_truncada,
         })
+    }
+}
+
+/// Veredicto de procedencia completa de una evidencia exportada
+/// (BEG-108): objeto **separado** del artefacto —validar jamás
+/// reescribe el JSON original (AC3)—.
+///
+/// - `veredicto() == "completa"`: actor, canal, versión del
+///   sujeto e instante presentes, válidos y coherentes (AC1).
+/// - `"parcial"`: falta un dato declarable que no se inventa
+///   (la versión del sujeto no declarada o la `begira_version`
+///   ausente); la exportación lo declara con motivo (AC1).
+/// - `"invalida"`: procedencia contradictoria o ausente en el
+///   núcleo (actor, canal o instante); al importar o
+///   reproducir el hecho queda invalidado y declarado, nunca
+///   completado por deducción (AC2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvenanceVerdict {
+    pub id: Option<String>,
+    /// Motivos invalidantes (vocabulario cerrado de códigos).
+    pub motivos: Vec<&'static str>,
+    /// Motivos de parcialidad (vocabulario cerrado de códigos).
+    pub avisos: Vec<&'static str>,
+}
+
+impl ProvenanceVerdict {
+    pub fn veredicto(&self) -> &'static str {
+        if !self.motivos.is_empty() {
+            "invalida"
+        } else if !self.avisos.is_empty() {
+            "parcial"
+        } else {
+            "completa"
+        }
+    }
+
+    pub fn completa(&self) -> bool {
+        self.motivos.is_empty() && self.avisos.is_empty()
+    }
+
+    pub fn invalida(&self) -> bool {
+        !self.motivos.is_empty()
+    }
+
+    /// JSON del veredicto, por separado del artefacto validado:
+    /// incluye siempre `"artefacto_intacto":true` porque esta
+    /// validación no escribe nada (AC3).
+    pub fn to_json(&self) -> String {
+        let id = match &self.id {
+            Some(v) => json_string(v),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"schema\":\"begira.procedencia/1\",\"id\":{},\"veredicto\":{},\"completa\":{},\"motivos\":{},\"avisos\":{},\"artefacto_intacto\":true}}",
+            id,
+            json_string(self.veredicto()),
+            self.completa(),
+            strings_json_ref(self.motivos.iter().copied()),
+            strings_json_ref(self.avisos.iter().copied()),
+        )
+    }
+}
+
+fn strings_json_ref<'a>(values: impl Iterator<Item = &'a str>) -> String {
+    let parts: Vec<String> = values.map(json_string).collect();
+    format!("[{}]", parts.join(","))
+}
+
+/// ¿Está `channel` en el vocabulario histórico del que
+/// [`ObservedGesture::from_channel_str`] deriva los ejes? Un
+/// canal fuera de este conjunto no aporta gesto alguno: se
+/// declara no reconocido, nunca derivado a `uncertain` en
+/// silencio a efectos de veredicto (BEG-108).
+fn channel_recognized(channel: &str) -> bool {
+    matches!(
+        channel,
+        "operator"
+            | "terminal"
+            | "agent"
+            | "uncertain"
+            | "teclado"
+            | "keyboard"
+            | "raton"
+            | "mouse"
+            | "agente"
+            | "lector"
+            | "reader"
+            | "screen_reader"
+            | "screen-reader"
+    )
+}
+
+/// Valida la procedencia de un hallazgo ya construido (lado de
+/// exportación): ejes tipados válidos por construcción, así que
+/// aquí mandan la coherencia canal↔ejes, el canal de los hechos,
+/// el instante y que la versión del sujeto esté declarada.
+pub fn validate_provenance(finding: &SavedFinding) -> ProvenanceVerdict {
+    let mut motivos: Vec<&'static str> = Vec::new();
+    let mut avisos: Vec<&'static str> = Vec::new();
+    if finding.build.trim().is_empty() {
+        motivos.push("build_ausente");
+    }
+    if !channel_recognized(&finding.channel) {
+        motivos.push("canal_no_reconocido");
+    } else if ObservedGesture::from_channel_str(&finding.channel) != finding.gesto_observado {
+        motivos.push("canal_no_coincide_con_actor_medio_gesto");
+    }
+    if finding.created_at_ms == 0 {
+        motivos.push("instante_ausente");
+    }
+    match &finding.app_version {
+        Some(v) if !v.trim().is_empty() => {}
+        _ => avisos.push("version_del_sujeto_no_declarada"),
+    }
+    if let Some(hechos) = &finding.hechos {
+        if hechos.channel != finding.channel {
+            motivos.push("hechos_canal_no_coincide");
+        }
+    }
+    ProvenanceVerdict {
+        id: Some(finding.id.clone()),
+        motivos,
+        avisos,
+    }
+}
+
+/// Valida la procedencia de un artefacto JSON tal cual está
+/// escrito (lado de importación/reproducción): lee los campos
+/// sin derivar nada —un eje ausente no se completa desde
+/// `channel`, a diferencia de la carga legada de
+/// [`SavedFinding::from_json`]— y nunca modifica el texto
+/// recibido (AC3). Un artefacto irreconocible produce el
+/// veredicto `invalida` con el motivo
+/// `artefacto_no_reconocido`, nunca un error silencioso.
+pub fn validate_provenance_json(text: &str) -> ProvenanceVerdict {
+    let mut motivos: Vec<&'static str> = Vec::new();
+    let mut avisos: Vec<&'static str> = Vec::new();
+    let unrecognized = |id: Option<String>| ProvenanceVerdict {
+        id,
+        motivos: vec!["artefacto_no_reconocido"],
+        avisos: Vec::new(),
+    };
+    let Ok(value) = parse_json(text) else {
+        return unrecognized(None);
+    };
+    let Some(obj) = value.as_object() else {
+        return unrecognized(None);
+    };
+    if jstr(obj, "schema").as_deref() != Some(SCHEMA) {
+        return unrecognized(jstr(obj, "id"));
+    }
+    let id = jstr(obj, "id");
+    match &id {
+        Some(v) if valid_finding_id(v) => {}
+        Some(_) => motivos.push("identidad_no_reconocida"),
+        None => motivos.push("identidad_ausente"),
+    }
+    let build = jstr(obj, "build");
+    match &build {
+        Some(v) if !v.trim().is_empty() => {}
+        _ => motivos.push("build_ausente"),
+    }
+    match jget(obj, "begira_version") {
+        None | Some(Json::Null) => avisos.push("begira_version_ausente"),
+        Some(Json::Str(v)) => {
+            if let Some(b) = &build {
+                if v != b {
+                    motivos.push("begira_version_no_coincide");
+                }
+            }
+        }
+        Some(_) => motivos.push("begira_version_no_reconocida"),
+    }
+    match jget(obj, "app_version") {
+        None | Some(Json::Null) => avisos.push("version_del_sujeto_no_declarada"),
+        Some(Json::Str(v)) if !v.trim().is_empty() => {}
+        Some(Json::Str(_)) => avisos.push("version_del_sujeto_no_declarada"),
+        Some(_) => motivos.push("version_del_sujeto_no_reconocida"),
+    }
+    match ju64(obj, "created_at_ms") {
+        Some(n) if n > 0 => {}
+        _ => motivos.push("instante_ausente"),
+    }
+    let channel = jstr(obj, "channel");
+    let channel_ok = match &channel {
+        Some(c) if channel_recognized(c) => true,
+        Some(_) => {
+            motivos.push("canal_no_reconocido");
+            false
+        }
+        None => {
+            motivos.push("canal_ausente");
+            false
+        }
+    };
+    let actor = match jget(obj, "actor") {
+        None | Some(Json::Null) => {
+            motivos.push("actor_ausente");
+            None
+        }
+        Some(Json::Str(a)) => match Channel::parse_actor(a) {
+            Some(v) => Some(v),
+            None => {
+                motivos.push("actor_fuera_de_vocabulario");
+                None
+            }
+        },
+        Some(_) => {
+            motivos.push("actor_fuera_de_vocabulario");
+            None
+        }
+    };
+    let medio = match jget(obj, "medio") {
+        None | Some(Json::Null) => {
+            motivos.push("medio_ausente");
+            None
+        }
+        Some(Json::Str(m)) => match Medium::parse(m) {
+            Some(v) => Some(v),
+            None => {
+                motivos.push("medio_fuera_de_vocabulario");
+                None
+            }
+        },
+        Some(_) => {
+            motivos.push("medio_fuera_de_vocabulario");
+            None
+        }
+    };
+    // `gesto: null` explícito es «sin gesto observado», declarado
+    // y válido; la clave ausente no se deduce de `channel`.
+    let gesto = match jget(obj, "gesto") {
+        None => {
+            motivos.push("gesto_ausente");
+            None
+        }
+        Some(Json::Null) => Some(None),
+        Some(Json::Str(g)) => match Gesture::parse(g) {
+            Some(v) => Some(Some(v)),
+            None => {
+                motivos.push("gesto_fuera_de_vocabulario");
+                None
+            }
+        },
+        Some(_) => {
+            motivos.push("gesto_fuera_de_vocabulario");
+            None
+        }
+    };
+    if channel_ok {
+        if let (Some(c), Some(a), Some(m), Some(g)) = (&channel, actor, medio, gesto) {
+            let explicit = ObservedGesture {
+                actor: a,
+                medio: m,
+                gesto: g,
+            };
+            if ObservedGesture::from_channel_str(c) != explicit {
+                motivos.push("canal_no_coincide_con_actor_medio_gesto");
+            }
+        }
+    }
+    match jget(obj, "hechos") {
+        Some(Json::Obj(h)) => match jstr(h, "channel") {
+            Some(hc) => {
+                if let Some(c) = &channel {
+                    if hc != *c {
+                        motivos.push("hechos_canal_no_coincide");
+                    }
+                }
+            }
+            None => motivos.push("hechos_sin_canal"),
+        },
+        Some(Json::Null) | None => {}
+        Some(_) => motivos.push("hechos_no_reconocido"),
+    }
+    ProvenanceVerdict {
+        id,
+        motivos,
+        avisos,
     }
 }
 
@@ -1238,6 +1548,20 @@ impl FindingStore {
             }
         })?;
         SavedFinding::from_json(&text)
+    }
+
+    /// Texto crudo del artefacto persistido, sin parsear
+    /// (BEG-108): la validación de procedencia de importación
+    /// lo juzga tal cual está escrito; leerlo jamás lo altera.
+    pub fn read_artefact(&self, id: &str) -> Result<String, FindingError> {
+        let path = self.path_for(id)?;
+        std::fs::read_to_string(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FindingError::NotFound(id.to_string())
+            } else {
+                FindingError::Io(e.to_string())
+            }
+        })
     }
 
     /// Borra solo el hallazgo indicado. `Ok(false)` si no existía:
@@ -1688,6 +2012,150 @@ mod tests {
             SavedFinding::from_json(&roto).unwrap_err(),
             FindingError::Corrupt
         );
+    }
+
+    // BEG-108 (AC1/AC2): la exportación exige actor, canal,
+    // versión del sujeto e instante coherentes; sin la versión
+    // declarada se publica parcial (nunca inventada) y una
+    // contradicción invalida el hecho declarado.
+    #[test]
+    fn provenance_verdict_complete_partial_and_broken() {
+        let auth = select(&[Fragment::Hechos]);
+        let completa_p = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        let completa = assemble_finding(
+            &completa_p,
+            &auth,
+            "inst-1",
+            &marks(),
+            &screen_lines(),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let verdict = validate_provenance(&completa);
+        assert_eq!(verdict.veredicto(), "completa", "{verdict:?}");
+        assert!(verdict.completa());
+        assert!(
+            completa
+                .to_markdown()
+                .contains("- Procedencia de la exportación: completa")
+        );
+        // Sin versión del sujeto declarada: parcial con motivo.
+        let sin_version_p = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            None,
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        let parcial = assemble_finding(
+            &sin_version_p,
+            &auth,
+            "inst-1",
+            &marks(),
+            &screen_lines(),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let verdict = validate_provenance(&parcial);
+        assert_eq!(verdict.veredicto(), "parcial", "{verdict:?}");
+        assert_eq!(verdict.avisos, vec!["version_del_sujeto_no_declarada"]);
+        assert!(
+            parcial
+                .to_markdown()
+                .contains("- Procedencia de la exportación: parcial (motivos: version_del_sujeto_no_declarada)"),
+            "{}",
+            parcial.to_markdown()
+        );
+        // Canal contradictorio con los ejes: invalida declarado.
+        let mut roto = completa.clone();
+        roto.channel = "agent".to_string();
+        let verdict = validate_provenance(&roto);
+        assert_eq!(verdict.veredicto(), "invalida", "{verdict:?}");
+        assert!(verdict
+            .motivos
+            .contains(&"canal_no_coincide_con_actor_medio_gesto"));
+        assert!(verdict.motivos.contains(&"hechos_canal_no_coincide"));
+    }
+
+    // BEG-108 (AC2/AC3): al importar, el artefacto se juzga tal
+    // cual está escrito —sin derivar ejes desde `channel`— y la
+    // validación no altera ni una coma del texto original; el
+    // veredicto viaja en un objeto JSON separado.
+    #[test]
+    fn provenance_verdict_over_artefact_never_derives_or_rewrites() {
+        let p = build_preview(
+            &report(),
+            Some("confirm-folder"),
+            BUILD,
+            Some("demo-app-2.3.4"),
+            &marks(),
+            &screen_lines(),
+        )
+        .unwrap();
+        let f = assemble_finding(
+            &p,
+            &[Fragment::Hechos],
+            "inst-1",
+            &marks(),
+            &screen_lines(),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let json = f.to_json();
+        let before = json.clone();
+        let verdict = validate_provenance_json(&json);
+        assert_eq!(json, before, "el artefacto queda intacto (AC3)");
+        assert_eq!(verdict.veredicto(), "completa", "{verdict:?}");
+        assert_eq!(verdict.id.as_deref(), Some(f.id.as_str()));
+        let vjson = verdict.to_json();
+        assert!(vjson.contains("\"schema\":\"begira.procedencia/1\""), "{vjson}");
+        assert!(vjson.contains("\"artefacto_intacto\":true"), "{vjson}");
+        // Ejes ausentes: en importación invalidan (no se derivan
+        // de `channel`), aunque la carga legada de BEG-088 sí
+        // derive para mostrar el hallazgo guardado.
+        let sin_ejes = json
+            .replace("\"actor\":\"operator\",", "")
+            .replace("\"medio\":\"terminal\",", "")
+            .replace("\"gesto\":\"teclado\",", "");
+        let verdict = validate_provenance_json(&sin_ejes);
+        assert_eq!(verdict.veredicto(), "invalida", "{verdict:?}");
+        assert!(verdict.motivos.contains(&"actor_ausente"));
+        assert!(verdict.motivos.contains(&"medio_ausente"));
+        assert!(verdict.motivos.contains(&"gesto_ausente"));
+        assert!(SavedFinding::from_json(&sin_ejes).is_ok(), "legado BEG-088 carga");
+        // Actor contradictorio con el canal declarado.
+        let contradictorio = json.replace("\"actor\":\"operator\"", "\"actor\":\"agent\"");
+        let verdict = validate_provenance_json(&contradictorio);
+        assert_eq!(verdict.veredicto(), "invalida", "{verdict:?}");
+        assert!(verdict
+            .motivos
+            .contains(&"canal_no_coincide_con_actor_medio_gesto"));
+        // `begira_version` contradictoria con `build` (la carga
+        // la ignora en silencio; el veredicto la declara).
+        let versiones = json.replace(
+            &format!("\"begira_version\":\"{BUILD}\""),
+            "\"begira_version\":\"9.9.9\"",
+        );
+        let verdict = validate_provenance_json(&versiones);
+        assert!(verdict.motivos.contains(&"begira_version_no_coincide"), "{verdict:?}");
+        // Eje fuera del vocabulario y basura: invalida declarado.
+        let roto = json.replace("\"medio\":\"terminal\"", "\"medio\":\"canal-secreto\"");
+        let verdict = validate_provenance_json(&roto);
+        assert_eq!(verdict.veredicto(), "invalida", "{verdict:?}");
+        assert!(verdict.motivos.contains(&"medio_fuera_de_vocabulario"));
+        let verdict = validate_provenance_json("basura");
+        assert_eq!(verdict.veredicto(), "invalida");
+        assert_eq!(verdict.motivos, vec!["artefacto_no_reconocido"]);
     }
 
     #[test]
