@@ -205,8 +205,8 @@ fn pausa_de_fuente_sin_consumidor_se_rechaza_declarado() {
 #[test]
 fn reposo_corto_cero_modelo_cero_entregas_y_tick_en_silencio() {
     // Versión corta del reposo real de 300 s (lab/031-presion):
-    // mismos bloqueos sin temporizador en la cola y en el tick de
-    // silencio; el sondeo de aceptación sí crece (declarado).
+    // mismos bloqueos sin temporizador en la cola, en el tick de
+    // silencio y en la aceptación (BEG-065: bloqueante, sin sondeo).
     let socket = test_socket("reposo");
     let mut serve = spawn_serve_pty(&socket, "sleep 20");
     wait_socket(&socket);
@@ -224,6 +224,21 @@ fn reposo_corto_cero_modelo_cero_entregas_y_tick_en_silencio() {
     };
     assert_eq!(entregadas(&antes), entregadas(&despues), "antes={antes} despues={despues}");
     assert_eq!(json_u64(&antes, "delivered_bytes").unwrap_or(99), 0);
+    // BEG-065: la aceptación ya no sondea; en reposo sus despertares
+    // (conexiones aceptadas) no crecen salvo la propia lectura: a lo
+    // sumo una más, la de la segunda consulta. Y se declara bloqueante.
+    let despertares_aceptacion = |b: &str| -> Option<u64> {
+        let pos = b.find("\"accept-loop\"")?;
+        let resto = &b[pos..];
+        resto.find("\"blocking\":true")?;
+        json_u64(resto, "wakes")
+    };
+    let antes_wakes = despertares_aceptacion(&antes).expect("antes={antes}");
+    let despues_wakes = despertares_aceptacion(&despues).expect("despues={despues}");
+    assert!(
+        despues_wakes <= antes_wakes + 1,
+        "la aceptación despertó en reposo: {antes_wakes} -> {despues_wakes}"
+    );
     stop(&socket, &mut serve);
 }
 

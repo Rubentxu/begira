@@ -489,7 +489,25 @@ fn primer_plano_cambiado_sin_envio() {
     let rev = screen_gen(&socket);
     let (status, body) = effect(&socket, &token, gen, &dest, "demo", rev, 1, helper_line);
     assert_eq!(status, 200, "{body}");
-    let body = wait_screen_contains(&socket, "HELPER-FG");
+    // BEG-065: se espera la línea exacta que el ayudante imprime ya
+    // como primer plano (tras `tcsetpgrp`), no cualquier aparición
+    // de «HELPER-FG»: el eco de la propia línea de entrada también
+    // lo contiene, y sin el retraso del antiguo sondeo de
+    // aceptación esa coincidencia ganaba la carrera al ayudante.
+    let body = {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let body = screen_body(&socket);
+            if body.contains("\"HELPER-FG\",") || body.contains("\"HELPER-FG\"]") {
+                break body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout esperando la línea HELPER-FG; ultima pantalla: {body}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
     assert!(body.contains("ORDEN:python3"), "{body}");
 
     // Reconciliar el primer efecto es posible (no es un efecto).

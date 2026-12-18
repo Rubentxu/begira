@@ -117,9 +117,10 @@
 //! separado, y `GET /pressure` resume ambas causas (más
 //! herramientas y modelo, a cero en este proceso local), las
 //! pérdidas declaradas de cada almacén y los despertares de los
-//! temporizadores propios (silencio bloqueante sin despertares
-//! en reposo; aceptación con el sondeo de 25 ms de la base,
-//! contado). `POST /pressure/pause|resume` pausa o
+//! temporizadores propios (silencio y aceptación bloqueantes,
+//! sin despertares en reposo; BEG-065 sustituyó el sondeo de
+//! aceptación de 25 ms por disponibilidad en `Condvar`/`accept()`).
+//! `POST /pressure/pause|resume` pausa o
 //! reanuda la fuente `pty` sin reiniciar la sesión; leer pantalla,
 //! eventos, guía, recorrido o turno espera antes a que la cola se
 //! ponga al día (salvo con la fuente pausada, donde lo retenido
@@ -191,7 +192,28 @@ struct Shared {
     outcome: Option<Outcome>,
     finished_at: Option<Instant>,
     revoked: bool,
+    /// Instante de arranque de la sesión (BEG-065): acota la
+    /// ventana de adjunción del primer plano de `begira run` tras
+    /// una revocación en el arranque (ver [`STARTUP_ATTACH_GRACE`]).
+    started_at: Instant,
+    /// Manejadores de conexión en curso (BEG-065): el ciclo de vida
+    /// espera su drenaje tras revocar, por disponibilidad.
+    handlers: usize,
+    /// Alguna espera (`GET /wait`) empezó ya a ejecutarse.
+    wait_attached: bool,
+    /// El hilo de aceptación murió por un error no interrumpido.
+    accept_failed: bool,
 }
+
+/// Ventana de adjunción tras el arranque (BEG-065): si la sesión se
+/// revoca antes de que ninguna espera haya empezado a ejecutarse, el
+/// desenlace del socket aguarda —en el `Condvar`, sin sondeo— a que
+/// el primer plano de `begira run` adjunte su espera o venza este
+/// plazo. Cubre la carrera de arranque que el sondeo de 25 ms de la
+/// base disimulaba por accidente (su retraso de aceptación daba esa
+/// misma ventana sin declararla). Pasada la ventana, o una vez
+/// adjunta una espera, revocar desenlaza al instante, como siempre.
+const STARTUP_ATTACH_GRACE: Duration = Duration::from_secs(1);
 
 /// Error de `POST /resize`: sesión sin PTY o fallo del ioctl.
 enum ResizeError {
@@ -302,8 +324,8 @@ struct Inner {
     /// Vaciamientos de la cola que vencieron su plazo al leer
     /// (BEG-031): la lectura siguió con el estado disponible.
     flush_timeouts: AtomicUsize,
-    /// Vueltas del bucle principal de aceptación (BEG-031):
-    /// sondeo de 25 ms de la base, contado para declarar su coste.
+    /// Conexiones aceptadas por el hilo bloqueante de aceptación
+    /// (BEG-065): cuenta solo conexiones reales; en reposo no crece.
     accept_wakes: AtomicUsize,
     /// Continuidad pantalla/marca tras pérdidas (BEG-047).
     continuity: Mutex<Continuity>,
@@ -394,6 +416,37 @@ impl Inner {
             notice.mark_closed();
         }
         self.cond.notify_all();
+    }
+
+    /// Marca que una espera empezó a ejecutarse (BEG-065) y avisa a
+    /// quien aguardaba la adjunción en el arranque.
+    fn mark_wait_attached(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.wait_attached = true;
+        self.cond.notify_all();
+    }
+
+    /// Aguarda en el `Condvar` a que una espera se adjunte o venza
+    /// `deadline` (BEG-065): la revocación en el arranque no
+    /// desenlaza el socket antes de dar al primer plano de
+    /// `begira run` su ventana de adjunción. Si ya hay una espera
+    /// adjunta o el plazo ya venció, no aguarda nada.
+    fn await_startup_attach(&self, deadline: Instant) {
+        let mut s = self.state.lock().unwrap();
+        while !s.wait_attached {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let (guard, _) = self.cond.wait_timeout(s, deadline - now).unwrap();
+            s = guard;
+        }
+    }
+
+    /// Plazo de la ventana de adjunción (BEG-065): arranque más la
+    /// gracia declarada en [`STARTUP_ATTACH_GRACE`].
+    fn startup_attach_deadline(&self) -> Instant {
+        self.state.lock().unwrap().started_at + STARTUP_ATTACH_GRACE
     }
 
     /// Registra una transición de estado como metadato depurado. Los
@@ -1021,7 +1074,7 @@ impl Inner {
              \"notice_events\":{},\"domain_operations\":{},\"domain_facts\":{},\"domain_unattributed\":{},\
              \"domain_violations\":{},\"domain_instances\":{},\"otlp_attributes\":{},\"otlp_events\":{},\"otlp_fields\":{}}},\
              \"tickers\":[{{\"name\":\"notice-silence\",\"wakes\":{},\"blocking\":true}},\
-             {{\"name\":\"accept-loop\",\"wakes\":{},\"blocking\":false}}],\
+             {{\"name\":\"accept-loop\",\"wakes\":{},\"blocking\":true}}],\
              \"flush_timeouts\":{}}}",
             &base[..base.len() - 1],
             evidence.dropped_facts,
@@ -1473,10 +1526,6 @@ impl Inner {
 
     fn is_revoked(&self) -> bool {
         self.state.lock().unwrap().revoked
-    }
-
-    fn finished_at(&self) -> Option<Instant> {
-        self.state.lock().unwrap().finished_at
     }
 
     /// Redimensiona modelo y PTY (SIGWINCH al hijo). Devuelve la
@@ -2050,12 +2099,43 @@ fn human_input_loop<R: Read>(inner: Arc<Inner>, mut reader: R) {
     }
 }
 
-/// Decrementa el contador de manejadores activos al salir de ámbito.
-struct ActiveGuard(Arc<AtomicUsize>);
+/// Cuenta el manejador activo en el estado compartido (BEG-065) y,
+/// al salir de ámbito, lo descuenta avisando al ciclo de vida en el
+/// `Condvar`: el drenaje tras revocar se responde por disponibilidad.
+struct ActiveGuard(Arc<Inner>);
+impl ActiveGuard {
+    fn new(inner: Arc<Inner>) -> Self {
+        inner.state.lock().unwrap().handlers += 1;
+        Self(inner)
+    }
+}
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut s = self.0.state.lock().unwrap();
+        s.handlers = s.handlers.saturating_sub(1);
+        self.0.cond.notify_all();
     }
+}
+
+/// Decisión del ciclo de vida (BEG-065), pura para poder probarla
+/// con instantes controlados: salir si la retención ya venció o si
+/// se revocó y no quedan manejadores. Devuelve también el próximo
+/// vencimiento que vigilar (fin de la retención), si lo hay.
+fn lifecycle_decision(
+    finished_at: Option<Instant>,
+    revoked: bool,
+    handlers: usize,
+    now: Instant,
+    retain: Duration,
+) -> (bool, Option<Instant>) {
+    if let Some(finished) = finished_at {
+        let deadline = finished + retain;
+        if now >= deadline {
+            return (true, None);
+        }
+        return (revoked && handlers == 0, Some(deadline));
+    }
+    (revoked && handlers == 0, None)
 }
 
 /// Ejecuta el servidor hasta revocar o hasta que expire la retención.
@@ -2086,15 +2166,12 @@ pub fn run(
     let listener = UnixListener::bind(socket)?;
     // Permiso de lectura solo para el propietario: descubrimiento local.
     let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
-    listener.set_nonblocking(true)?;
-    // Oyente no bloqueante (como hasta BEG-031): el bucle principal
-    // acepta y sondea cada 25 ms. Ese sondeo es el temporizador
-    // propio declarado en el resumen de presión —despertares
-    // contados, coste medido en el informe—; sustituirlo por un
-    // hilo bloqueante se descartó porque la revocación pasaría a
-    // desenlazar el socket al instante y rompería la carrera de
-    // arranque de `begira run` (su primer plano aún conecta la
-    // espera mientras otro cliente revoca).
+    // BEG-065: el oyente es bloqueante y lo acepta un hilo dedicado
+    // que duerme en `accept()` sin temporizador; el ciclo de vida
+    // (abajo) espera en el `Condvar` de `Inner`. La carrera de
+    // arranque de `begira run` que frenó este cambio en BEG-031 la
+    // cubre ahora la ventana de adjunción declarada
+    // ([`STARTUP_ATTACH_GRACE`]), no un retraso accidental de sondeo.
 
     let screen_arc: Option<Arc<Mutex<Screen>>> = pty_size
         .map(|(cols, rows)| Arc::new(Mutex::new(Screen::new(cols as usize, rows as usize))));
@@ -2106,6 +2183,10 @@ pub fn run(
             outcome: None,
             finished_at: None,
             revoked: false,
+            started_at: Instant::now(),
+            handlers: 0,
+            wait_attached: false,
+            accept_failed: false,
         }),
         cond: Condvar::new(),
         evidence: Mutex::new(EvidenceWindow::new(
@@ -2258,41 +2339,70 @@ pub fn run(
         });
     }
 
-    let active = Arc::new(AtomicUsize::new(0));
-    let mut unlinked = false;
-    loop {
-        // Despertar del temporizador propio de aceptación
-        // (BEG-031): cada vuelta cuenta, para declarar su coste
-        // en el resumen y en el informe de medición.
-        inner.accept_wakes.fetch_add(1, Ordering::SeqCst);
-        match listener.accept() {
-            Ok((stream, _)) => {
-                active.fetch_add(1, Ordering::SeqCst);
-                let handler_inner = Arc::clone(&inner);
-                let handler_active = Arc::clone(&active);
-                let handler_socket = socket.to_path_buf();
-                std::thread::spawn(move || {
-                    let _guard = ActiveGuard(handler_active);
-                    handle_connection(stream, &handler_inner, &handler_socket);
-                });
+    // Hilo de aceptación bloqueante (BEG-065): duerme en `accept()`
+    // sin temporizador y solo despierta con una conexión real, que
+    // cuenta en `accept_wakes`. Al salir `run` el proceso termina y
+    // este hilo muere con él (en pruebas en proceso queda dormido
+    // en `accept()`, como el consumidor de la cola). Un error no
+    // interrumpido se declara en el estado y despierta al ciclo de
+    // vida, que devuelve el error como el bucle anterior.
+    let listener = Arc::new(listener);
+    {
+        let accept_inner = Arc::clone(&inner);
+        let accept_socket = socket.to_path_buf();
+        std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    accept_inner.accept_wakes.fetch_add(1, Ordering::SeqCst);
+                    let handler_inner = Arc::clone(&accept_inner);
+                    let handler_socket = accept_socket.clone();
+                    std::thread::spawn(move || {
+                        let _guard = ActiveGuard::new(handler_inner.clone());
+                        handle_connection(stream, &handler_inner, &handler_socket);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    let mut s = accept_inner.state.lock().unwrap();
+                    s.accept_failed = true;
+                    accept_inner.cond.notify_all();
+                    return;
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
+        });
+    }
 
-        let revoked = inner.is_revoked();
-        if revoked && !unlinked {
-            let _ = std::fs::remove_file(socket);
-            unlinked = true;
+    // Ciclo de vida por disponibilidad (BEG-065): duerme en el
+    // `Condvar` hasta que el estado cambie (fin, revocación,
+    // drenaje de manejadores, adjunción) o venza la retención; sin
+    // despertares periódicos. Recomputa la decisión tras cada aviso.
+    let mut s = inner.state.lock().unwrap();
+    let accept_failed = loop {
+        if s.accept_failed {
+            break true;
         }
-        let finished_at = inner.finished_at();
-        let expired = matches!(finished_at, Some(t) if Instant::now() >= t + retain);
-        let no_handlers = active.load(Ordering::SeqCst) == 0;
-        if expired || (revoked && no_handlers) {
-            break;
+        let now = Instant::now();
+        let (exit, wake_at) = lifecycle_decision(s.finished_at, s.revoked, s.handlers, now, retain);
+        if exit {
+            break false;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        match wake_at {
+            Some(deadline) if deadline > now => {
+                s = inner.cond.wait_timeout(s, deadline - now).unwrap().0;
+            }
+            Some(_) => {}
+            None => {
+                s = inner.cond.wait(s).unwrap();
+            }
+        }
+    };
+    drop(s);
+    if accept_failed {
+        inner.pressure.close();
+        let _ = std::fs::remove_file(socket);
+        return Err(std::io::Error::other(
+            "la aceptación del socket terminó por error",
+        ));
     }
     // El consumidor de la cola despierta y sale (BEG-031).
     inner.pressure.close();
@@ -2491,14 +2601,21 @@ fn respond(
     let (status, reason, body) = match req.route() {
         Some(Route::Status) => (200, "OK", render_state_json(inner.snapshot())),
         Some(Route::Wait) => {
+            // BEG-065: esta espera queda adjunta antes de bloquearse
+            // (cierra la ventana de adjunción del arranque).
+            inner.mark_wait_attached();
             let timeout = timeout_ms.map(Duration::from_millis);
             (200, "OK", render_state_json(inner.wait(timeout)))
         }
         Some(Route::Revoke) => {
             // Primero caduca la referencia (ningún cliente nuevo podrá
             // conectar) y después se confirma; el hijo no recibe señal alguna.
-            let _ = std::fs::remove_file(socket);
+            // BEG-065: en el arranque, antes de desenlazar se aguarda
+            // en el `Condvar` a que el primer plano adjunte su espera
+            // o venza la ventana declarada; después, al instante.
             inner.revoke();
+            inner.await_startup_attach(inner.startup_attach_deadline());
+            let _ = std::fs::remove_file(socket);
             (200, "OK", REVOKED_JSON.to_string())
         }
         Some(Route::Mark) if req.method == "POST" => (200, "OK", inner.freeze_mark().to_json()),
@@ -2804,6 +2921,10 @@ mod tests {
                 outcome: None,
                 finished_at: None,
                 revoked: false,
+                started_at: Instant::now(),
+                handlers: 0,
+                wait_attached: false,
+                accept_failed: false,
             }),
             cond: Condvar::new(),
             evidence: Mutex::new(EvidenceWindow::new(
@@ -2833,6 +2954,114 @@ mod tests {
             accept_wakes: AtomicUsize::new(0),
             continuity: Mutex::new(Continuity::default()),
         })
+    }
+
+    #[test]
+    fn lifecycle_decision_con_instantes_controlados() {
+        // BEG-065: la decisión de salir se prueba sin dormir, con
+        // instantes fijados por la prueba.
+        let t0 = Instant::now();
+        let retain = Duration::from_secs(30);
+        // En curso, sin revocar: seguir, sin próximo vencimiento.
+        let (exit, wake) = lifecycle_decision(None, false, 0, t0, retain);
+        assert!(!exit);
+        assert_eq!(wake, None);
+        // En curso con manejadores: seguir.
+        let (exit, _) = lifecycle_decision(None, false, 2, t0, retain);
+        assert!(!exit);
+        // Terminado, retención en curso: seguir hasta el vencimiento.
+        let finished = t0;
+        let (exit, wake) = lifecycle_decision(Some(finished), false, 0, t0, retain);
+        assert!(!exit);
+        assert_eq!(wake, Some(finished + retain));
+        // Terminado y retención vencida: salir aunque haya manejadores
+        // (como el bucle anterior: el vencimiento manda).
+        let (exit, _) = lifecycle_decision(Some(finished), false, 3, finished + retain, retain);
+        assert!(exit);
+        // Revocado con manejadores en vuelo: no salir hasta drenar.
+        let (exit, _) = lifecycle_decision(None, true, 1, t0, retain);
+        assert!(!exit);
+        // Revocado y drenado: salir.
+        let (exit, _) = lifecycle_decision(None, true, 0, t0, retain);
+        assert!(exit);
+        // Revocado y drenado antes del vencimiento: salir ya.
+        let (exit, wake) = lifecycle_decision(Some(finished), true, 0, t0, retain);
+        assert!(exit);
+        assert_eq!(wake, Some(finished + retain));
+    }
+
+    #[test]
+    fn wait_vence_a_su_plazo_sin_que_nada_termine() {
+        // BEG-065: el vencimiento se conserva sin sondeo: la espera
+        // vuelve por su propio plazo, no por vueltas de un bucle.
+        let inner = test_inner("wait-timeout");
+        let started = Instant::now();
+        let state = inner.wait(Some(Duration::from_millis(60)));
+        assert!(matches!(state, SessionState::Running));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "la espera no venció a su plazo"
+        );
+    }
+
+    #[test]
+    fn revocar_no_libera_una_espera_en_curso() {
+        // BEG-065: revocar avisa al `Condvar` pero no interrumpe la
+        // espera: solo el fin (o su plazo) la libera, como siempre.
+        let inner = test_inner("revoke-keeps-wait");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = Arc::clone(&inner);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(waiter.wait(None));
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        inner.revoke();
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "la revocación liberó una espera que seguía en curso"
+        );
+        inner.finish(crate::protocol::Outcome::Success);
+        let state = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("la espera no despertó al terminar el hijo");
+        assert!(matches!(state, SessionState::Finished(_)));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn gracia_de_adjuncion_en_tres_caminos() {
+        // BEG-065: la ventana de arranque responde por disponibilidad.
+        // Ya adjunta: no aguarda aunque el plazo esté lejos.
+        let inner = test_inner("grace-attached");
+        inner.mark_wait_attached();
+        let started = Instant::now();
+        inner.await_startup_attach(Instant::now() + Duration::from_secs(60));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "con espera adjunta no debía aguardar"
+        );
+        // Plazo ya vencido sin adjuntar: no aguarda.
+        let inner = test_inner("grace-expired");
+        let started = Instant::now();
+        inner.await_startup_attach(Instant::now() - Duration::from_millis(1));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "con el plazo vencido no debía aguardar"
+        );
+        // Se adjunta durante la espera: despierta al instante.
+        let inner = test_inner("grace-arrives");
+        let attacher = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            attacher.mark_wait_attached();
+        });
+        let started = Instant::now();
+        inner.await_startup_attach(Instant::now() + Duration::from_secs(60));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "debía despertar cuando la espera se adjuntó"
+        );
     }
 
     /// Aplica la siguiente entrega como el consumidor real
