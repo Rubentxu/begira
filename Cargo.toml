@@ -38,5 +38,16 @@ wasm-analyzer = ["dep:wasmtime"]
 
 # Dependencias: solo std, más wasmtime para el anfitrión de reglas
 # WASM acotadas (BEG-033). El resto del producto sigue sin deps.
+#
+# BEG-103: deliberadamente SIN la feature `component-model` de
+# wasmtime en el producto. El anfitrión identifica el tipo de
+# complemento por cabecera (módulo core vs componente WIT) y solo
+# enlaza módulos core; un componente WIT se diagnostica como
+# `unsupported_complement_kind`. El enlace real del mundo
+# `wit/analyzer.wit` vive en el laboratorio aislado
+# `lab/103-componentes/` (wasmtime 48.0.11 de la caché local: el
+# crate `wasmtime-internal-component-macro` 46.0.3 de la versión
+# fijada aquí no está disponible sin red). Activarla aquí exigiría
+# ese crate y rompería la compilación bloqueada sin red.
 [dependencies]
 wasmtime = { version = "46", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "anyhow"], optional = true }

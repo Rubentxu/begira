@@ -34,14 +34,36 @@
 // RUTA LEGACY EXPLÍCITA (AC#2): `RuleHost::run_legacy` conserva el
 // camino del módulo anterior a BEG-069 (instanciar, handshake de
 // versión y funciones core recuperadas después, sin exigir el
-// conjunto exacto). Es una ruta declarada para módulos previos, NO
-// la ruta tipada: nunca debe presentarse como compatible con este
-// contrato WIT. En ambas rutas los presupuestos de
+// conjunto exacto). Es una ruta declarada para módulos previos: nunca
+// debe presentarse como compatible con este contrato WIT, igual que
+// la ruta core exacta —ambas aceptan módulos core, no componentes—.
+// En ambas rutas los presupuestos de
 // CPU/tiempo/memoria/respuesta son wasmtime reales y abarcan el
 // ciclo completo (instanciar, versión, alloc y analyze) con un
 // único presupuesto que no se renueva por fase. Este fichero WIT
 // sigue siendo la forma normativa a la que migrar cuando el modelo
 // de componentes esté disponible en el entorno.
+//
+// IDENTIFICACIÓN DEL COMPLEMENTO (BEG-103): el anfitrión clasifica
+// todo binario entrante por su cabecera antes de compilar
+// (`identify_complement` en `src/wasmrules.rs`): módulo core
+// (versión `01 00 00 00`) o componente WIT (`0d 00 01 00`), y el
+// resultado viaja en `RunOutcome`/`CompilationRecord` (tipo, huella,
+// bytes, coste de compilación aparte y firmas). Un componente WIT
+// en el producto recibe `unsupported_complement_kind` declarado —
+// no se ejecuta como módulo core ni se presenta como validado—.
+// El enlace real del mundo de abajo se ejercita en el laboratorio
+// `lab/103-componentes/` (componentes reales sobre wasmtime
+// 48.0.11 de la caché local: el crate
+// `wasmtime-internal-component-macro` de la versión fijada en el
+// producto, 46.0.3, no está en la caché sin red y el target
+// `wasm32-wasip2` no está instalado; los componentes del laboratorio
+// son WAT con lift canónico escritos a mano, no invitados Rust).
+// Allí, dos componentes con la misma versión declarada y registros
+// `operation-sample` distintos se contrastan contra este mundo: el
+// compatible se acepta y ejecuta; el otro recibe diagnóstico de
+// tipo antes de ejecutar la regla, con la compilación registrada
+// aparte (huellas, tipos y coste en `resultado.json`).
 
 package begira:analyzer@0.1.0;
 
