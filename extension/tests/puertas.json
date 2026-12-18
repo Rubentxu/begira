@@ -1,9 +1,9 @@
 {
   "tarea": "BEG-042",
-  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 65 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
+  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 69 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
   "niveles": {
     "puro": {
-      "esperadas": 49,
+      "esperadas": 53,
       "requiere_binario": false,
       "ficheros": {
         "atspi-guide.test.mjs": [
@@ -53,7 +53,11 @@
           "token: sin referencia identificable solo propuesta y sin medida pendiente",
           "token: equivalencia px/rem con raíz 16 solo cuando propiedad y contexto permiten",
           "token: desigualdad comparable registra regla, variante y dimensión",
-          "zoom: escala e innerWidth distintos en dos temas no crean desviación"
+          "zoom: escala e innerWidth distintos en dos temas no crean desviación",
+          "cascada BEG-092 AC1: con .base y #titulo la ganadora es #titulo, no la perdedora",
+          "cascada BEG-092: sin ganadora decidible hay incertidumbre y ninguna atribución",
+          "em BEG-092 AC2: el inspector resuelve el em contra el padre y sin padre no afirma",
+          "zoom BEG-092 AC3: variar solo el zoom no convierte ni desconierte un token"
         ],
         "web-delegate.test.mjs": [
           "ejecutor: identidad concedida coincide y despacha una sola vez",
