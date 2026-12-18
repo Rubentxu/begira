@@ -238,6 +238,54 @@
       });
     }
 
+    // BEG-043 — Reenvío de la instantánea WebMCP vigente tras el
+    // grant. El anfitrión nuevo nace con el catálogo vacío (su
+    // `handle_grant` lo limpia) y el contenido no reemite sin
+    // cambios, así que sin esto una reconexión dejaba los dos lados
+    // divergentes hasta el próximo cambio de página. Va como
+    // `change` válido de la lista cerrada, nunca como mensaje nuevo.
+    function sendWebmcpToHost() {
+      if (!grant || !grant.webmcp) return false;
+      var wm = grant.webmcp;
+      return postToHost({
+        type: "change", tabId: grant.tabId, origin: grant.origin,
+        documentId: grant.documentId,
+        event: {
+          kind: "webmcp", supported: wm.supported, surface: wm.surface,
+          enumerable: wm.enumerable,
+          tools: wm.tools.map(function (t) {
+            return {
+              name: t.name, kind: t.kind, origin: t.origin, frame: t.frame,
+              description: t.description, params: t.params.slice(),
+              effects: t.effects.slice(), effectsStatus: t.effectsStatus,
+              formId: t.formId, formName: t.formName, formLinked: t.formLinked,
+            };
+          }),
+        },
+      });
+    }
+
+    function sendGrantAndSnapshotToHost() {
+      if (!grant) return false;
+      var sent = sendGrantToHost();
+      if (sent) sendWebmcpToHost();
+      return sent;
+    }
+
+    // BEG-043 AC1 — La instantánea inmediata del observador se
+    // emite al inyectarlo, antes de que exista esta concesión, y
+    // el worker la descarta (`no-active-grant`): el contenido la
+    // da por emitida y no la repite. Al crear la concesión se pide
+    // un redescubrimiento forzado; el contenido vuelve a enumerar
+    // la superficie real y emite, y el worker la valida y la
+    // reenvía al anfitrión tras el grant ya enviado por el puerto.
+    function requestWebmcpRefresh(tabId) {
+      try {
+        var p = chromeApi.tabs.sendMessage(tabId, { type: "begira-refresh-webmcp" });
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      } catch (e) { /* la pestaña puede estar navegando o cerrada */ }
+    }
+
     function clearReconnectTimer() {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
@@ -274,7 +322,9 @@
           scheduleReconnect();
         });
       }
-      if (grant) sendGrantToHost();
+      // BEG-043: reconectar no basta con el grant; la instantánea
+      // WebMCP vigente se reenvía en el mismo puerto, tras el grant.
+      if (grant) sendGrantAndSnapshotToHost();
       return true;
     }
 
@@ -364,7 +414,11 @@
       };
       lastError = null;
       if (!port || !portConnected) connectPort();
-      else sendGrantToHost();
+      else sendGrantAndSnapshotToHost();
+      // BEG-043 AC1: la emisión inmediata previa a la concesión se
+      // perdió por diseño (fail-closed); se pide su redescubrimiento
+      // ahora que la ligadura existe. Es de solo lectura.
+      requestWebmcpRefresh(tab.id);
       return { ok: true, state: getState() };
     }
 

@@ -336,6 +336,7 @@
     var disposers = [];
     var lastWebmcpSig = null;
     var webmcpPromise = null;
+    var webmcpForcePending = false;
 
     function on(target, type, handler, capture) {
       if (!target || typeof target.addEventListener !== "function") return;
@@ -422,16 +423,25 @@
     }
 
     // Emite la instantánea solo cuando cambia (registro, sustitución
-    // o retirada en la página). Un solo vuelo a la vez.
-    function checkWebMCP() {
+    // o retirada en la página). Un solo vuelo a la vez. Con `force`
+    // emite aunque nada haya cambiado: la pide el worker tras crear
+    // la concesión (BEG-043 AC1), porque la emisión inmediata previa
+    // a la concesión se descartó en el worker y no debe perderse.
+    function checkWebMCP(force) {
       if (stopped) return Promise.resolve(null);
-      if (webmcpPromise) return webmcpPromise;
+      if (webmcpPromise) {
+        if (force) webmcpForcePending = true;
+        return webmcpPromise;
+      }
+      webmcpForcePending = !!force;
       webmcpPromise = discoverWebMCP().then(
         function (snap) {
           webmcpPromise = null;
+          var forced = webmcpForcePending;
+          webmcpForcePending = false;
           if (stopped) return snap;
           var sig = JSON.stringify(snap);
-          if (sig !== lastWebmcpSig) {
+          if (sig !== lastWebmcpSig || forced) {
             lastWebmcpSig = sig;
             var event = { kind: "webmcp" };
             Object.keys(snap).forEach(function (k) { event[k] = snap[k]; });
@@ -441,6 +451,7 @@
         },
         function () {
           webmcpPromise = null;
+          webmcpForcePending = false;
           return null;
         },
       );
@@ -565,6 +576,9 @@
           sendResponse(observer.probe());
         } else if (msg.type === "begira-stop") {
           observer.stop();
+        } else if (msg.type === "begira-refresh-webmcp") {
+          // BEG-043 AC1: rediscovery forzado tras la concesión.
+          observer.checkWebMCP(true);
         }
       });
       observer.start();

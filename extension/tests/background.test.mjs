@@ -314,6 +314,185 @@ test("reconexión del anfitrión: la concesión se reenvía solo con gesto vigen
   assert.equal(bg.handleContentMessage(changeMsg(ROUTE), sender()), "accepted");
 });
 
+// ── BEG-043: sincronizar el catálogo al confirmar y al reconectar ──
+const WM_SALUDAR = {
+  name: "saludar", kind: "imperative", origin: "https://app.example",
+  frame: "principal", description: "Saluda", params: ["nombre"],
+  effects: ["read"], effectsStatus: "declared", formId: "", formName: "",
+  formLinked: false,
+};
+const wmSnapMsg = (tools) => changeMsg({
+  kind: "webmcp", supported: true, surface: "document.modelContext",
+  enumerable: true, tools,
+});
+
+async function hostStatus(host) {
+  const from = host.replies.length;
+  host.post({ type: "status" });
+  assert.ok(
+    await waitFor(() => host.replies.slice(from).some((m) => m.type === "status")),
+    "el anfitrión debió responder status",
+  );
+  return host.replies.slice(from).filter((m) => m.type === "status").pop();
+}
+
+test("BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página", async (t) => {
+  const { bg, fake, hosts, host } = await shareFixture(t);
+  assert.equal(bg.handleContentMessage(wmSnapMsg([WM_SALUDAR]), sender()), "accepted");
+  assert.ok(await waitFor(() => bg.getState().lastHostReply?.type === "accepted"));
+  let st = await hostStatus(host);
+  assert.deepEqual(st.webmcp.active.map((e) => e.name), ["saludar"]);
+
+  const firstPort = fake.lastPort;
+  hosts[0].kill();
+  firstPort._fireDisconnect();
+  assert.ok(await waitFor(() => hosts.length >= 2 && bg.getState().hostConnected),
+    "debió reconectar a un anfitrión nuevo");
+  const host2 = hosts[1];
+  assert.ok(await waitFor(() => host2.sent.some((m) => m.type === "grant" && m.gesture === true)));
+  assert.ok(
+    await waitFor(() => host2.sent.some((m) => m.type === "change" && m.event?.kind === "webmcp")),
+    "el anfitrión nuevo debió recibir la instantánea tras el grant",
+  );
+  const tipos = host2.sent.map((m) => (m.type === "change" ? `change:${m.event.kind}` : m.type));
+  assert.ok(tipos.indexOf("grant") < tipos.indexOf("change:webmcp"),
+    "orden por el puerto: primero grant, después la instantánea");
+  st = await hostStatus(host2);
+  assert.equal(st.sharing, true);
+  assert.deepEqual(st.webmcp.active.map((e) => e.name), ["saludar"],
+    "misma instantánea en el anfitrión nuevo aunque la página no cambió");
+  assert.deepEqual(bg.getState().webmcp.tools.map((x) => x.name), ["saludar"]);
+  assert.equal(st.webmcp.active.length, bg.getState().webmcp.tools.length);
+});
+
+test("BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar", async (t) => {
+  const hosts = [];
+  let observer = null;
+  let bg = null;
+  const sendResults = [];
+  const fake = {
+    lastPort: null,
+    api: {
+      runtime: {
+        getManifest: () => ({ manifest_version: 3 }),
+        onMessage: { addListener: () => {} },
+        connectNative: (name) => {
+          assert.equal(name, "com.begira.tab");
+          const h = new FramedHost();
+          hosts.push(h);
+          fake.lastPort = h.makePort();
+          return fake.lastPort;
+        },
+      },
+      tabs: {
+        query: async () => [TAB],
+        sendMessage: async (tabId, msg) => {
+          if (msg.type === "begira-probe") return observer.probe();
+          if (msg.type === "begira-refresh-webmcp") { observer.checkWebMCP(true); return {}; }
+          if (msg.type === "begira-stop") { observer.stop(); return {}; }
+          return {};
+        },
+        onUpdated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      scripting: { executeScript: async () => [{}] },
+    },
+  };
+  bg = loadBackground().createBackground(fake.api, {
+    setTimeoutFn: (fn) => { fn(); return 0; },
+    reconnectDelayMs: 0,
+  });
+  t.after(() => { observer.stop(); hosts.forEach((h) => h.kill()); });
+  bg.wire();
+
+  // Observador real: arranca antes de la concesión, como al inyectar.
+  const ctFactory = loadModule(`${EXT}content.js`).__begiraObserverFactory;
+  const toolRaw = {
+    name: "saludar", description: "Saluda ensayo",
+    inputSchema: { type: "object", properties: { nombre: {} } },
+    annotations: { readOnlyHint: true },
+  };
+  const fakeDoc = {
+    hasFocus: () => true, visibilityState: "visible", activeElement: null,
+    modelContext: {
+      getTools: async () => [toolRaw],
+      executeTool: async () => { throw new Error("descubrir jamás ejecuta"); },
+    },
+    querySelectorAll: () => [],
+    addEventListener: () => {}, removeEventListener: () => {},
+  };
+  const fakeWin = {
+    location: { origin: "https://app.example", pathname: "/work", search: "", hash: "", href: "https://app.example/work" },
+    history: { pushState: () => {} }, navigator: {}, document: fakeDoc,
+    addEventListener: () => {}, removeEventListener: () => {},
+  };
+  observer = ctFactory.createObserver({
+    window: fakeWin, document: fakeDoc,
+    send: (msg) => {
+      const r = bg.handleContentMessage(msg, {
+        tab: { id: TAB.id }, frameId: 0, url: "https://app.example/work",
+      });
+      sendResults.push(r);
+      return r;
+    },
+  });
+  observer.start();
+  await sleep(300);
+  assert.ok(sendResults.includes("no-active-grant"),
+    "la emisión inmediata previa a la concesión se descarta fail-closed");
+  assert.equal(bg.getState().sharing, false);
+  assert.equal(hosts.length, 0, "sin concesión no hay puerto al anfitrión");
+
+  const reply = await bg.shareActiveTab();
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  assert.ok(await waitFor(() => hosts.length >= 1));
+  const host = hosts[0];
+  assert.ok(
+    await waitFor(() => bg.getState().webmcp.tools.length === 1),
+    "el redescubrimiento forzado debió poblar la instantánea del worker",
+  );
+  assert.ok(await waitFor(() => bg.getState().lastHostReply?.type === "accepted"));
+  const st = await hostStatus(host);
+  assert.deepEqual(st.webmcp.active.map((e) => e.name), ["saludar"],
+    "la lista inmediata se conserva hasta que el anfitrión confirma");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(bg.getState().webmcp.tools.map((x) => x.name))),
+    ["saludar"],
+  );
+});
+
+test("BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero", async (t) => {
+  const { bg, host } = await shareFixture(t);
+  assert.equal(bg.handleContentMessage(wmSnapMsg([WM_SALUDAR]), sender()), "accepted");
+  assert.ok(await waitFor(() => bg.getState().lastHostReply?.type === "accepted"));
+  let st = await hostStatus(host);
+  assert.equal(st.webmcp.active.length, 1);
+  assert.equal(st.delegate.executionsAuthorized, 0);
+
+  bg.stopSharing();
+  assert.equal(bg.getState().sharing, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(bg.getState().webmcp.tools)), []);
+  assert.ok(await waitFor(() => host.sent.some((m) => m.type === "revoke")));
+  assert.equal(bg.handleContentMessage(wmSnapMsg([WM_SALUDAR]), sender()), "no-active-grant",
+    "un evento anterior a parar no recupera vigencia");
+  st = await hostStatus(host);
+  assert.equal(st.sharing, false);
+  assert.deepEqual(st.webmcp.active, []);
+  assert.equal(st.delegate.executionsAuthorized, 0);
+
+  const nav = await shareFixture(t);
+  assert.equal(nav.bg.handleContentMessage(wmSnapMsg([WM_SALUDAR]), sender()), "accepted");
+  assert.ok(await waitFor(() => nav.bg.getState().lastHostReply?.type === "accepted"));
+  nav.bg.handleTabUpdated(TAB.id, { status: "loading" }, { id: TAB.id, url: "https://app.example/new" });
+  assert.equal(nav.bg.getState().sharing, false);
+  assert.equal(nav.bg.handleContentMessage(wmSnapMsg([WM_SALUDAR]), sender()), "no-active-grant",
+    "tras navegar el documento viejo no recupera vigencia");
+  const stNav = await hostStatus(nav.host);
+  assert.equal(stNav.sharing, false);
+  assert.deepEqual(stNav.webmcp.active, []);
+  assert.equal(stNav.delegate.executionsAuthorized, 0);
+});
+
 test("panel: muestra origen, documento, capacidades y cobertura (AC#1)", async () => {
   const g = loadModule(`${EXT}popup.js`);
   const text = g.__begiraPopup.renderStateText({
