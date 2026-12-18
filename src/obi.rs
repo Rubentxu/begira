@@ -136,7 +136,7 @@
 //! arriba.
 
 use crate::evidence::json_string;
-use crate::ontology::{export_json, Classified, ClassifiedEntry};
+use crate::ontology::{export_json, BasisRef, Classified, ClassifiedEntry};
 
 /// Longitud máxima de la identidad del servicio objetivo o de la
 /// etiqueta del productor (mismo criterio que los nombres OTLP).
@@ -552,7 +552,10 @@ fn freshness_fields(
 /// de la ventana, no presencia comprobada); `origin_verified`
 /// y la base observada del productor, comprobados por la
 /// entrega en ámbito aceptada; la identidad declarada por el
-/// operador, ausente declarada.
+/// operador, ausente declarada. Desde BEG-112 cada base es una
+/// referencia tipada registrada en `BASIS_REGISTRY` (la
+/// descripción visible sale del registro); los niveles y
+/// valores exportados no cambian respecto a BEG-107.
 pub fn ontology_entries_at(
     config: &ObiConfig,
     counters: &ObiCounters,
@@ -564,11 +567,11 @@ pub fn ontology_entries_at(
     let producer_source = match source {
         ProducerSource::Observed => Classified::verified(
             source.as_str(),
-            "evidencia: entrega en ámbito aceptada por el endpoint autorizado",
+            BasisRef::evidence("obi.in_scope_delivery"),
         ),
         _ => Classified::deduced(
             source.as_str(),
-            "regla producer_source_of sobre declaración y evidencia; lo declarado no se presenta observado",
+            BasisRef::rule("obi.producer_source_of"),
         ),
     };
     vec![
@@ -585,7 +588,7 @@ pub fn ontology_entries_at(
         producer_source.to_entry("producer_source"),
         Classified::verified(
             verified,
-            "verificación en la ingesta: accepted>0 con sello de llegada por el endpoint autorizado",
+            BasisRef::evidence("obi.ingest_verification"),
         )
         .to_entry("origin_verified"),
         Classified::verified(
@@ -594,47 +597,47 @@ pub fn ontology_entries_at(
             } else {
                 None
             },
-            "mismo servicio cuya entrega en ámbito verificó el origen",
+            BasisRef::evidence("obi.verified_origin_service"),
         )
         .to_entry("verified_origin_service"),
         Classified::observed(
             counters.accepted,
-            "fuente: contador almacenado de entregas OBI en ámbito aceptadas",
+            BasisRef::source("obi.accepted_obi_spans"),
         )
         .to_entry("accepted_obi_spans"),
         Classified::observed(
             counters.out_of_scope,
-            "fuente: contador almacenado de entregas OBI omitidas por ámbito",
+            BasisRef::source("obi.omitted_out_of_scope_spans"),
         )
         .to_entry("omitted_out_of_scope_spans"),
         Classified::observed(
             counters.last_accepted_unix_ms,
-            "fuente: sello civil de llegada almacenado (solo contexto, BEG-100)",
+            BasisRef::source("obi.last_sample_unix_ms"),
         )
         .to_entry("last_sample_at_unix_ms"),
         Classified::observed(
             counters.last_accepted_monotonic_ms,
-            "fuente: sello monotónico de llegada almacenado",
+            BasisRef::source("obi.last_sample_monotonic_ms"),
         )
         .to_entry("last_sample_at_monotonic_ms"),
         Classified::deduced(
             last_sample_age_ms(counters, now_mono_ms),
-            "regla: now_mono_ms - último sello monotónico; sin sello, indeterminada (fail-closed)",
+            BasisRef::rule("obi.last_sample_age"),
         )
         .to_entry("last_sample_age_ms"),
         Classified::deduced(
             availability_of(config, counters, now_mono_ms).as_str(),
-            "regla: ventana de recencia declarada sobre la edad monotónica; Begira nunca sondea al productor",
+            BasisRef::rule("obi.availability_window"),
         )
         .to_entry("availability"),
         Classified::deduced(
             state.as_str(),
-            "regla state_of(configuración, contadores, reloj monotónico)",
+            BasisRef::rule("obi.state_of"),
         )
         .to_entry("state"),
         Classified::deduced(
             state == ObiState::ProducerDetected,
-            "regla: estado producer_detected = entrega reciente dentro de la ventana, no prueba de vida actual",
+            BasisRef::rule("obi.producer_detected"),
         )
         .to_entry("producer_detected"),
     ]
