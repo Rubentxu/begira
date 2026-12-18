@@ -190,6 +190,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+use crate::capsule::CapsuleItem;
+use crate::decision::DecisionQuestion;
 use crate::jsonwire::{
     obj_get, obj_get_bool, obj_get_str, parse_json, render, render_error, render_notification,
     render_request, render_result, Json,
@@ -1019,10 +1021,7 @@ fn send_line(stdin: &mut ChildStdin, line: &str) -> bool {
 /// Notificación ACP `session/cancel` (sin `id`): la única señal de
 /// cancelación del protocolo en uso. Enviarla jamás abre un turno.
 fn send_cancel_notification(stdin: &mut ChildStdin, session_id: &str) -> bool {
-    let cancel = render_notification(
-        "session/cancel",
-        Json::Obj(vec![("sessionId".into(), Json::Str(session_id.into()))]),
-    );
+    let cancel = render_escalation_cancel(session_id);
     send_line(stdin, &cancel)
 }
 
@@ -1116,6 +1115,52 @@ pub fn cancellation_state(cancel_requested: bool, stop_reason: Option<&str>) -> 
     } else {
         "requested_unconfirmed"
     }
+}
+
+/// Prompt de diagnostico System 2 (BEG-129, puro): el texto
+/// que un agente ACP recibiria en un `session/prompt` para un
+/// caso ambiguo. Lleva solo los resumenes de capsula ya
+/// resueltos por el ledger (con su nivel y su base, via
+/// `summary_json`) y las preguntas del lote; nunca el detalle
+/// ampliable ni elementos no referenciados. La autoridad del
+/// turno humano no se menciona como permiso: el prompt solo
+/// pide el lote tipado, y abstenerse es valido.
+pub fn render_escalation_prompt(
+    case_id: &str,
+    revision: u64,
+    items: &[CapsuleItem],
+    questions: &[DecisionQuestion],
+) -> String {
+    let mut out = format!("begira-system2-diagnosis case={case_id} revision={revision}\n");
+    out.push_str("contexto capsula (resumenes con nivel y base):\n");
+    for item in items {
+        out.push_str(&format!("- {}\n", item.summary_json()));
+    }
+    out.push_str("preguntas:\n");
+    for question in questions {
+        out.push_str(&format!(
+            "- id={} rule={} kind={}\n",
+            question.id,
+            question.ask.rule_id,
+            question.ask.kind.label()
+        ));
+    }
+    out.push_str(
+        "responde el lote tipado; abstenerse por pregunta es valido; \
+         la autoridad del turno humano no se toca\n",
+    );
+    out
+}
+
+/// Notificacion ACP `session/cancel` de un escalado (BEG-129):
+/// mismo sobre que `send_cancel_notification` (sin `id`), para
+/// que el ledger de escalado y el turno interactivo compartan
+/// exactamente una forma de cancelacion, que jamas abre turno.
+pub fn render_escalation_cancel(session_id: &str) -> String {
+    render_notification(
+        "session/cancel",
+        Json::Obj(vec![("sessionId".into(), Json::Str(session_id.into()))]),
+    )
 }
 
 /// Mensaje entrante ya clasificado por su forma JSON-RPC.
@@ -2745,5 +2790,51 @@ mod tests {
                 i + 1
             );
         }
+    }
+
+    #[test]
+    fn escalation_prompt_carries_only_summaries_with_level_and_basis() {
+        // BEG-129: el prompt System 2 lleva el resumen con
+        // nivel+base del item referenciado y la pregunta; el
+        // detalle ampliable jamas viaja en el prompt.
+        use crate::capsule::CapsuleItem;
+        use crate::decision::{DecisionAsk, DecisionQuestion, QuestionKind};
+        use crate::ontology::{BasisRef, ObservationLevel};
+        let item = CapsuleItem {
+            reference: "e-1".to_string(),
+            kind: "entity",
+            level: Some(ObservationLevel::Observed),
+            basis: BasisRef::source("situation.feed"),
+            absent_reason: None,
+            subject: None,
+            summary: "\"entity_id\":\"app\"".to_string(),
+            detail: "\"detalle\":\"SECRETO-DETALLE\"".to_string(),
+        };
+        let question = DecisionQuestion {
+            id: "q1".to_string(),
+            ask: DecisionAsk {
+                rule_id: "reflex.operation_timeout".to_string(),
+                kind: QuestionKind::Bool,
+            },
+            context: None,
+        };
+        let prompt = render_escalation_prompt("case-1", 7, &[item], &[question]);
+        assert!(prompt.contains("\"ref\":\"e-1\""), "{prompt}");
+        assert!(prompt.contains("\"level\":\"observed\""), "{prompt}");
+        assert!(prompt.contains("situation.feed"), "{prompt}");
+        assert!(prompt.contains("id=q1"), "{prompt}");
+        assert!(prompt.contains("revision=7"), "{prompt}");
+        assert!(!prompt.contains("SECRETO-DETALLE"), "{prompt}");
+        assert!(!prompt.contains("\"detail\""), "{prompt}");
+    }
+
+    #[test]
+    fn escalation_cancel_is_notification_without_id() {
+        // BEG-129: la cancelacion de un escalado es la misma
+        // notificacion session/cancel sin id del turno ACP.
+        let line = render_escalation_cancel("sess-9");
+        assert!(line.contains("\"method\":\"session/cancel\""), "{line}");
+        assert!(line.contains("\"sessionId\":\"sess-9\""), "{line}");
+        assert!(!line.contains("\"id\":"), "{line}");
     }
 }

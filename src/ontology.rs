@@ -285,6 +285,8 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     reg(BasisKind::Rule, "decision.local-deterministic@v1", "regla DecisionProvider: salida probabilistica deducida del proveedor local determinista version 1, con distribucion, version, revision, TTL declarados, coste cero y calibracion desconocida; nunca hecho verificado ni permiso de actuacion"),
     reg(BasisKind::Rule, "decision.local-classifier@v1", "regla DecisionProvider: salida probabilistica deducida del clasificador local de salida restringida version 1 (logistico/softmax fijo sobre senales declaradas, abstencion sin cobertura o bajo confianza minima, coste cero, calibracion desconocida); nunca hecho verificado ni permiso de actuacion"),
     reg(BasisKind::Rule, "decision.jev@v1", "regla DecisionProvider: salida probabilistica deducida del adaptador Jev (TypeSafe System One) version 1 tras opt-in explicito y credencial del operador, con distribucion, version, revision, TTL y coste declarados por el sobre; sin opt-in/credencial/endpoint el adaptador declara NOT_RUN y se abstiene; nunca hecho verificado ni permiso de actuacion"),
+    // system2: doble ACP etiquetado del escalado (BEG-129); un agente ACP real llevara su propia fila por identidad y version.
+    reg(BasisKind::Rule, "decision.system2-acp-double@v1", "regla DecisionProvider: salida probabilistica deducida del doble ACP etiquetado de System 2 version 1 (escalado con contexto minimo de capsula, presupuesto, deduplicacion, cancelacion y caducidad); nunca hecho verificado ni permiso de actuacion"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -778,6 +780,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "situation", coverage: Coverage::AbsentDeclared, note: "decisión BEG-121: absent_declared — situación incremental sobre este contrato (entidades/relaciones con revisión, vigencia y cobertura); no emite observaciones de adaptador, proyecta vistas propias ya validadas contra el registro" },
     AdapterInventory { adapter: "serve", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — servidor de sesión que posee el comando y el socket; infraestructura, no adaptador de observación" },
     AdapterInventory { adapter: "shoulder", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador de lectura de una sesión de Shoulder ya compartida; adopción diferida, su salida sigue sin nivel afirmado" },
+    AdapterInventory { adapter: "system2", coverage: Coverage::AbsentDeclared, note: "decisión BEG-129: absent_declared — ledger de escalado de incertidumbre a System 2 sobre ACP con contexto mínimo de cápsula y candidatos deducidos de BEG-127 (base decision.system2-acp-double registrada); no emite observaciones de adaptador" },
     AdapterInventory { adapter: "tabhost", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — campos propios sin nivel; el catálogo webmcp embebido sí clasifica con referencias registradas" },
     AdapterInventory { adapter: "turn", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — turno único de escritura revocable (BEG-022); régimen de autorización propio, no observación" },
     AdapterInventory { adapter: "uat", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — recorrido UAT con evidencia mínima por caso e informe propio; no es exportación clasificada" },
@@ -1036,7 +1039,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 44);
+        assert_eq!(ADAPTER_INVENTORY.len(), 45);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1055,7 +1058,8 @@ mod tests {
                     || row.note.contains("decisión BEG-122")
                     || row.note.contains("decisión BEG-124")
                     || row.note.contains("decisión BEG-126")
-                    || row.note.contains("decisión BEG-127"),
+                    || row.note.contains("decisión BEG-127")
+                    || row.note.contains("decisión BEG-129"),
                 "{row:?}"
             );
             match row.coverage {
