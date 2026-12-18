@@ -32,6 +32,12 @@
 //   en la salida TAP de esta versión. Tras ejecutar, los nombres
 //   ejecutados se cotejan como multiconjunto contra los declarados
 //   del nivel, como segunda guarda.
+// - En el nivel puro comprueba, antes de ejecutar ningún caso, la
+//   deriva de contratos (BEG-111): regenera docs/contratos.md desde
+//   las fuentes (generar-contratos.mjs) y lo compara con el texto
+//   commiteado. Si difiere —p. ej. un mensaje nuevo en el contrato
+//   sin regenerar— el nivel puro queda fallida con 0 ejecutadas,
+//   nombrando la primera divergencia, igual que con el manifiesto.
 // - Comprueba el binario UNA vez por corrida (BEGIRA_BIN, si no
 //   target/debug/begira local, si no el target-dir de «cargo metadata»
 //   resuelto una sola vez). Si falta o no es ejecutable, el nivel de
@@ -81,6 +87,7 @@ import { hostname, cpus } from "node:os";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DOC_REL, diferencias, generarContratos } from "./generar-contratos.mjs";
 
 const LAB = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(LAB, "..", "..");
@@ -333,6 +340,51 @@ function verificarDescubrimiento(nivel, manifiesto, bin) {
   return null;
 }
 
+// Comprobación de deriva de contratos (BEG-111), solo en el nivel
+// puro. Devuelve
+// el objeto de fallo si lo regenerado difiere de lo commiteado;
+// null si cuadra. Nunca aprueba por defecto: un error al generar o
+// un documento ausente es fallo, no silencio.
+let contratosCache = null;
+
+function verificarContratos() {
+  if (contratosCache) return contratosCache;
+  try {
+    const { texto } = generarContratos(ROOT);
+    const rutaDoc = join(ROOT, DOC_REL);
+    if (!existsSync(rutaDoc)) {
+      contratosCache = {
+        nivel: "puro", fichero: DOC_REL, prueba: null,
+        tipo: "deriva-contratos",
+        detalle: `falta el documento commiteado ${DOC_REL}; `
+          + "regenera con «node lab/042-puertas/generar-contratos.mjs» y commitea el resultado.",
+      };
+      return contratosCache;
+    }
+    const commiteado = readFileSync(rutaDoc, "utf8");
+    contratosCache = commiteado === texto
+      ? null
+      : {
+          nivel: "puro", fichero: DOC_REL, prueba: null,
+          tipo: "deriva-contratos",
+          detalle: `deriva de contratos: ${DOC_REL} difiere de lo regenerado desde las fuentes. `
+            + `Primeras divergencias: ${diferencias(texto, commiteado).slice(0, 6).join(" | ")}. `
+            + "Si el cambio de contrato es intencionado, regenera con "
+            + "«node lab/042-puertas/generar-contratos.mjs» y commitea el documento; "
+            + "mientras tanto la corrida no ejecuta el nivel puro.",
+        };
+    return contratosCache;
+  } catch (e) {
+    contratosCache = {
+      nivel: "puro", fichero: DOC_REL, prueba: null,
+      tipo: "deriva-contratos",
+      detalle: `no se pudieron regenerar los contratos: ${e.message} `
+        + "La corrida no puede verificar la deriva y se marca fallida; nunca se aprueba por defecto.",
+    };
+    return contratosCache;
+  }
+}
+
 function cargarManifiesto() {
   const m = JSON.parse(readFileSync(MANIFEST, "utf8"));
   const vistos = new Map();
@@ -406,6 +458,31 @@ function ejecutarNivel(nivel, manifiesto, bin) {
   const t0 = Date.now();
   const ficheros = Object.entries(manifiesto.niveles[nivel].ficheros);
   const declarados = nombresDeclaradosPorFichero(manifiesto);
+  // BEG-111: la deriva de contratos se comprueba en el nivel puro,
+  // antes que nada; si difiere, no se ejecuta ningún caso del nivel.
+  let infoContratos = null;
+  if (nivel === "puro") {
+    const falloContratos = verificarContratos();
+    if (falloContratos) {
+      return {
+        estado: "fallida",
+        pruebas_planificadas: manifiesto.niveles[nivel].esperadas,
+        pruebas_ejecutadas: 0,
+        aprobadas: 0, fallidas: 0, bloqueadas: 0,
+        duracion_ms: Date.now() - t0,
+        ficheros: [],
+        contratos: { verificado: false, documento: DOC_REL },
+        descubrimiento: {
+          verificado: false,
+          ficheros_comprobados: [...declarados.keys()],
+          duracion_ms: null,
+          reutilizado: false,
+        },
+        fallo: falloContratos,
+      };
+    }
+    infoContratos = { verificado: true, documento: DOC_REL };
+  }
   let falloDescubrimiento = null;
   try {
     falloDescubrimiento = verificarDescubrimiento(nivel, manifiesto, bin);
@@ -578,6 +655,7 @@ function ejecutarNivel(nivel, manifiesto, bin) {
     duracion_ms: Date.now() - t0,
     costes_pruebas: costesPruebas,
     ficheros: detalle,
+    ...(infoContratos ? { contratos: infoContratos } : {}),
     descubrimiento: {
       verificado: true,
       ficheros_comprobados: [...declarados.keys()],
@@ -858,6 +936,9 @@ function imprimirResumen(informe) {
       + `ejecutadas=${n.pruebas_ejecutadas} aprobadas=${n.aprobadas} fallidas=${n.fallidas} `
       + `bloqueadas=${n.bloqueadas} duracion_ms=${n.duracion_ms}`,
     );
+    if (n.contratos) {
+      console.log(`    contratos(${n.contratos.documento}): verificado=${n.contratos.verificado}`);
+    }
     if (n.fallo) {
       console.log(`    primer fallo útil: fichero=${n.fallo.fichero} prueba=${n.fallo.prueba ?? "-"} detalle=${n.fallo.detalle}`);
     }
