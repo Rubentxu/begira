@@ -1386,7 +1386,9 @@ fn cmd_acp(args: &[String]) -> i32 {
     };
     // Presentación en vivo (BEG-060): cada línea se imprime y vacía
     // al llegar, en orden de llegada; la persona puede reaccionar
-    // (p. ej. Ctrl-C → SIGINT → session/cancel) antes del fin.
+    // (p. ej. Ctrl-C → SIGINT → session/cancel) antes del fin. El
+    // agente corre en su propio grupo de proceso y la intención de
+    // cancelar sobrevive a un EOF (BEG-080, en `acp::run_turn`).
     let mut stdout = std::io::stdout().lock();
     let report = acp::run_turn(&cfg, &mut |line: &str| {
         use std::io::Write as _;
