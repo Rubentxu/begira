@@ -93,6 +93,31 @@
 //!   `invalid_parent_reference`, distinta de `missing_parent`
 //!   (padre válido aún no presente) y de `spans_overflow_dropped`
 //!   (traza truncada por la cota por traza).
+//! - **Calidad antes que camino crítico** (BEG-097): un enlace
+//!   presente pero mal formado (`invalid_link_reference`,
+//!   contada en la ingesta solo para tramos conservados), un
+//!   padre que es el propio tramo (`self_parent_reference`) y
+//!   un ciclo de padres de longitud ≥2 (`parent_cycle`) se
+//!   declaran en el resumen ligero y en el detalle con el mismo
+//!   vocabulario, antes de interpretar segmentos; la arista de
+//!   un nodo en ciclo (o con padre propio) no cuenta como
+//!   hijo para el tiempo propio, para que su tramo no se reste
+//!   a sí mismo ni a su pareja de ciclo. Abrir el
+//!   detalle descarta los intervalos disjuntos antes de comparar
+//!   ancestros (barrido por inicio con conjunto activo: solo se
+//!   visitan pares candidatos solapados en el tiempo, y la
+//!   comparación de ancestros es O(1) sobre un índice por
+//!   intervalos de recorrido, sin motor de grafos); el listado
+//!   sigue sin examinar pares. Límites declarados del detalle:
+//!   a lo sumo `MAX_DETAIL_OVERLAPS` solapamientos listados y
+//!   `MAX_DETAIL_PAIR_EXAMINATIONS` pares candidatos
+//!   examinados; al excederlos se detiene el barrido y se
+//!   declara `detail_overlaps_truncated` (el total de
+//!   solapamiento cubre entonces solo lo visitado). Los demás
+//!   bloques del detalle son lineales en la instantánea acotada
+//!   (`MAX_SPANS_PER_TRACE`): segmentos, filas por tramo y
+//!   huecos (con mapas por extremo, sin barrer la traza por
+//!   hueco).
 //!
 //! Todo vive en memoria mientras viva el supervisor (como la
 //! ventana de evidencia y el correlador). Sin dependencias: el
@@ -121,6 +146,14 @@ pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// se cuentan en el acuse (`dropped_spans`).
 pub const MAX_TRACES: usize = 256;
 pub const MAX_SPANS_PER_TRACE: usize = 4096;
+/// Límites declarados del detalle (BEG-097): solapamientos
+/// listados en la explicación y pares candidatos (solapados en
+/// el tiempo tras el barrido) examinados al abrirla. Al
+/// excederlos el barrido se detiene y se declara
+/// `detail_overlaps_truncated`; el corpus pequeño, muy por
+/// debajo de ambos, conserva sus resultados intactos.
+pub const MAX_DETAIL_OVERLAPS: usize = 4096;
+pub const MAX_DETAIL_PAIR_EXAMINATIONS: u64 = 1_048_576;
 /// Tope de tramos por carga.
 const MAX_SPANS: usize = 10_000;
 /// Longitud máxima conservada de nombres (servicio, ámbito, tramo).
@@ -638,6 +671,10 @@ struct TraceData {
     max_end_ns: Option<u64>,
     root_count: usize,
     invalid_parent_count: usize,
+    /// Enlaces presentes pero mal formados en tramos conservados
+    /// (BEG-097): contada en la ingesta, como el padre inválido,
+    /// para que el resumen ligero la declare sin reexplicar.
+    invalid_link_count: usize,
     dangling_parents: HashSet<String>,
 }
 
@@ -655,6 +692,7 @@ impl TraceData {
             max_end_ns: None,
             root_count: 0,
             invalid_parent_count: 0,
+            invalid_link_count: 0,
             dangling_parents: HashSet::new(),
         }
     }
@@ -828,8 +866,11 @@ impl TraceStore {
         self.counters.explain_calls.load(Ordering::Relaxed)
     }
 
-    /// Pares de tramos examinados por el explicador completo:
-    /// solapamiento entre tramos y cruce OBI×SDK (BEG-064).
+    /// Pares candidatos realmente visitados por el explicador
+    /// completo (BEG-097): solo pares solapados en el tiempo
+    /// tras descartar los disjuntos en el barrido, hasta el
+    /// límite declarado del detalle. El cruce OBI×SDK ya no
+    /// visita pares (uniones fusionadas por servicio).
     pub fn pair_examination_count(&self) -> u64 {
         self.counters.pair_examinations.load(Ordering::Relaxed)
     }
@@ -1121,7 +1162,20 @@ impl TraceStore {
             }
         }
         // Enlaces: solo traceId/spanId; sus atributos caen enteros.
+        // Un enlace presente pero mal formado se cuenta además
+        // para la marca de calidad de la traza (BEG-097), igual
+        // que la referencia de padre inválida.
         let mut links = Vec::new();
+        let mut invalid_links = 0usize;
+        // `links` presente pero no-lista (salvo nulo, que cuenta
+        // como ausente) es también un enlace inválido.
+        match span.get("links") {
+            Some(Json::Arr(_)) | None | Some(Json::Null) => {}
+            Some(_) => {
+                counters.fields += 1;
+                invalid_links += 1;
+            }
+        }
         if let Some(list) = span.get("links").and_then(Json::as_arr) {
             for link in list {
                 count_attrs(link.get("attributes"), &mut counters);
@@ -1138,7 +1192,10 @@ impl TraceStore {
                         trace_id: t,
                         span_id: s,
                     }),
-                    _ => counters.fields += 1,
+                    _ => {
+                        counters.fields += 1;
+                        invalid_links += 1;
+                    }
                 }
             }
         }
@@ -1229,6 +1286,9 @@ impl TraceStore {
             Some(current) => current.max(end_ns),
             None => end_ns,
         });
+        if invalid_links > 0 {
+            trace.invalid_link_count += invalid_links;
+        }
         if sanitized.parent_invalid {
             trace.invalid_parent_count += 1;
         } else {
@@ -1425,6 +1485,163 @@ fn is_ancestor(
     false
 }
 
+/// Índice de ancestros en O(1) por consulta (BEG-097): un
+/// recorrido DFS del bosque de padres efectivos asigna a cada
+/// tramo un intervalo `[tin, tout)` y su árbol, de modo que
+/// `maybe` es ancestro estricto de `span` si su intervalo lo
+/// contiene en el mismo árbol. Los tramos cuyo camino de padres
+/// entra en un ciclo (incluido el padre propio, un anillo de
+/// longitud 1) conservan exactamente la semántica del paseo
+/// protegido `is_ancestor`: sus ancestros son los del camino
+/// hasta la entrada del anillo más todos los nodos del anillo
+/// alcanzado. Sin esto, un par candidato ya solapado en el
+/// tiempo podía costar un paseo por la cadena de padres (y una
+/// asignación por llamada); con esto, la comparación es un par
+/// de lecturas de vectores ya construidos en O(n). No es un
+/// motor de grafos: dos pases lineales sobre el índice por ID
+/// ya existente. El test de equivalencia contra `is_ancestor`
+/// en grafos pequeños con ciclos, padres propios y padres
+/// ausentes fija la equivalencia.
+struct AncestorIndex {
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+    tree: Vec<usize>,
+    /// Anillo alcanzado siguiendo padres, si el camino entra en
+    /// un ciclo; `ring_of` es el anillo propio de cada nodo que
+    /// forma parte de uno.
+    comp_ring: Vec<Option<usize>>,
+    ring_of: Vec<Option<usize>>,
+    self_parent: bool,
+    has_parent_cycle: bool,
+}
+
+impl AncestorIndex {
+    fn build(spans: &[SanitizedSpan], by_id: &HashMap<String, usize>) -> Self {
+        let n = spans.len();
+        let orig_parent: Vec<Option<usize>> = spans
+            .iter()
+            .map(|s| {
+                s.parent_span_id
+                    .as_ref()
+                    .and_then(|p| by_id.get(p).copied())
+            })
+            .collect();
+        let self_parent = (0..n).any(|i| orig_parent[i] == Some(i));
+        // Anillos del grafo funcional de padres (sellos por paseo).
+        let mut comp_ring: Vec<Option<usize>> = vec![None; n];
+        let mut ring_of: Vec<Option<usize>> = vec![None; n];
+        let mut rings: Vec<Vec<usize>> = Vec::new();
+        let mut finished = vec![false; n];
+        let mut stamp = vec![0u32; n];
+        let mut pos = vec![-1i32; n];
+        let mut mark = 0u32;
+        for start in 0..n {
+            if finished[start] {
+                continue;
+            }
+            mark += 1;
+            let mut path: Vec<usize> = Vec::new();
+            let mut found_ring: Option<usize> = None;
+            let mut inherit_ring: Option<usize> = None;
+            let mut current = Some(start);
+            while let Some(idx) = current {
+                if finished[idx] {
+                    inherit_ring = comp_ring[idx];
+                    break;
+                }
+                if stamp[idx] == mark {
+                    let ring = path[pos[idx] as usize..].to_vec();
+                    let rid = rings.len();
+                    for &rn in &ring {
+                        ring_of[rn] = Some(rid);
+                    }
+                    rings.push(ring);
+                    found_ring = Some(rid);
+                    break;
+                }
+                stamp[idx] = mark;
+                pos[idx] = path.len() as i32;
+                path.push(idx);
+                current = orig_parent[idx];
+            }
+            if let Some(r) = found_ring.or(inherit_ring) {
+                for &p in &path {
+                    comp_ring[p] = Some(r);
+                }
+            }
+            for &p in &path {
+                finished[p] = true;
+                pos[p] = -1;
+            }
+        }
+        let has_parent_cycle = rings.iter().any(|r| r.len() >= 2);
+        // Bosque efectivo: sin la arista de cada nodo de anillo
+        // hacia su sucesor (y sin el padre propio); los demás
+        // alimentan el árbol de su nodo de anillo de entrada.
+        let mut ep_children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut is_root = vec![true; n];
+        for (i, parent) in orig_parent.iter().enumerate() {
+            if ring_of[i].is_none() {
+                if let Some(p) = parent {
+                    if *p != i {
+                        is_root[i] = false;
+                        ep_children[*p].push(i);
+                    }
+                }
+            }
+        }
+        // DFS iterativo: el subárbol de `node` ocupa `[tin, tout)`.
+        let mut tin = vec![0u32; n];
+        let mut tout = vec![0u32; n];
+        let mut tree = vec![usize::MAX; n];
+        let mut timer = 0u32;
+        let mut stack: Vec<(usize, usize, bool)> = Vec::new();
+        for root in (0..n).rev() {
+            if is_root[root] {
+                stack.push((root, root, false));
+            }
+        }
+        while let Some((node, root, entered)) = stack.pop() {
+            if entered {
+                tout[node] = timer;
+                continue;
+            }
+            tin[node] = timer;
+            timer += 1;
+            tree[node] = root;
+            stack.push((node, root, true));
+            for &child in ep_children[node].iter().rev() {
+                stack.push((child, root, false));
+            }
+        }
+        Self {
+            tin,
+            tout,
+            tree,
+            comp_ring,
+            ring_of,
+            self_parent,
+            has_parent_cycle,
+        }
+    }
+
+    /// Ancestro estricto, con la misma semántica que el paseo
+    /// `is_ancestor` sobre los padres ya conocidos.
+    fn is_ancestor(&self, maybe_ancestor: usize, span: usize) -> bool {
+        if let Some(r) = self.comp_ring[span] {
+            if self.ring_of[maybe_ancestor] == Some(r) {
+                return true;
+            }
+        }
+        if maybe_ancestor == span {
+            return false;
+        }
+        self.tree[maybe_ancestor] == self.tree[span]
+            && self.tin[maybe_ancestor] <= self.tin[span]
+            && self.tin[span] < self.tout[maybe_ancestor]
+    }
+}
+
 /// Añade un motivo de parcialidad sin duplicar.
 fn push_reason(reasons: &mut Vec<&'static str>, reason: &'static str) {
     if !reasons.contains(&reason) {
@@ -1436,14 +1653,19 @@ fn push_reason(reasons: &mut Vec<&'static str>, reason: &'static str) {
 /// (BEG-064), en un único orden para que ambos coincidan: los
 /// declarados en la ingesta primero; después, distinguidos, el
 /// padre válido ausente (`missing_parent`), la referencia de
-/// padre inválida (`invalid_parent_reference`), la raíz ausente
-/// o múltiple y el destino de enlace ausente. La traza truncada
-/// por cota ya llega declarada en la ingesta como
-/// `spans_overflow_dropped`.
+/// padre inválida (`invalid_parent_reference`), el enlace
+/// inválido (`invalid_link_reference`, BEG-097), el padre
+/// propio (`self_parent_reference`) y el ciclo de padres
+/// (`parent_cycle`), la raíz ausente o múltiple y el destino de
+/// enlace ausente. La traza truncada por cota ya llega declarada
+/// en la ingesta como `spans_overflow_dropped`.
 fn base_partial_reasons(
     hints: &[&'static str],
     missing_parent: bool,
     invalid_parent: bool,
+    invalid_link: bool,
+    self_parent: bool,
+    parent_cycle: bool,
     root_count: usize,
     no_spans: bool,
     link_target_missing: bool,
@@ -1455,6 +1677,15 @@ fn base_partial_reasons(
     }
     if invalid_parent {
         push_reason(&mut reasons, "invalid_parent_reference");
+    }
+    if invalid_link {
+        push_reason(&mut reasons, "invalid_link_reference");
+    }
+    if self_parent {
+        push_reason(&mut reasons, "self_parent_reference");
+    }
+    if parent_cycle {
+        push_reason(&mut reasons, "parent_cycle");
     }
     if no_spans || root_count == 0 {
         push_reason(&mut reasons, "root_missing");
@@ -1483,11 +1714,18 @@ fn base_partial_reasons(
 /// examina pares de tramos, no cuenta solapamientos y no
 /// serializa ningún tramo; de los huecos solo conserva el
 /// intervalo, porque el resumen declara únicamente su duración.
-fn longest_segment_light(spans: &[SanitizedSpan]) -> Option<Segment> {
+fn longest_segment_light(spans: &[SanitizedSpan], shape: &AncestorIndex) -> Option<Segment> {
     let mut children: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, span) in spans.iter().enumerate() {
-        if let Some(parent) = &span.parent_span_id {
-            children.entry(parent.clone()).or_default().push(idx);
+        // La arista de un nodo de anillo hacia su sucesor (ciclo
+        // o padre propio) no es una relación padre-hijo para el
+        // tiempo propio: sin excluirla, el tramo se restaría a
+        // sí mismo o a su pareja de ciclo y desaparecería del
+        // más largo (BEG-097). La marca va aparte.
+        if shape.ring_of[idx].is_none() {
+            if let Some(parent) = &span.parent_span_id {
+                children.entry(parent.clone()).or_default().push(idx);
+            }
         }
     }
     let mut candidates: Vec<Segment> = Vec::new();
@@ -1827,6 +2065,9 @@ pub struct TraceSnapshot {
     pub duplicates: Vec<(String, u64)>,
     pub dropped: DropCounters,
     pub hints: Vec<&'static str>,
+    /// Enlaces mal formados en tramos conservados (BEG-097),
+    /// copiado del total mantenido en la ingesta.
+    pub invalid_link_count: usize,
     pub domain_link: Option<(InstanceId, OperationId)>,
     pub obi_omitted: u64,
     /// Cobertura OBI al copiar la instantánea (BEG-073):
@@ -1891,6 +2132,7 @@ impl TraceStore {
             duplicates,
             dropped: trace.dropped,
             hints: trace.hints.clone(),
+            invalid_link_count: trace.invalid_link_count,
             domain_link: trace.domain_link.clone(),
             obi_omitted: trace.obi_omitted,
             obi_target_service,
@@ -1924,12 +2166,20 @@ pub fn explain_snapshot(
         .map(|(idx, s)| (s.span_id.clone(), idx))
         .collect();
     let by_id = &by_id;
+    // Índice de ancestros O(1) y marcas de forma (padre propio,
+    // ciclo) compartidos por el barrido de solapamientos y los
+    // motivos de parcialidad (BEG-097).
+    let ancestors = AncestorIndex::build(spans, by_id);
 
         // Hijos directos por span e intervalos de la envolvente.
+        // Como en el pase ligero, la arista de anillo (ciclo o
+        // padre propio) no cuenta como hijo.
         let mut children: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, span) in spans.iter().enumerate() {
-            if let Some(parent) = &span.parent_span_id {
-                children.entry(parent.clone()).or_default().push(idx);
+            if ancestors.ring_of[idx].is_none() {
+                if let Some(parent) = &span.parent_span_id {
+                    children.entry(parent.clone()).or_default().push(idx);
+                }
             }
         }
         let envelope_ns = spans
@@ -1982,23 +2232,32 @@ pub fn explain_snapshot(
                 });
             }
         }
+        // Extremos por instante, ordenados una sola vez: antes
+        // cada hueco barría la traza entera buscando quién
+        // termina o empieza en su borde (O(huecos × tramos));
+        // ahora el coste es lineal más el tamaño de la salida.
+        let mut ends_at: HashMap<u64, Vec<String>> = HashMap::new();
+        let mut starts_at: HashMap<u64, Vec<String>> = HashMap::new();
+        for span in spans.iter() {
+            ends_at
+                .entry(span.end_ns)
+                .or_default()
+                .push(span.span_id.clone());
+            starts_at
+                .entry(span.start_ns)
+                .or_default()
+                .push(span.span_id.clone());
+        }
+        for ids in ends_at.values_mut().chain(starts_at.values_mut()) {
+            ids.sort();
+        }
         let mut gap_total_ns: u64 = 0;
         for pair in union.windows(2) {
             let (prev, next) = (pair[0], pair[1]);
             if next.start > prev.end {
                 gap_total_ns += next.start - prev.end;
-                let mut after: Vec<String> = spans
-                    .iter()
-                    .filter(|s| s.end_ns == prev.end)
-                    .map(|s| s.span_id.clone())
-                    .collect();
-                let mut before: Vec<String> = spans
-                    .iter()
-                    .filter(|s| s.start_ns == next.start)
-                    .map(|s| s.span_id.clone())
-                    .collect();
-                after.sort();
-                before.sort();
+                let after: Vec<String> = ends_at.get(&prev.end).cloned().unwrap_or_default();
+                let before: Vec<String> = starts_at.get(&next.start).cloned().unwrap_or_default();
                 segments.push(Segment::Gap {
                     start: prev.end,
                     end: next.start,
@@ -2020,33 +2279,70 @@ pub fn explain_snapshot(
         }
 
         // Solapamientos entre tramos sin relación ancestro/descendiente.
+        // Barrido por inicio con conjunto activo (BEG-097): un
+        // tramo expirado (`end <= inicio actual`) es disjunto de
+        // este y de todos los siguientes, así que se descarta
+        // antes de contar el par y antes de comparar ancestros.
+        // Solo se visitan los pares candidatos solapados en el
+        // tiempo; `pairs_examined` cuenta esos pares realmente
+        // visitados. La comparación de ancestros es el índice
+        // O(1) de arriba sobre un par que ya se sabe solapado.
+        // Límites declarados: `MAX_DETAIL_OVERLAPS` listados y
+        // `MAX_DETAIL_PAIR_EXAMINATIONS` candidatos; al
+        // excederlos se detiene el barrido y se declara
+        // `detail_overlaps_truncated`.
         let mut overlaps: Vec<(String, String, u64)> = Vec::new();
         let mut overlap_intervals: Vec<Interval> = Vec::new();
-        for i in 0..spans.len() {
-            for j in (i + 1)..spans.len() {
+        let mut overlaps_truncated = false;
+        let mut by_start: Vec<usize> = (0..spans.len()).collect();
+        by_start.sort_by(|&x, &y| {
+            (spans[x].start_ns, spans[x].end_ns, &spans[x].span_id)
+                .cmp(&(spans[y].start_ns, spans[y].end_ns, &spans[y].span_id))
+        });
+        let mut active: Vec<usize> = Vec::new();
+        'sweep: for &cur in &by_start {
+            let cur_start = spans[cur].start_ns;
+            active.retain(|&a| spans[a].end_ns > cur_start);
+            for pos in 0..active.len() {
+                let a = active[pos];
+                if pairs_examined >= MAX_DETAIL_PAIR_EXAMINATIONS {
+                    overlaps_truncated = true;
+                    break 'sweep;
+                }
                 pairs_examined += 1;
-                if is_ancestor(by_id, spans, &spans[i].span_id, j)
-                    || is_ancestor(by_id, spans, &spans[j].span_id, i)
-                {
+                let ia = Interval {
+                    start: spans[a].start_ns,
+                    end: spans[a].end_ns,
+                };
+                let ib = Interval {
+                    start: spans[cur].start_ns,
+                    end: spans[cur].end_ns,
+                };
+                let ns = intersect(ia, ib);
+                if ns == 0 {
                     continue;
                 }
-                let a = Interval {
-                    start: spans[i].start_ns,
-                    end: spans[i].end_ns,
-                };
-                let b = Interval {
-                    start: spans[j].start_ns,
-                    end: spans[j].end_ns,
-                };
-                let ns = intersect(a, b);
-                if ns > 0 {
-                    overlaps.push((spans[i].span_id.clone(), spans[j].span_id.clone(), ns));
-                    overlap_intervals.push(Interval {
-                        start: a.start.max(b.start),
-                        end: a.end.min(b.end),
-                    });
+                if ancestors.is_ancestor(a, cur) || ancestors.is_ancestor(cur, a) {
+                    continue;
                 }
+                if overlaps.len() >= MAX_DETAIL_OVERLAPS {
+                    overlaps_truncated = true;
+                    break 'sweep;
+                }
+                // Tupla en orden de ingesta, como el doble bucle
+                // histórico, para que el orden tras `sort` no cambie.
+                let (first, second) = if a < cur { (a, cur) } else { (cur, a) };
+                overlaps.push((
+                    spans[first].span_id.clone(),
+                    spans[second].span_id.clone(),
+                    ns,
+                ));
+                overlap_intervals.push(Interval {
+                    start: ia.start.max(ib.start),
+                    end: ia.end.min(ib.end),
+                });
             }
+            active.push(cur);
         }
         overlaps.sort();
         let overlap_total_ns: u64 = merge_intervals(overlap_intervals)
@@ -2164,11 +2460,17 @@ pub fn explain_snapshot(
             &snap.hints,
             missing_parent,
             invalid_parent,
+            snap.invalid_link_count > 0,
+            ancestors.self_parent,
+            ancestors.has_parent_cycle,
             roots,
             spans.is_empty(),
             links.iter().any(|l| !l.target_present),
             snap.obi_availability_unknown,
         );
+        if overlaps_truncated {
+            push_reason(&mut reasons, "detail_overlaps_truncated");
+        }
         let domain_link: Option<DomainLinkView> = match domain {
             Some(view) => Some(view.clone()),
             None => snap
@@ -2237,19 +2539,50 @@ pub fn explain_snapshot(
                 .count(),
             None => 0,
         };
+        // Solapamiento OBI∩SDK por servicio (BEG-097): la unión
+        // de las intersecciones por pares es exactamente la
+        // intersección de las uniones por procedencia y mismo
+        // servicio —otro servicio es identidad distinta y jamás
+        // se mezcla en la deduplicación del objetivo—, así que
+        // se calcula fusionando intervalos (O(n log n)) en vez
+        // de visitar el producto OBI×SDK y contar pares que
+        // ningún intervalo comparte. Mismo resultado, sin pares.
+        let mut obi_by_service: HashMap<Option<&str>, Vec<Interval>> = HashMap::new();
+        let mut sdk_by_service: HashMap<Option<&str>, Vec<Interval>> = HashMap::new();
+        for span in spans.iter() {
+            let iv = Interval {
+                start: span.start_ns,
+                end: span.end_ns,
+            };
+            match span.provenance {
+                Provenance::Obi => obi_by_service
+                    .entry(span.service.as_deref())
+                    .or_default()
+                    .push(iv),
+                Provenance::Sdk => sdk_by_service
+                    .entry(span.service.as_deref())
+                    .or_default()
+                    .push(iv),
+                Provenance::Unknown => {}
+            }
+        }
         let mut cross_intervals: Vec<Interval> = Vec::new();
-        for obi_span in spans.iter().filter(|s| s.provenance == Provenance::Obi) {
-            for sdk_span in spans.iter().filter(|s| s.provenance == Provenance::Sdk) {
-                pairs_examined += 1;
-                if obi_span.service != sdk_span.service {
-                    // Otro servicio: identidad distinta, no se
-                    // mezcla en la deduplicación del objetivo.
-                    continue;
-                }
-                let start = obi_span.start_ns.max(sdk_span.start_ns);
-                let end = obi_span.end_ns.min(sdk_span.end_ns);
-                if end > start {
-                    cross_intervals.push(Interval { start, end });
+        for (service, obi_ivs) in &obi_by_service {
+            if let Some(sdk_ivs) = sdk_by_service.get(service) {
+                let obi_union = merge_intervals(obi_ivs.clone());
+                let sdk_union = merge_intervals(sdk_ivs.clone());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < obi_union.len() && j < sdk_union.len() {
+                    let start = obi_union[i].start.max(sdk_union[j].start);
+                    let end = obi_union[i].end.min(sdk_union[j].end);
+                    if end > start {
+                        cross_intervals.push(Interval { start, end });
+                    }
+                    if obi_union[i].end <= sdk_union[j].end {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
                 }
             }
         }
@@ -2423,6 +2756,18 @@ impl TraceStore {
                 .map(|t| t.span_index.contains_key(&link.span_id))
                 .unwrap_or(false)
         });
+        // Marcas de forma del resumen (BEG-097) desde el mismo
+        // índice lineal sobre los tramos conservados: un pase
+        // O(n) sin pares, sin explicador y sin contar
+        // `pairs_examined`; el enlace inválido llega del total
+        // mantenido en la ingesta.
+        let shape_by_id: HashMap<String, usize> = trace
+            .spans
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.span_id.clone(), idx))
+            .collect();
+        let shape = AncestorIndex::build(&trace.spans, &shape_by_id);
         TraceSummary {
             trace_id: trace_id.to_string(),
             span_count: trace.spans.len(),
@@ -2430,13 +2775,16 @@ impl TraceStore {
                 &trace.hints,
                 !trace.dangling_parents.is_empty(),
                 trace.invalid_parent_count > 0,
+                trace.invalid_link_count > 0,
+                shape.self_parent,
+                shape.has_parent_cycle,
                 trace.root_count,
                 trace.spans.is_empty(),
                 link_target_missing,
                 self.obi_coverage_now(&trace.spans).5,
             ),
             envelope_ns,
-            longest: longest_segment_light(&trace.spans),
+            longest: longest_segment_light(&trace.spans, &shape),
             domain_link: trace.domain_link.clone(),
         }
     }
@@ -3659,6 +4007,422 @@ mod tests {
             summary.contains("\"domain_operation_unknown\""),
             "summary={summary}"
         );
+    }
+
+    // --- BEG-097: calidad de la traza antes que camino crítico ---
+
+    /// Traza de 4096 tramos de una forma (BEG-097):
+    /// `disjuntos` (raíces secuenciales sin solape), `anidados`
+    /// (la forma de BEG-064: raíz con hijos disjuntos dentro),
+    /// `cadena` (anidamiento profundo: cada tramo contiene al
+    /// siguiente y es hijo del anterior), `solapados` (cada
+    /// tramo solapa solo con el siguiente) y `todos_solapados`
+    /// (4096 raíces en el mismo intervalo: el detalle sin
+    /// límite enumeraría 8.388.608 pares).
+    fn beg097_store(shape: &str) -> TraceStore {
+        if shape == "anidados" {
+            return beg064_store(4096);
+        }
+        let mut spans = Vec::new();
+        for k in 0..4096u64 {
+            let id = format!("{:016x}", 0x1000 + k);
+            let (start, end) = match shape {
+                "disjuntos" => (k * 10, k * 10 + 5),
+                "solapados" => (k * 5, k * 5 + 10),
+                "todos_solapados" => (0, 1000),
+                "cadena" => (0, (4096 - k) * 10),
+                other => panic!("forma desconocida: {other}"),
+            };
+            let parent_id = if shape == "cadena" && k > 0 {
+                Some(format!("{:016x}", 0x1000 + k - 1))
+            } else {
+                None
+            };
+            spans.push(span_json(
+                TRACE_A,
+                &id,
+                parent_id.as_deref(),
+                "s",
+                start,
+                end,
+                "",
+            ));
+        }
+        let mut store = TraceStore::new();
+        store.ingest_json(payload(&spans, "svc").as_bytes()).unwrap();
+        store
+    }
+
+    /// AC1 (BEG-097): enlace inválido, padre propio y ciclo de
+    /// padres se declaran en el detalle y en el resumen ligero
+    /// del listado con el mismo vocabulario (el resumen del
+    /// detalle aparece tal cual en el listado), sin confundirse
+    /// entre sí ni con un destino válido ausente. Un enlace
+    /// válido a un destino presente no marca nada.
+    #[test]
+    fn beg097_marcas_calidad_en_resumen_y_detalle() {
+        let t_link = "11111111111111111111111111111111";
+        let t_self = "22222222222222222222222222222222";
+        let t_cycle = "33333333333333333333333333333333";
+        let t_target = "55555555555555555555555555555555";
+        let t_valid = "77777777777777777777777777777777";
+        let t_links_bad_type = "88888888888888888888888888888888";
+        let mut store = TraceStore::new();
+        // Enlace inválido: traceId no hexadecimal y spanId malo,
+        // en el mismo tramo raíz por lo demás limpio.
+        let bad_links = ",\"links\":[{\"traceId\":\"noeshexlink\",\"spanId\":\"00000000000000b1\"},{\"traceId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"spanId\":\"xyz\"}]";
+        store
+            .ingest_json(
+                payload(
+                    &[span_json(t_link, "00000000000000a0", None, "root", 0, 10, bad_links)],
+                    "svc",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        // Padre propio: el tramo es su propio padre.
+        store
+            .ingest_json(
+                payload(
+                    &[span_json(
+                        t_self,
+                        "00000000000000a0",
+                        Some("00000000000000a0"),
+                        "self",
+                        0,
+                        10,
+                        "",
+                    )],
+                    "svc",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        // Ciclo de dos padres mutuos.
+        store
+            .ingest_json(
+                payload(
+                    &[
+                        span_json(t_cycle, "00000000000000a0", Some("00000000000000b0"), "x", 0, 10, ""),
+                        span_json(t_cycle, "00000000000000b0", Some("00000000000000a0"), "y", 0, 10, ""),
+                    ],
+                    "svc",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        // Destino válido presente y enlace válido a él.
+        store
+            .ingest_json(
+                payload(
+                    &[span_json(t_target, "00000000000000b1", None, "target", 0, 10, "")],
+                    "svc",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let good_link = ",\"links\":[{\"traceId\":\"55555555555555555555555555555555\",\"spanId\":\"00000000000000b1\"}]";
+        store
+            .ingest_json(
+                payload(
+                    &[span_json(t_valid, "00000000000000a0", None, "root", 0, 10, good_link)],
+                    "svc",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+        // `links` presente pero no-lista: también inválido.
+        store
+            .ingest_json(
+                payload(
+                    &[span_json(
+                        t_links_bad_type,
+                        "00000000000000a0",
+                        None,
+                        "root",
+                        0,
+                        10,
+                        ",\"links\":\"basura\"",
+                    )],
+                    "svc",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+        let list = store.render_list_json(&|_, _| None);
+        let cases: [(&str, &str); 4] = [
+            (t_link, "invalid_link_reference"),
+            (t_links_bad_type, "invalid_link_reference"),
+            (t_self, "self_parent_reference"),
+            (t_cycle, "parent_cycle"),
+        ];
+        for (trace, mark) in cases {
+            let detail = store.explain(trace, None).unwrap();
+            assert!(detail.is_partial(), "{trace}: {detail:?}");
+            assert!(
+                detail.partial_reasons.contains(&mark),
+                "{trace}: {detail:?}"
+            );
+            // El mismo resumen en detalle y en listado.
+            let summary = detail.summary_json();
+            assert!(summary.contains(mark), "summary={summary}");
+            assert!(list.contains(&summary), "list={list} summary={summary}");
+            assert!(!detail.to_json().contains("noeshexlink"), "{trace}");
+            assert!(!list.contains("noeshexlink"), "list={list}");
+        }
+        // Distinguidos: cada defecto con su marca, no con la de otro.
+        let link_detail = store.explain(t_link, None).unwrap();
+        assert!(
+            !link_detail.partial_reasons.contains(&"link_target_missing"),
+            "{link_detail:?}"
+        );
+        assert_eq!(store.snapshot(t_link).unwrap().invalid_link_count, 2);
+        let self_detail = store.explain(t_self, None).unwrap();
+        assert!(
+            !self_detail.partial_reasons.contains(&"parent_cycle"),
+            "{self_detail:?}"
+        );
+        assert!(
+            !self_detail.partial_reasons.contains(&"missing_parent"),
+            "{self_detail:?}"
+        );
+        // El padre propio ya no borra su propio tramo del más largo.
+        assert_eq!(
+            self_detail.longest.as_ref().unwrap().duration(),
+            10,
+            "{self_detail:?}"
+        );
+        let cycle_detail = store.explain(t_cycle, None).unwrap();
+        assert!(
+            !cycle_detail
+                .partial_reasons
+                .contains(&"self_parent_reference"),
+            "{cycle_detail:?}"
+        );
+        assert_eq!(
+            cycle_detail.longest.as_ref().unwrap().duration(),
+            10,
+            "{cycle_detail:?}"
+        );
+        // Control: enlace válido presente, traza limpia.
+        let valid_detail = store.explain(t_valid, None).unwrap();
+        assert!(!valid_detail.is_partial(), "{valid_detail:?}");
+        assert!(
+            valid_detail.to_json().contains("\"target_present\":true"),
+            "{}",
+            valid_detail.to_json()
+        );
+    }
+
+    /// AC2 (BEG-097): el índice O(1) de ancestros equivale al
+    /// paseo protegido histórico en grafos pequeños generados
+    /// con ciclos, padres propios, padres ausentes e inválidos.
+    #[test]
+    fn beg097_indice_ancestros_equivale_al_paseo() {
+        let n = 11usize;
+        for seed in 1..=40u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+            let mut next = move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as usize
+            };
+            let mut spans: Vec<SanitizedSpan> = Vec::new();
+            for i in 0..n {
+                let id = format!("{:016x}", 0x1000 + i);
+                let (parent, parent_invalid) = match next() % (n + 3) {
+                    0 => (None, false),
+                    1 => (None, true),
+                    2 => (Some("0000000000000fff".to_string()), false),
+                    choice => (
+                        Some(format!("{:016x}", 0x1000 + (choice - 3) % n)),
+                        false,
+                    ),
+                };
+                spans.push(SanitizedSpan {
+                    trace_id: TRACE_A.to_string(),
+                    span_id: id,
+                    parent_span_id: parent,
+                    parent_invalid,
+                    name: "s".to_string(),
+                    service: None,
+                    scope_name: None,
+                    kind: "internal".to_string(),
+                    start_ns: (i * 10) as u64,
+                    end_ns: (i * 10 + 5) as u64,
+                    links: Vec::new(),
+                    provenance: Provenance::Unknown,
+                });
+            }
+            let by_id: HashMap<String, usize> = spans
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (s.span_id.clone(), idx))
+                .collect();
+            let index = AncestorIndex::build(&spans, &by_id);
+            for a in 0..n {
+                for b in 0..n {
+                    let walked = is_ancestor(&by_id, &spans, &spans[a].span_id, b);
+                    assert_eq!(
+                        index.is_ancestor(a, b),
+                        walked,
+                        "seed={seed} a={a} b={b} spans={spans:?}"
+                    );
+                }
+            }
+            // Marcas de forma contra fuerza bruta independiente.
+            let brute_self = spans
+                .iter()
+                .any(|s| s.parent_span_id.as_deref() == Some(s.span_id.as_str()));
+            assert_eq!(index.self_parent, brute_self, "seed={seed}");
+            let mut brute_cycle = false;
+            for start in 0..n {
+                let mut seen: HashMap<usize, usize> = HashMap::new();
+                let mut path: Vec<usize> = Vec::new();
+                let mut current = Some(start);
+                while let Some(idx) = current {
+                    if let Some(&at) = seen.get(&idx) {
+                        if path.len() - at >= 2 {
+                            brute_cycle = true;
+                        }
+                        break;
+                    }
+                    seen.insert(idx, path.len());
+                    path.push(idx);
+                    current = spans[idx]
+                        .parent_span_id
+                        .as_ref()
+                        .and_then(|p| by_id.get(p).copied());
+                }
+            }
+            assert_eq!(index.has_parent_cycle, brute_cycle, "seed={seed}");
+        }
+    }
+
+    /// AC2+AC3 (BEG-097): con 4096 tramos disjuntos, anidados y
+    /// solapados, dos lectores concurrentes sobre la misma
+    /// instantánea obtienen el mismo detalle, con los pares
+    /// realmente visitados tras descartar disjuntos (0, 4095 y
+    /// 4095 por lector) y el listado sin pares ni explicador.
+    /// Con los 4096 solapados entre sí, el detalle se detiene
+    /// en el límite declarado en vez de enumerar 8.388.608
+    /// pares, y lo declara; y con la cadena anidada profunda
+    /// se detiene en el presupuesto de pares candidatos
+    /// (`MAX_DETAIL_PAIR_EXAMINATIONS`) con el mismo motivo,
+    /// en vez de visitar los 8.386.560 pares de la cadena.
+    #[test]
+    fn beg097_formas_4096_con_dos_lectores_y_limites() {
+        use std::sync::Arc as StdArc;
+        // (forma, pares por lector, solapamientos, truncado)
+        let shapes: [(&str, u64, usize, bool); 5] = [
+            ("disjuntos", 0, 0, false),
+            ("anidados", 4095, 0, false),
+            ("solapados", 4095, 4095, false),
+            ("todos_solapados", 0, MAX_DETAIL_OVERLAPS, true),
+            ("cadena", MAX_DETAIL_PAIR_EXAMINATIONS, 0, true),
+        ];
+        for (shape, pairs_per_reader, expected_overlaps, truncated) in shapes {
+            let store = beg097_store(shape);
+            // Listado: cero explicaciones y cero pares (BEG-064).
+            let explain0 = store.explain_call_count();
+            let pairs0 = store.pair_examination_count();
+            let list = store.render_list_json(&|_, _| None);
+            assert_eq!(store.explain_call_count(), explain0, "{shape}");
+            assert_eq!(store.pair_examination_count(), pairs0, "{shape}");
+            assert!(list.contains("\"span_count\":4096"), "{shape}: {list}");
+            // Referencia directa y dos lectores concurrentes.
+            let direct = store.explain(TRACE_A, None).unwrap();
+            let direct_json = direct.to_json();
+            assert_eq!(direct.span_count, 4096, "{shape}");
+            assert_eq!(direct.overlaps.len(), expected_overlaps, "{shape}");
+            assert_eq!(
+                direct.partial_reasons.contains(&"detail_overlaps_truncated"),
+                truncated,
+                "{shape}: {:?}",
+                direct.partial_reasons
+            );
+            if shape == "todos_solapados" {
+                assert!(
+                    direct_json.len() < 2_000_000,
+                    "{shape}: detalle de {} bytes",
+                    direct_json.len()
+                );
+            }
+            let snap = StdArc::new(store.snapshot(TRACE_A).unwrap());
+            let pairs_before = store.pair_examination_count();
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let reader = StdArc::clone(&snap);
+                handles.push(std::thread::spawn(move || {
+                    explain_snapshot(&reader, None).to_json()
+                }));
+            }
+            for handle in handles {
+                assert_eq!(handle.join().unwrap(), direct_json, "{shape}");
+            }
+            let visited = store.pair_examination_count() - pairs_before;
+            if truncated {
+                // Por limitación de solapamientos listados o por
+                // presupuesto de pares candidatos: nunca más
+                // allá de los límites declarados por lector.
+                assert!(
+                    visited > 0
+                        && visited
+                            <= 2 * (MAX_DETAIL_PAIR_EXAMINATIONS.max(MAX_DETAIL_OVERLAPS as u64 + 1)),
+                    "{shape}: pares visitados={visited}"
+                );
+            } else {
+                assert_eq!(visited, 2 * pairs_per_reader, "{shape}");
+            }
+        }
+    }
+
+    /// DoD (BEG-097, contraste BEG-064): por forma de 4096,
+    /// p50/p95 del listado y del detalle por separado (este
+    /// equipo, build de pruebas; el detalle cronometrado incluye
+    /// su JSON como al abrirlo por socket, sin el transporte),
+    /// con los pares realmente visitados en cada camino. La
+    /// forma `anidados` es la misma de la sonda BEG-064: su
+    /// p95 de listado es el contraste directo, y sus pares de
+    /// detalle pasan de 8.386.560 a 4095 por lector.
+    /// Se lee con `--nocapture`.
+    #[test]
+    fn beg097_sonda_p95_listado_y_detalle() {
+        for shape in ["disjuntos", "anidados", "solapados", "todos_solapados"] {
+            let store = beg097_store(shape);
+            // Calentamiento (fuera de las muestras).
+            let _ = store.render_list_json(&|_, _| None);
+            let detail_bytes = store.explain(TRACE_A, None).unwrap().to_json().len();
+            let explain0 = store.explain_call_count();
+            let pairs0 = store.pair_examination_count();
+            let mut list_us: Vec<u128> = Vec::new();
+            for _ in 0..7 {
+                let started = std::time::Instant::now();
+                let _ = store.render_list_json(&|_, _| None);
+                list_us.push(started.elapsed().as_micros());
+            }
+            let explain_list = store.explain_call_count() - explain0;
+            let pairs_list = store.pair_examination_count() - pairs0;
+            let pairs_before_detail = store.pair_examination_count();
+            let mut detail_us: Vec<u128> = Vec::new();
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                let _ = store.explain(TRACE_A, None).unwrap().to_json();
+                detail_us.push(started.elapsed().as_micros());
+            }
+            let pairs_detail_total = store.pair_examination_count() - pairs_before_detail;
+            let pairs_detail = pairs_detail_total / 5;
+            let (list_p50, list_p95) = beg064_percentiles(list_us);
+            let (detail_p50, detail_p95) = beg064_percentiles(detail_us);
+            eprintln!(
+                "BEG097 sonda forma={shape} n=4096 list_p50_us={list_p50} list_p95_us={list_p95} detail_p50_us={detail_p50} detail_p95_us={detail_p95} pairs_list={pairs_list} pairs_detail={pairs_detail} explain_calls_list={explain_list} detail_bytes={detail_bytes}"
+            );
+            assert_eq!(explain_list, 0, "{shape}");
+            assert_eq!(pairs_list, 0, "{shape}");
+        }
     }
 
     /// DoD con lectura concurrente (BEG-064): listar mientras

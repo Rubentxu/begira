@@ -511,6 +511,178 @@ fn otlp_invalid_parent_reference_is_partial_coverage() {
     assert!(!socket.exists());
 }
 
+/// BEG-097 por socket: enlace inválido, padre propio y ciclo
+/// se declaran en el listado y en el detalle; dos lectores
+/// concurrentes por socket obtienen el mismo detalle; y una
+/// traza de 4096 tramos disjuntos se abre por socket con el
+/// listado y el detalle cronometrados por separado (p95 solo
+/// impreso, sin aserción de tiempos).
+#[test]
+fn otlp_beg097_marks_two_socket_readers_and_4096_disjoint() {
+    let socket = test_socket("beg097");
+    let mut serve = spawn_serve(&socket);
+    wait_socket(&socket);
+
+    let t_link = "11111111111111111111111111111111";
+    let t_self = "22222222222222222222222222222222";
+    let t_cycle = "33333333333333333333333333333333";
+    let bad_link = ",\"links\":[{\"traceId\":\"noeshexlink\",\"spanId\":\"00000000000000b1\"}]";
+    let bodies = [
+        payload(
+            &[span_json(t_link, "00000000000000a0", None, "root", 0, 10, bad_link)],
+            "svc",
+        ),
+        payload(
+            &[span_json(
+                t_self,
+                "00000000000000a0",
+                Some("00000000000000a0"),
+                "self",
+                0,
+                10,
+                "",
+            )],
+            "svc",
+        ),
+        payload(
+            &[
+                span_json(t_cycle, "00000000000000a0", Some("00000000000000b0"), "x", 0, 10, ""),
+                span_json(t_cycle, "00000000000000b0", Some("00000000000000a0"), "y", 0, 10, ""),
+            ],
+            "svc",
+        ),
+    ];
+    for body in &bodies {
+        let (status, ack) = http_post_raw(&socket, "/v1/traces", "", body);
+        assert_eq!(status, 200, "ack={ack}");
+    }
+
+    let mark_near = |body: &str, trace: &str, mark: &str| {
+        let at = body
+            .find(&format!("\"trace_id\":\"{trace}\""))
+            .unwrap_or_else(|| panic!("{trace} no está en el cuerpo: {body}"));
+        let slice = &body[at..(at + 320).min(body.len())];
+        assert!(slice.contains(mark), "{trace} sin {mark} cerca: {slice}");
+    };
+
+    let (status, list) = http(&socket, "GET", "/v1/traces");
+    assert_eq!(status, 200, "list={list}");
+    mark_near(&list, t_link, "\"invalid_link_reference\"");
+    mark_near(&list, t_self, "\"self_parent_reference\"");
+    mark_near(&list, t_cycle, "\"parent_cycle\"");
+    assert!(!list.contains("noeshexlink"), "list={list}");
+
+    for (trace, mark) in [
+        (t_link, "\"invalid_link_reference\""),
+        (t_self, "\"self_parent_reference\""),
+        (t_cycle, "\"parent_cycle\""),
+    ] {
+        let (status, detail) = http(
+            &socket,
+            "GET",
+            &format!("/v1/traces/explain?trace_id={trace}"),
+        );
+        assert_eq!(status, 200, "detail={detail}");
+        assert!(detail.contains("\"partial\":true"), "detail={detail}");
+        assert!(detail.contains(mark), "detail={detail}");
+        assert!(!detail.contains("noeshexlink"), "detail={detail}");
+    }
+
+    // Dos lectores concurrentes por socket sobre el ciclo.
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let path = socket.clone();
+        readers.push(std::thread::spawn(move || {
+            http(
+                &path,
+                "GET",
+                &format!("/v1/traces/explain?trace_id={t_cycle}"),
+            )
+            .1
+        }));
+    }
+    let first = readers.remove(0).join().unwrap();
+    let second = readers.remove(0).join().unwrap();
+    assert_eq!(first, second);
+    assert!(first.contains("\"parent_cycle\""), "detail={first}");
+
+    // 4096 disjuntos por socket: acuse, listado y detalle.
+    let t_big = "44444444444444444444444444444444";
+    let mut spans = Vec::new();
+    for k in 0..4096u64 {
+        spans.push(span_json(
+            t_big,
+            &format!("{:016x}", 0x1000 + k),
+            None,
+            "s",
+            k * 10,
+            k * 10 + 5,
+            "",
+        ));
+    }
+    let (status, ack) = http_post_raw(&socket, "/v1/traces", "", &payload(&spans, "svc"));
+    assert_eq!(status, 200, "ack={ack}");
+    assert!(
+        ack.contains("\"accepted_spans\":4096"),
+        "ack={ack}"
+    );
+
+    // Dos lectores concurrentes sobre el detalle grande.
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let path = socket.clone();
+        readers.push(std::thread::spawn(move || {
+            http(
+                &path,
+                "GET",
+                &format!("/v1/traces/explain?trace_id={t_big}"),
+            )
+            .1
+        }));
+    }
+    let first = readers.remove(0).join().unwrap();
+    let second = readers.remove(0).join().unwrap();
+    assert_eq!(first, second);
+    assert!(first.contains("\"span_count\":4096"), "bytes={}", first.len());
+    assert!(first.contains("\"overlaps\":[]"), "bytes={}", first.len());
+
+    // p95 por socket, listado y detalle por separado (solo impreso).
+    let p95 = |mut samples_us: Vec<u128>| {
+        samples_us.sort();
+        let idx = (samples_us.len() * 95 / 100).min(samples_us.len() - 1);
+        samples_us[idx]
+    };
+    let mut list_us = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        let (status, _) = http(&socket, "GET", "/v1/traces");
+        assert_eq!(status, 200);
+        list_us.push(started.elapsed().as_micros());
+    }
+    let mut detail_us = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        let (status, _) = http(
+            &socket,
+            "GET",
+            &format!("/v1/traces/explain?trace_id={t_big}"),
+        );
+        assert_eq!(status, 200);
+        detail_us.push(started.elapsed().as_micros());
+    }
+    eprintln!(
+        "BEG097 socket n=4096_disjuntos list_p95_us={} detail_p95_us={} detail_bytes={}",
+        p95(list_us),
+        p95(detail_us),
+        first.len()
+    );
+
+    let (_, body) = http(&socket, "DELETE", "/revoke");
+    assert_eq!(body, "{\"state\":\"revoked\"}");
+    let _ = serve.wait();
+    assert!(!socket.exists());
+}
+
 #[test]
 fn otlp_producer_rejects_missing_socket() {
     let out = Command::new(bin())
