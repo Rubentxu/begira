@@ -41,9 +41,12 @@
 //! `started_seq` queda `null` y solo correlaciona el `command_id`).
 //! El silencio solo cierra un ciclo abierto, una vez; tras un indicio
 //! el ciclo queda cerrado y cualquier salida posterior abre otro.
-//! Excepción (BEG-046): un ciclo abierto por `133;C` no lo cierra el
-//! silencio —la marca es suficiente y su `D` puede llegar tarde—;
-//! el silencio solo cierra ciclos inferidos sin marca.
+//! Un ciclo abierto por `133;C` no lo cierran ni el silencio ni el
+//! prompt (BEG-046+BEG-086): emiten un `command_waiting` (indicio
+//! sin cierre, mismo `command_id` y `started_seq`, una vez por
+//! ventana de silencio) y el `D` tardío enlaza con su `C`. Si el
+//! prompt visible abrió un ciclo inferido antes del `C`, la marca
+//! lo confirma con su `command_started` en vez de perderse.
 //! El prompt inicial no genera evento; ver el prompt de nuevo sin
 //! `D` (comando silencioso o vacío) es un indicio `prompt_return`.
 //! Los patrones son literales sobre el texto extraído de la salida
@@ -156,6 +159,11 @@ impl Origin {
 pub enum EventKind {
     CommandStarted,
     CommandFinished,
+    /// Indicio sin cierre (BEG-086): silencio prolongado o prompt
+    /// visto sobre un ciclo cierto aún abierto. No es un fin: el
+    /// ciclo sigue abierto en el rastreador y su `133;D` tardío
+    /// emitirá el único `CommandFinished` cierto del comando.
+    CommandWaiting,
 }
 
 impl EventKind {
@@ -163,6 +171,7 @@ impl EventKind {
         match self {
             EventKind::CommandStarted => "command_started",
             EventKind::CommandFinished => "command_finished",
+            EventKind::CommandWaiting => "command_waiting",
         }
     }
 }
@@ -250,6 +259,9 @@ impl Batch {
 struct Cycle {
     id: u64,
     started_seq: Option<u64>,
+    /// Ya se emitió el indicio sin cierre de la ventana de silencio
+    /// actual (BEG-086); lo limpia cualquier actividad nueva.
+    quiet_noted: bool,
 }
 
 /// Analizador mínimo de la salida: extrae texto plano (para patrones
@@ -358,12 +370,13 @@ impl Tracker {
     /// usa el hilo de silencio para dormir sin temporizador en
     /// reposo en vez de despertar cada 50 ms para nada (BEG-031).
     pub fn silence_deadline_ms(&self) -> Option<u64> {
-        // Un ciclo abierto por `133;C` ya tiene marca suficiente: su
-        // `D` oficial puede llegar tarde y el silencio no debe
-        // despertar para cerrarlo (BEG-046). Sin `C` previa, el plazo
-        // del indicio de silencio sigue siendo el de siempre.
+        // Todo ciclo abierto tiene plazo: en uno inferido el tick
+        // cierra como indicio; en uno cierto por `133;C` solo anota
+        // el indicio sin cierre (BEG-086) y su `D` tardío enlaza.
+        // Ya anotado en esta ventana no hay nada que esperar hasta
+        // que llegue actividad nueva (el `feed` despierta al hilo).
         let cyc = self.current?;
-        if self.closed || !self.has_activity || cyc.started_seq.is_some() {
+        if self.closed || !self.has_activity || cyc.quiet_noted {
             return None;
         }
         Some(self.last_activity_ms.saturating_add(self.config.silence_ms))
@@ -452,6 +465,7 @@ impl Tracker {
         self.current = Some(Cycle {
             id,
             started_seq: None,
+            quiet_noted: false,
         });
         self.prompt_seen = false;
     }
@@ -487,11 +501,52 @@ impl Tracker {
         );
     }
 
+    /// Indicio sin cierre sobre el ciclo cierto abierto
+    /// (BEG-086): mismo `command_id`/`started_seq`, sin tocar el
+    /// ciclo, una sola vez por ventana de silencio. Un `CommandFinished`
+    /// aquí robaría el cierre al `D` tardío y desbloquearía a los
+    /// consumidores que tratan todo fin como terminal.
+    fn note_waiting(
+        &mut self,
+        origin: Origin,
+        silence_ms: Option<u64>,
+        emitted: &mut Vec<NoticeEvent>,
+    ) {
+        let Some(cyc) = self.current else { return };
+        if cyc.quiet_noted {
+            return;
+        }
+        self.push(
+            EventKind::CommandWaiting,
+            cyc.id,
+            cyc.started_seq,
+            Certainty::Indication,
+            origin,
+            None,
+            silence_ms,
+            emitted,
+        );
+        if let Some(cyc) = self.current.as_mut() {
+            cyc.quiet_noted = true;
+        }
+    }
+
+    fn certain_cycle_open(&self) -> bool {
+        matches!(self.current, Some(cyc) if cyc.started_seq.is_some())
+    }
+
     /// Retorno del prompt (marca `133;A` o patrón de prompt): con
-    /// ciclo abierto lo cierra como indicio; sin ciclo, el prompt
-    /// repetido tras uno ya visto delata un comando silencioso o
-    /// vacío y también es indicio; el primer prompt solo se anota.
+    /// ciclo inferido abierto lo cierra como indicio; sobre un ciclo
+    /// cierto solo anota el indicio sin cierre (BEG-086); sin ciclo,
+    /// el prompt repetido tras uno ya visto delata un comando
+    /// silencioso o vacío y también es indicio; el primer prompt
+    /// solo se anota.
     fn prompt_trigger(&mut self, origin: Origin, emitted: &mut Vec<NoticeEvent>) {
+        if self.certain_cycle_open() {
+            self.note_waiting(origin, None, emitted);
+            self.prompt_seen = true;
+            return;
+        }
         if self.current.is_some() || self.prompt_seen {
             self.finish_indicia(origin, None, emitted);
         }
@@ -499,27 +554,56 @@ impl Tracker {
     }
 
     fn pattern_trigger(&mut self, emitted: &mut Vec<NoticeEvent>) {
-        self.finish_indicia(Origin::Pattern, None, emitted);
+        if self.certain_cycle_open() {
+            self.note_waiting(Origin::Pattern, None, emitted);
+        } else {
+            self.finish_indicia(Origin::Pattern, None, emitted);
+        }
         self.prompt_seen = false;
     }
 
     fn start_certain(&mut self, emitted: &mut Vec<NoticeEvent>) {
-        if self.current.is_none() {
-            let id = self.alloc_command_id();
-            let ev = self.push(
-                EventKind::CommandStarted,
-                id,
-                None,
-                Certainty::Certain,
-                Origin::Osc133C,
-                None,
-                None,
-                emitted,
-            );
-            self.current = Some(Cycle {
-                id,
-                started_seq: Some(ev.seq),
-            });
+        match self.current {
+            // C duplicado sobre un ciclo ya cierto: se ignora.
+            Some(cyc) if cyc.started_seq.is_some() => {}
+            // El prompt visible (o la salida previa) abrió un ciclo
+            // inferido: la marca C lo confirma con su comienzo en
+            // el mismo command_id en vez de perderse (BEG-086).
+            Some(cyc) => {
+                let ev = self.push(
+                    EventKind::CommandStarted,
+                    cyc.id,
+                    None,
+                    Certainty::Certain,
+                    Origin::Osc133C,
+                    None,
+                    None,
+                    emitted,
+                );
+                self.current = Some(Cycle {
+                    id: cyc.id,
+                    started_seq: Some(ev.seq),
+                    quiet_noted: cyc.quiet_noted,
+                });
+            }
+            None => {
+                let id = self.alloc_command_id();
+                let ev = self.push(
+                    EventKind::CommandStarted,
+                    id,
+                    None,
+                    Certainty::Certain,
+                    Origin::Osc133C,
+                    None,
+                    None,
+                    emitted,
+                );
+                self.current = Some(Cycle {
+                    id,
+                    started_seq: Some(ev.seq),
+                    quiet_noted: false,
+                });
+            }
         }
         self.prompt_seen = false;
     }
@@ -543,21 +627,30 @@ impl Tracker {
     }
 
     /// Reloj explícito: si un ciclo abierto lleva `silence_ms` sin
-    /// actividad, se cierra una vez como indicio de silencio. Fuera
-    /// de un ciclo abierto el silencio no dice nada (una shell en
-    /// espera también calla) y no genera evento. Un ciclo abierto
-    /// por `133;C` tampoco se cierra por silencio (BEG-046): la
-    /// marca es suficiente y su `D` tardío debe enlazar con el
-    /// comienzo, no nacer huérfano tras un indicio.
+    /// actividad, el silencio avisa una vez. En un ciclo inferido
+    /// lo cierra como indicio; en uno cierto por `133;C` solo anota
+    /// el indicio sin cierre (BEG-086, antes BEG-046): su `D`
+    /// tardío debe enlazar con el comienzo, no nacer huérfano tras
+    /// un cierre. Fuera de un ciclo abierto el silencio no dice
+    /// nada (una shell en espera también calla) y no genera evento.
     pub fn tick(&mut self, now_ms: u64) -> Vec<NoticeEvent> {
         let mut emitted = Vec::new();
-        if matches!(self.current, Some(cyc) if cyc.started_seq.is_none())
-            && self.has_activity
-            && now_ms >= self.last_activity_ms.saturating_add(self.config.silence_ms)
+        if !self.has_activity
+            || now_ms < self.last_activity_ms.saturating_add(self.config.silence_ms)
         {
-            let silence = self.config.silence_ms;
-            self.finish_indicia(Origin::Silence, Some(silence), &mut emitted);
-            self.prompt_seen = false;
+            return emitted;
+        }
+        match self.current {
+            Some(cyc) if cyc.started_seq.is_none() => {
+                let silence = self.config.silence_ms;
+                self.finish_indicia(Origin::Silence, Some(silence), &mut emitted);
+                self.prompt_seen = false;
+            }
+            Some(cyc) if cyc.started_seq.is_some() && !cyc.quiet_noted => {
+                let silence = self.config.silence_ms;
+                self.note_waiting(Origin::Silence, Some(silence), &mut emitted);
+            }
+            _ => {}
         }
         emitted
     }
@@ -569,6 +662,11 @@ impl Tracker {
         if !bytes.is_empty() {
             self.has_activity = true;
             self.last_activity_ms = now_ms;
+            // Actividad nueva: la ventana de silencio cambia y un
+            // próximo silencio prolongado vuelve a anotar (BEG-086).
+            if let Some(cyc) = self.current.as_mut() {
+                cyc.quiet_noted = false;
+            }
         }
         // UTF-8 partido entre trozos: mismo recompose que `screen`.
         self.pending.extend_from_slice(bytes);
@@ -1019,15 +1117,26 @@ mod tests {
     }
 
     #[test]
-    fn prompt_mark_without_d_is_indication_without_code() {
+    fn prompt_mark_on_certain_cycle_is_waiting_without_close() {
+        // BEG-086: la marca A sin D previa sobre un ciclo cierto ya
+        // no lo cierra como indicio (robaba el fin al D tardío):
+        // es un indicio sin cierre del mismo comando, sin código.
         let mut t = Tracker::new(cfg());
         t.feed_bytes(format!("{}texto{}{}", osc("C"), "", osc("A")).as_bytes(), 0);
-        let fins = finished(&t);
-        assert_eq!(fins.len(), 1);
-        assert_eq!(fins[0].certainty, Certainty::Indication);
-        assert_eq!(fins[0].origin, Origin::Osc133APrompt);
-        assert_eq!(fins[0].code, None, "un indicio nunca inventa éxito");
-        assert_eq!(fins[0].started_seq, Some(1));
+        assert!(
+            finished(&t).is_empty(),
+            "el prompt no cierra el ciclo cierto"
+        );
+        let waiting: Vec<NoticeEvent> = t
+            .retained()
+            .into_iter()
+            .filter(|e| e.kind == EventKind::CommandWaiting)
+            .collect();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].certainty, Certainty::Indication);
+        assert_eq!(waiting[0].origin, Origin::Osc133APrompt);
+        assert_eq!(waiting[0].code, None, "un indicio nunca inventa éxito");
+        assert_eq!(waiting[0].started_seq, Some(1));
     }
 
     #[test]
@@ -1189,24 +1298,27 @@ mod tests {
 
     #[test]
     fn late_d_after_silence_links_with_c_single_certain_close() {
-        // BEG-046: C a t=1000, cinco segundos sin salida y D tardío.
-        // El silencio no debe cerrar ni olvidar la identidad abierta:
-        // el D enlaza con su C y produce exactamente un cierre cierto.
+        // BEG-046+BEG-086: C a t=1000, cinco segundos sin salida y
+        // D tardío. El silencio no cierra ni olvida la identidad
+        // abierta: anota un indicio sin cierre del mismo comando y
+        // el D enlaza con su C con exactamente un cierre cierto.
         let mut t = Tracker::new(cfg());
         let started = t.feed_bytes(osc("C").as_bytes(), 1_000);
         assert_eq!(started.len(), 1, "{started:?}");
         assert_eq!(started[0].kind, EventKind::CommandStarted);
-        // Aún no van los 5 s; y al vencerlos tampoco hay cierre.
+        // Aún no van los 5 s; al vencerlos hay indicio sin cierre.
         assert!(t.tick(5_999).is_empty());
-        assert!(
-            t.tick(6_000).is_empty(),
-            "el silencio no cierra un ciclo con C"
-        );
+        let noted = t.tick(6_000);
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        assert_eq!(noted[0].kind, EventKind::CommandWaiting);
+        assert_eq!(noted[0].origin, Origin::Silence);
+        assert_eq!(noted[0].command_id, started[0].command_id);
+        assert_eq!(noted[0].started_seq, Some(started[0].seq));
         assert!(
             t.tick(61_000).is_empty(),
-            "la identidad persiste tras el silencio"
+            "la identidad persiste tras el silencio, sin repetir el indicio"
         );
-        assert_eq!(t.head(), 1, "solo sigue el comienzo retenido");
+        assert_eq!(t.head(), 2, "comienzo e indicio retenidos, ningún fin");
         assert!(finished(&t).is_empty());
         // D tardío con código 7: enlaza con el C original.
         let out = t.feed_bytes(osc("D;7").as_bytes(), 62_000);
@@ -1240,6 +1352,161 @@ mod tests {
         assert_eq!(out[0].code, None);
         assert_eq!(out[0].started_seq, None);
         assert!(t.tick(60_000).is_empty(), "sin repetir el indicio");
+    }
+
+    #[test]
+    fn beg086_visible_prompt_before_c_does_not_swallow_start() {
+        // AC1: el texto visible del prompt («$ ») abre un ciclo
+        // inferido; la marca C posterior debe confirmar ESE ciclo
+        // (mismo command_id, con su command_started) y no perder su
+        // secuencia: el D enlaza con el C pese al prompt previo.
+        let mut t = Tracker::new(cfg());
+        assert!(t.feed_bytes(b"$ ", 0).is_empty());
+        let started = t.feed_bytes(osc("C").as_bytes(), 10);
+        assert_eq!(
+            started.len(),
+            1,
+            "C confirma el ciclo del prompt: {started:?}"
+        );
+        assert_eq!(started[0].kind, EventKind::CommandStarted);
+        t.feed_bytes(b"salida\r\n", 20);
+        let out = t.feed_bytes(osc("D;7").as_bytes(), 30);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].code, Some(7));
+        assert_eq!(out[0].command_id, started[0].command_id);
+        assert_eq!(out[0].started_seq, Some(started[0].seq));
+        assert_eq!(finished(&t).len(), 1);
+    }
+
+    #[test]
+    fn beg086_prompt_mark_between_c_and_d_keeps_linkage() {
+        // AC1: una marca A (prompt) entre C y D no roba el cierre:
+        // queda como indicio sin cierre del mismo comando y el D
+        // tardío conserva código y started_seq del C.
+        let mut t = Tracker::new(cfg());
+        let started = t.feed_bytes(osc("C").as_bytes(), 0);
+        t.feed_bytes(b"x\r\n", 10);
+        let on_prompt = t.feed_bytes(osc("A").as_bytes(), 20);
+        assert_eq!(on_prompt.len(), 1, "{on_prompt:?}");
+        assert_eq!(on_prompt[0].kind, EventKind::CommandWaiting);
+        assert_eq!(on_prompt[0].origin, Origin::Osc133APrompt);
+        assert_eq!(on_prompt[0].command_id, started[0].command_id);
+        assert_eq!(on_prompt[0].started_seq, Some(started[0].seq));
+        assert_eq!(on_prompt[0].code, None);
+        assert!(
+            finished(&t).is_empty(),
+            "el prompt no cierra el ciclo cierto"
+        );
+        let out = t.feed_bytes(osc("D;7").as_bytes(), 30);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].code, Some(7));
+        assert_eq!(out[0].command_id, started[0].command_id);
+        assert_eq!(out[0].started_seq, Some(started[0].seq));
+        assert_eq!(finished(&t).len(), 1, "una sola transición final cierta");
+    }
+
+    #[test]
+    fn beg086_silence_on_certain_cycle_notes_without_closing() {
+        // AC2: vencido el silencio sobre un ciclo con C hay indicio
+        // (origen silence, sin código) asociado al mismo comando,
+        // pero el ciclo sigue abierto: repetir el tick no duplica,
+        // más salida permite un nuevo indicio y el D tardío enlaza.
+        let mut t = Tracker::new(cfg());
+        let started = t.feed_bytes(osc("C").as_bytes(), 1_000);
+        t.feed_bytes(b"salida", 1_000);
+        assert!(t.tick(5_999).is_empty());
+        let noted = t.tick(6_000);
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        assert_eq!(noted[0].kind, EventKind::CommandWaiting);
+        assert_eq!(noted[0].origin, Origin::Silence);
+        assert_eq!(noted[0].silence_ms, Some(5_000));
+        assert_eq!(noted[0].code, None);
+        assert_eq!(noted[0].command_id, started[0].command_id);
+        assert_eq!(noted[0].started_seq, Some(started[0].seq));
+        assert!(finished(&t).is_empty(), "indicio sin cierre");
+        assert!(t.tick(61_000).is_empty(), "sin repetir el indicio");
+        t.feed_bytes(b"mas", 62_000);
+        let noted2 = t.tick(67_000);
+        assert_eq!(noted2.len(), 1, "{noted2:?}");
+        assert_eq!(noted2[0].kind, EventKind::CommandWaiting);
+        assert_eq!(noted2[0].command_id, started[0].command_id);
+        let out = t.feed_bytes(osc("D;7").as_bytes(), 68_000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].code, Some(7));
+        assert_eq!(out[0].started_seq, Some(started[0].seq));
+        assert_eq!(finished(&t).len(), 1);
+    }
+
+    #[test]
+    fn beg086_fragmented_equals_whole_and_reread_single_final() {
+        // AC3+DoD: la misma secuencia con reloj simulado, entera o
+        // troceada byte a byte (mismos instantes por paso), retiene
+        // eventos idénticos; la relectura por cursor no duplica la
+        // única transición final cierta de cada comando.
+        let steps: Vec<(Vec<u8>, u64)> = vec![
+            (b"$ ".to_vec(), 0),
+            (osc("C").into_bytes(), 10),
+            (b"trabajo\r\n".to_vec(), 20),
+            // tick en 5020 (plazo de silencio) entre este paso y el siguiente
+            (osc("A").into_bytes(), 5_030),
+            (osc("D;7").into_bytes(), 5_040),
+            (osc("A").into_bytes(), 5_050),
+            (b"$ ".to_vec(), 5_060),
+            (osc("C").into_bytes(), 5_070),
+            (b"otro\r\n".to_vec(), 5_080),
+            (osc("D;0").into_bytes(), 5_090),
+            (osc("A").into_bytes(), 5_100),
+        ];
+        let mut whole = Tracker::new(cfg());
+        for (i, (bytes, now)) in steps.iter().enumerate() {
+            whole.feed_bytes(bytes, *now);
+            if i == 2 {
+                assert_eq!(whole.tick(5_020).len(), 1, "indicio de silencio");
+            }
+        }
+        let mut frag = Tracker::new(cfg());
+        for (i, (bytes, now)) in steps.iter().enumerate() {
+            for b in bytes {
+                frag.feed_bytes(&[*b], *now);
+            }
+            if i == 2 {
+                assert_eq!(frag.tick(5_020).len(), 1, "indicio de silencio");
+            }
+        }
+        assert_eq!(
+            whole.retained(),
+            frag.retained(),
+            "fragmentar no cambia el registro"
+        );
+        let fins: Vec<NoticeEvent> = whole
+            .retained()
+            .into_iter()
+            .filter(|e| e.kind == EventKind::CommandFinished && e.certainty == Certainty::Certain)
+            .collect();
+        let kinds: Vec<EventKind> = whole.retained().iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                EventKind::CommandStarted,
+                EventKind::CommandWaiting,
+                EventKind::CommandWaiting,
+                EventKind::CommandFinished,
+                EventKind::CommandStarted,
+                EventKind::CommandFinished,
+            ],
+            "silencio y prompt anotan sin cerrar; un fin cierto por comando"
+        );
+        assert_eq!(fins.len(), 2, "una transición final cierta por comando");
+        assert_eq!(fins[0].code, Some(7));
+        assert_eq!(fins[1].code, Some(0));
+        assert!(fins.iter().all(|f| f.started_seq.is_some()), "{fins:?}");
+        assert_ne!(fins[0].command_id, fins[1].command_id);
+        // Relectura desde cursor: idempotente y sin duplicar al avanzar.
+        let b0 = whole.batch_since(0).unwrap();
+        assert_eq!(whole.batch_since(0).unwrap(), b0);
+        let bnext = whole.batch_since(b0.next_cursor).unwrap();
+        assert!(bnext.events.is_empty());
+        assert_eq!(bnext.next_cursor, b0.next_cursor);
     }
 
     #[test]
