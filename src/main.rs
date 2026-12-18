@@ -195,7 +195,11 @@ fn print_help() {
          \x20  PROPIETARIO (quien comparte): run; por su socket local, revocar.\n\
          \x20  CONSULTA del observador (solo lectura, sin escribir en la PTY):\n\
          \x20    status, wait, process, pressure, screen, events, evidence,\n\
-         \x20    marks, guide/uat en GET, MCP get_* y shoulder (solo GET).\n\
+         \x20    marks, MCP get_* y shoulder (solo GET). Ojo: GET /guide,\n\
+         \x20    GET /uat y GET /uat/report evalúan el paso (pueden avanzar\n\
+         \x20    el registro de la guía/UAT en el supervisor), aunque\n\
+         \x20    nunca escriben en la PTY: antes de copiarlos, cuenta con\n\
+         \x20    ese avance (ver guide/uat abajo).\n\
          \x20  REVOCACIÓN (el propietario retira el acceso): revoke\n\
          \x20    (DELETE /revoke), turn revoke y remote revoke/invite DELETE.\n\
          \x20  ESCRITURA CONSENTIDA hacia la PTY (solo con --pty): el turno\n\
@@ -228,7 +232,9 @@ fn print_help() {
          \n\
          begira status --socket RUTA      CONSULTA: estado actual: running | finished (JSON)\n\
          begira wait   --socket RUTA [--timeout-ms N]\n\
-         \x20                                 Espera (o hasta N ms) y muestra el resultado JSON:\n\
+         \x20                                 CONSULTA (observador): espera (o hasta N ms)\n\
+         \x20                                 y muestra el resultado JSON, sin ningún\n\
+         \x20                                 efecto sobre el comando:\n\
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"success\",\"code\":0}}\n\
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"exit_code\",\"code\":N}}\n\
          \x20                                 {{\"state\":\"finished\",\"outcome\":\"signal\",\"signal\":N}}\n\
@@ -237,7 +243,8 @@ fn print_help() {
          \x20                                 caduca al des-enlazar el socket y el comando\n\
          \x20                                 sigue ejecutándose (sin --pty; con --pty el\n\
          \x20                                 hijo puede recibir SIGHUP al quedarse sin PTY).\n\
-         begira process --socket RUTA     Proceso observado (BEG-028): instancia del hijo\n\
+         begira process --socket RUTA     CONSULTA (observador): proceso observado\n\
+         \x20                                 (BEG-028): instancia del hijo\n\
          \x20                                 (pid, arranque, ámbito cgroup), veredicto\n\
          \x20                                 (alive/finished/replaced/unknown; si el PID\n\
          \x20                                 se reutiliza se declara y no se sigue al\n\
@@ -246,54 +253,103 @@ fn print_help() {
          \x20                                 como presión del grupo, nunca de la orden.\n\
          \x20                                 Sin permisos o sin PSI: estado básico y\n\
          \x20                                 motivo; jamás argv ni entorno ajenos.\n\
-         begira pressure --socket RUTA      Resumen local de presión (BEG-031): espera del\n\
-         \x20                                 origen, evaluación, herramientas y modelo\n\
+         begira pressure --socket RUTA      CONSULTA (observador): resumen local de\n\
+         \x20                                 presión (BEG-031): espera del origen,\n\
+         \x20                                 evaluación, herramientas y modelo\n\
          \x20                                 separados; cola acotada y coalescente,\n\
          \x20                                 pérdidas declaradas y despertares propios.\n\
          begira pressure pause|resume FUENTE --socket RUTA\n\
-         \x20                                 Pausa o reanuda la fuente (pty) sin reiniciar\n\
+         \x20                                 CONTROL local (propietario): pausa o\n\
+         \x20                                 reanuda la fuente (pty) sin reiniciar\n\
          \x20                                 la sesión; lo retenido se consume una vez.\n\
-         begira mark     --socket RUTA      Congela «aquí me he perdido»: hasta 30 s de\n\
+         begira mark     --socket RUTA      CONTROL local (propietario): congela\n\
+         \x20                                 «aquí me he perdido»: hasta 30 s de\n\
          \x20                                 metadatos depurados en memoria (nunca en disco).\n\
-         begira evidence --socket RUTA      Resume la ventana: instancia, época, hechos y pérdidas.\n\
+         begira evidence --socket RUTA      CONSULTA (observador): resume la ventana\n\
+         \x20                                 (instancia, época, hechos y pérdidas)\n\
+         \x20                                 sin congelar nada nuevo.\n\
          begira discard  --socket RUTA --id N\n\
-         \x20                                 Descarta la marca N y libera su copia.\n\
+         \x20                                 CONTROL local (propietario): descarta la\n\
+         \x20                                 marca N y libera su copia.\n\
          begira screen --socket RUTA [--since N]\n\
-         \x20                                 Pantalla de la PTY (--pty): instantánea JSON o,\n\
+         \x20                                 CONSULTA (observador): pantalla de la\n\
+         \x20                                 PTY (--pty): instantánea JSON o,\n\
          \x20                                 con --since N, solo filas modificadas desde N\n\
          \x20                                 (snapshot_required=true si debe pedir una nueva).\n\
          begira resize --socket RUTA --cols N --rows M\n\
-         \x20                                 Redimensiona la PTY (SIGWINCH) y su modelo.\n\
+         \x20                                 CONTROL local (propietario): redimensiona\n\
+         \x20                                 la PTY (SIGWINCH) y su modelo.\n\
          begira events --socket RUTA [--since N] [--timeout-ms N]\n\
-         \x20                                 Avisos de fin de comando (--pty): eventos desde\n\
-         \x20                                 el cursor N (defecto 0); con --timeout-ms espera\n\
+         \x20                                 CONSULTA (observador): avisos de fin de\n\
+         \x20                                 comando (--pty): eventos desde el cursor\n\
+         \x20                                 N (defecto 0); con --timeout-ms espera\n\
          \x20                                 hasta que llegue alguno o venza el plazo.\n\
+         \x20                                 La entrega no consume más allá de tu\n\
+         \x20                                 cursor: repetir desde el avanzado no\n\
+         \x20                                 duplica avisos.\n\
          \x20                                 Certeza (OSC 133) o indicio (patrón/silencio/\n\
          \x20                                 prompt), siempre con origen y código o null.\n\
+         begira guide --socket RUTA --start --expected-dir DIR [--journey locate-project]\n\
+         \x20                                 CONTROL local (propietario, --pty):\n\
+         \x20                                 POST /guide/start crea la guía de un paso\n\
+         \x20                                 en el supervisor y muestra su primera\n\
+         \x20                                 propuesta. Cambia la sesión (nace la\n\
+         \x20                                 guía): con una guía viva responde 409\n\
+         \x20                                 guide_already_active; solo se sustituye\n\
+         \x20                                 una guía terminal (completada/abandonada).\n\
+         \x20                                 Begira nunca teclea la propuesta en la\n\
+         \x20                                 PTY: la teclea la persona (o un turno).\n\
+         begira guide --socket RUTA\n\
+         \x20                                 CONSULTA QUE EVALÚA (observador, --pty):\n\
+         \x20                                 GET /guide comprueba la condición del\n\
+         \x20                                 paso contra pantalla y avisos; al\n\
+         \x20                                 acreditarla avanza un paso y lo registra\n\
+         \x20                                 una sola vez en el historial. Cambia la\n\
+         \x20                                 guía, nunca la PTY. Sin guía: 409\n\
+         \x20                                 guide_not_started; sin --pty: 409\n\
+         \x20                                 pty_not_enabled.\n\
+         begira guide --socket RUTA --hint|--pause|--resume|--abandon\n\
+         \x20                                 CONTROL local (propietario, --pty): --hint\n\
+         \x20                                 registra una pista sin avanzar el paso\n\
+         \x20                                 (su acuse verdict=hint no abre una orden\n\
+         \x20                                 nueva en el historial); --pause congela\n\
+         \x20                                 la evaluación, --resume la reanuda en el\n\
+         \x20                                 mismo paso y --abandon termina la guía\n\
+         \x20                                 sin propuesta. Ninguna teclea en la PTY.\n\
          begira uat --socket RUTA --start --expected-dir DIR [--journey locate-project]\n\
-         \x20                                 Recorrido UAT con atribución (--pty, BEG-008): caso\n\
-         \x20                                 con objetivo, canal, condición y evidencia mínima.\n\
+         \x20                                 CONTROL local (propietario, --pty): crea\n\
+         \x20                                 el caso UAT en el supervisor (objetivo,\n\
+         \x20                                 canal, condición y evidencia mínima).\n\
          \x20                                 [--channel operator|agent] [--evidence screen,notice]\n\
          \x20                                 [--silent: sin pistas ni acciones emitidas].\n\
          begira uat --socket RUTA [--help assisted|delegated] [--report]\n\
-         \x20                                 Sin opciones evalúa el paso actual; --help pide ayuda\n\
-         \x20                                 (conserva el tramo autónomo); --report separa éxito,\n\
-         \x20                                 fallo y falta de evidencia por canal.\n\
+         \x20                                 CONSULTA QUE EVALÚA sin opciones (evalúa el\n\
+         \x20                                 paso actual y puede avanzar el registro)\n\
+         \x20                                 y con --report (incorpora lo pendiente y\n\
+         \x20                                 separa éxito, fallo y falta de evidencia\n\
+         \x20                                 por canal; repetirla no reatribuye lo ya\n\
+         \x20                                 acreditado). --help es CONTROL local: pide\n\
+         \x20                                 ayuda conservando el tramo autónomo (con\n\
+         \x20                                 --silent no emite pista ni acción).\n\
          begira finding --socket RUTA preview [--step ID] [--app-version VERSION]\n\
-         \x20                                 Hallazgo local (BEG-025, --findings-dir): previsualiza\n\
+         \x20                                 CONSULTA QUE EVALÚA (hallazgo local BEG-025,\n\
+         \x20                                 --findings-dir): incorpora lo pendiente y previsualiza\n\
          \x20                                 paso, canal, build, criterio, hechos, hipótesis y\n\
          \x20                                 reproducción, sin texto de pantalla. Emite la revisión\n\
          \x20                                 efímera del conjunto (BEG-053) que el guardado exige.\n\
          begira finding --socket RUTA save --fragments LISTA --revision REV [--step ID] [--app-version VERSION]\n\
-         \x20                                 Guarda SOLO los fragmentos elegidos (criterio, hechos,\n\
+         \x20                                 CONTROL local (propietario): guarda SOLO los\n\
+         \x20                                 fragmentos elegidos (criterio, hechos,\n\
          \x20                                 hipotesis, reproduccion, marcas, pantalla); sin esta\n\
          \x20                                 elección explícita no se guarda nada. `pantalla` es\n\
          \x20                                 texto libre y solo entra si se elige. Si el contenido\n\
          \x20                                 cambió desde la preview, el guardado se rechaza (409).\n\
          begira finding --socket RUTA list | show --id ID [--format json|md] | delete --id ID\n\
-         \x20                                 Lista (resúmenes), exporta el informe local (JSON o\n\
-         \x20                                 Markdown, sin publicar nada) y borra sin tocar a los\n\
-         \x20                                 demás. Sobrevive al reinicio del supervisor.\n\
+         \x20                                 CONSULTA (observador): lista (resúmenes) y\n\
+         \x20                                 exporta el informe local (JSON o Markdown,\n\
+         \x20                                 sin publicar nada). CONTROL local (propietario):\n\
+         \x20                                 delete borra sin tocar a los demás. Sobrevive\n\
+         \x20                                 al reinicio del supervisor.\n\
          begira finding draft --id ID [--id ID...] [--cause-key CLAVE] [--code-ref RUTA@REV] [--revision REV] [--format json|md]\n\
          \x20                                 Propuesta para el equipo (BEG-027, sin socket ni red): borrador\n\
          \x20                                 local desde hallazgos guardados (esperado, observado, canales, pasos\n\
@@ -314,7 +370,7 @@ fn print_help() {
          \x20                                 pantalla, vencimiento y generación. Un segundo\n\
          \x20                                 escritor recibe conflicto (turn_held), sin cola.\n\
          begira turn --socket RUTA status\n\
-         \x20                                 Estado del turno (sin token ni contenido).\n\
+         \x20                                 CONSULTA (observador): estado del turno (sin token ni contenido).\n\
          begira turn --socket RUTA effect --token T --generation G --destination D\n\
          \x20                                 --action A --rev N --seq S --data TEXTO\n\
          \x20                                 Envía TEXTO a la PTY revalidando el arriendo;\n\
@@ -582,19 +638,35 @@ fn print_help() {
          \x20   REVOCACIÓN (propietario): curl -X DELETE --unix-socket RUTA http://localhost/revoke\n\
          \x20   ESCRITURA CONSENTIDA: sin ruta de consulta; solo begira turn (arriba)\n\
          \x20     o el tecleo en la terminal propia de run --pty. Un GET nunca escribe.\n\
-         \x20   curl -X POST --unix-socket RUTA http://localhost/mark\n\
-         \x20   curl --unix-socket RUTA http://localhost/evidence\n\
-         \x20   curl -X DELETE --unix-socket 'RUTA' 'http://localhost/mark?id=1'\n\
-         \x20   curl --unix-socket RUTA http://localhost/screen?since=N\n\
-         \x20   curl --unix-socket RUTA 'http://localhost/events?since=N&timeout_ms=T'\n\
-         \x20   curl -X POST --unix-socket RUTA 'http://localhost/guide/start?journey=locate-project&expected_dir=DIR'\n\
-         \x20   curl --unix-socket RUTA http://localhost/guide\n\
-         \x20   curl -X POST --unix-socket RUTA 'http://localhost/domain/capabilities?instance=I&acceptance=true&confirmation=true&rejection=true'\n\
-         \x20   curl -X POST --unix-socket RUTA 'http://localhost/domain/facts?instance=I&operation=O&kind=accepted'\n\
-         \x20   curl --unix-socket RUTA http://localhost/domain/operations\n\
-         \x20   curl -X POST --unix-socket RUTA -H 'Content-Type: application/json' --data-binary @traza.json http://localhost/v1/traces\n\
-         \x20   curl --unix-socket RUTA 'http://localhost/v1/traces/explain?trace_id=ID'\n\
-         \x20   curl --unix-socket RUTA http://localhost/v1/obi/status\n\
+         \x20   CONTROL local (propietario): curl -X POST --unix-socket RUTA http://localhost/mark\n\
+         \x20     (congela la ventana de evidencia en memoria; no teclea en la PTY)\n\
+         \x20   CONSULTA (observador): curl --unix-socket RUTA http://localhost/evidence\n\
+         \x20     (resume la ventana sin congelar nada nuevo)\n\
+         \x20   CONTROL local (propietario): curl -X DELETE --unix-socket 'RUTA' 'http://localhost/mark?id=1'\n\
+         \x20     (descarta la marca N y libera su copia)\n\
+         \x20   CONSULTA (observador): curl --unix-socket RUTA http://localhost/screen?since=N\n\
+         \x20   CONSULTA (observador): curl --unix-socket RUTA 'http://localhost/events?since=N&timeout_ms=T'\n\
+         \x20     (con timeout_ms espera; la entrega no consume más allá de tu cursor)\n\
+         \x20   CONTROL local (propietario): curl -X POST --unix-socket RUTA 'http://localhost/guide/start?journey=locate-project&expected_dir=DIR'\n\
+         \x20     (crea la guía en el supervisor y muestra la propuesta; no la teclea;\n\
+         \x20      con una guía viva: 409 guide_already_active)\n\
+         \x20   CONSULTA QUE EVALÚA: curl --unix-socket RUTA http://localhost/guide\n\
+         \x20     (evalúa el paso; al acreditar la condición avanza un paso en la guía,\n\
+         \x20      sin escribir en la PTY; sin guía: 409 guide_not_started)\n\
+         \x20   CONTROL local (propietario): curl -X POST --unix-socket RUTA 'http://localhost/domain/capabilities?instance=I&acceptance=true&confirmation=true&rejection=true'\n\
+         \x20     (declara capacidades del productor y anota el hecho en la ventana;\n\
+         \x20      no toca la PTY ni el comando)\n\
+         \x20   CONTROL local (propietario): curl -X POST --unix-socket RUTA 'http://localhost/domain/facts?instance=I&operation=O&kind=accepted'\n\
+         \x20     (ingiere un hecho de dominio en la ventana de evidencia; no toca la PTY)\n\
+         \x20   CONSULTA (observador): curl --unix-socket RUTA http://localhost/domain/operations\n\
+         \x20   CONTROL local (propietario): curl -X POST --unix-socket RUTA -H 'Content-Type: application/json' --data-binary @traza.json http://localhost/v1/traces\n\
+         \x20     (ingesta OTLP saneada en el supervisor; no toca la PTY ni el comando)\n\
+         \x20   CONSULTA (observador): curl --unix-socket RUTA 'http://localhost/v1/traces/explain?trace_id=ID'\n\
+         \x20   CONSULTA (observador): curl --unix-socket RUTA http://localhost/v1/obi/status\n\
+         \x20   Nota: un GET nunca escribe en la PTY, pero GET /guide, /uat y\n\
+         \x20   /uat/report sí evalúan (pueden avanzar su registro). Todo POST/\n\
+         \x20   DELETE de esta lista cambia algo en el supervisor o en su\n\
+         \x20   almacén local, nunca teclea en la PTY (eso es solo el turno).\n\
          \n\
          begira remote invite  --socket RUTA --recipient ID [--ttl-secs N|--ttl-ms N]\n\
          begira remote invites --socket RUTA\n\
@@ -1909,10 +1981,16 @@ fn cmd_run(args: &[String]) -> i32 {
         None
     };
 
-    // Única instrucción de descubrimiento local (una línea por stderr),
-    // con las clases de BEG-072 etiquetadas en el propio anuncio:
-    // consulta (observador), revocación (propietario) y, solo con
-    // --pty, escritura consentida (turno delegado o tecleo humano).
+    // Única instrucción de descubrimiento local (por stderr), con
+    // las clases de BEG-072 etiquetadas en el propio anuncio:
+    // consulta (observador), revocación (propietario), control
+    // local (propietario) y, solo con --pty, escritura consentida
+    // (turno delegado o tecleo humano). BEG-104: la ruta del
+    // socket se muestra una sola vez (SOCK=…); las órdenes la
+    // referencian como $SOCK sin repetir la ruta tecleada, y la
+    // guía (--start) va en control local, no bajo el rótulo de
+    // consulta: crea la guía en el supervisor (cambia la sesión)
+    // sin teclear nada en la PTY.
     let screen_hint = if pty_size.is_some() {
         let typing_hint = if human_writes {
             " · escritura consentida (tecleo humano local): teclea aquí, \
@@ -1920,17 +1998,15 @@ fn cmd_run(args: &[String]) -> i32 {
              a los observadores"
         } else {
             " · escritura consentida (delegada, turno revocable): begira turn \
-             --socket <socket> grant/effect/reconcile/return (ver begira help)"
+             --socket $SOCK grant/effect/reconcile/return (ver begira help)"
         };
         format!(
-            " · consulta (observador): pantalla: curl --unix-socket {} \
+            " · consulta (observador): pantalla: curl --unix-socket $SOCK \
              http://localhost/screen · avisos de fin de comando: \
-             curl --unix-socket {} http://localhost/events · guía local \
-             de un paso: begira guide --socket {} --start \
-             --expected-dir DIRECTORIO{}",
-            socket.display(),
-            socket.display(),
-            socket.display(),
+             curl --unix-socket $SOCK http://localhost/events · control \
+             local del propietario: guía de un paso (crea la guía en el \
+             supervisor; no teclea la propuesta): begira guide \
+             --socket $SOCK --start --expected-dir DIRECTORIO{}",
             typing_hint
         )
     } else {
@@ -1940,21 +2016,16 @@ fn cmd_run(args: &[String]) -> i32 {
     };
     eprintln!(
         "begira listo: vigila este comando sin depender de esta terminal — \
-         consulta (observador, solo lectura): estado: \
-         curl --unix-socket {} http://localhost/status · espera: \
-         curl --unix-socket {} http://localhost/wait · proceso y presión \
-         del grupo: curl --unix-socket {} http://localhost/process · \
-         revocación (propietario): curl -X DELETE --unix-socket {} \
+         en otra terminal: SOCK={} · consulta (observador, solo lectura): \
+         estado: curl --unix-socket $SOCK http://localhost/status · espera: \
+         curl --unix-socket $SOCK http://localhost/wait · proceso y presión \
+         del grupo: curl --unix-socket $SOCK http://localhost/process · \
+         revocación (propietario): curl -X DELETE --unix-socket $SOCK \
          http://localhost/revoke · control local del propietario: marcar \
-         «aquí me he perdido»: curl -X POST --unix-socket {} \
+         «aquí me he perdido»: curl -X POST --unix-socket $SOCK \
          http://localhost/mark · compartir en solo lectura con otra \
          máquina (consulta remota, opcional, apagado por defecto): \
-         begira remote invite --socket {} --recipient ID{}",
-        socket.display(),
-        socket.display(),
-        socket.display(),
-        socket.display(),
-        socket.display(),
+         begira remote invite --socket $SOCK --recipient ID{}",
         socket.display(),
         screen_hint
     );
@@ -2319,10 +2390,20 @@ fn cmd_screen(args: &[String]) -> i32 {
 }
 
 /// Guía local de un paso cada vez (BEG-004): cliente mínimo de las
-/// rutas `/guide*`. Sin acción evalúa el paso actual; `--start`
-/// crea la guía en el supervisor; `--hint`/`--pause`/`--resume`/
-/// `--abandon` son acciones locales que no repiten órdenes dadas.
-/// La propuesta nunca se ejecuta desde aquí: solo se muestra.
+/// rutas `/guide*`, con su clase antes de copiarlas (BEG-104):
+/// `--start` es CONTROL local (POST: crea la guía en el supervisor
+/// y muestra la propuesta; 409 `guide_already_active` si ya hay una
+/// viva, 400 `bad_request` si falta la carpeta esperada); sin
+/// acción es CONSULTA QUE EVALÚA (GET: comprueba la condición y,
+/// al acreditarla, avanza un paso registrándolo una sola vez;
+/// cambia la guía, nunca la PTY; 409 `guide_not_started` sin guía);
+/// `--hint`/`--pause`/`--resume`/`--abandon` son CONTROL local
+/// (POST: pista sin avanzar, pausa, reanudación en el mismo paso
+/// y abandono terminal, respectivamente). Sin `--pty`: 409
+/// `pty_not_enabled` en todas. La propuesta nunca se ejecuta ni
+/// se teclea desde aquí: solo se muestra. Salida: 0 solo con
+/// HTTP 200, 1 en error del servidor o de contacto, 2 en uso.
+/// Imprime el cuerpo JSON del supervisor tal cual.
 fn cmd_guide(args: &[String]) -> i32 {
     let mut socket: Option<PathBuf> = None;
     let mut start = false;

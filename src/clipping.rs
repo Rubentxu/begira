@@ -42,8 +42,8 @@
 //! los anchos: solo ids y veredictos.
 //!
 //! Formato de entrada (el mismo texto para ambos motores), TSV:
-//!   H\t<evidence_id>\t<complete|incomplete>
-//!   E\t<seq>\t<object_id>\t<med>\t<med_unidad>\t<med_escala>\t<caja>\t<caja_unidad>\t<caja_escala>
+//!   `H\t<evidence_id>\t<complete|incomplete>`
+//!   `E\t<seq>\t<object_id>\t<med>\t<med_unidad>\t<med_escala>\t<caja>\t<caja_unidad>\t<caja_escala>`
 //! Anchos en milli-unidades enteras (u64); escala en permil (1000 =
 //! 1,0×); `-` = campo ausente. Un trío (ancho, unidad, escala) con
 //! algún `-` se trata como fuente ausente → `falta_fuente`.
@@ -183,12 +183,25 @@ pub struct Summary {
 }
 
 /// Error de lote inválido: se declara, nunca se afirma un veredicto.
+///
+/// Es la única vía de error de las fronteras [`parse_wire`],
+/// [`evaluate_wire`] y [`parse_collection_cases`] de este módulo:
+/// cualquier entrada fuera del contrato (cabecera ausente o
+/// duplicada, campos de más o de menos, id no admitido, unidad
+/// fuera del vocabulario cerrado, escala cero o no numérica,
+/// `seq` cero o no numérica, más de [`MAX_ENTRIES`] entradas o
+/// línea de tipo desconocido) llega aquí con la razón concreta en
+/// `reason`, nunca como un veredicto parcial.
 #[derive(Clone, Debug)]
 pub enum ClipError {
+    /// Lote fuera del contrato de entrada; `reason` nombra la
+    /// línea o el campo y el valor rechazado.
     InvalidBatch { reason: String },
 }
 
 impl ClipError {
+    /// Tipo estable del error en la salida (`invalid_batch` en la
+    /// línea `X` del invitado WASM y en `begira clipping`).
     pub fn kind(&self) -> &'static str {
         "invalid_batch"
     }
@@ -255,6 +268,38 @@ fn parse_trio(
 /// Parsea el cable TSV compartido por ambos motores. Es el mismo
 /// código en nativo y en WASM: un lote inválido se rechaza igual
 /// en los dos (sin veredicto, con la razón declarada).
+///
+/// # Errores
+///
+/// Devuelve [`ClipError::InvalidBatch`] con la razón concreta
+/// (línea y campo) ante: sin cabecera de evidencia, cabecera
+/// duplicada, cabecera sin 3 campos, `evidence_id` u `object_id`
+/// no admitidos (vacío, más de 64 caracteres o caracteres fuera de
+/// `[A-Za-z0-9._-/]`), completitud fuera de
+/// `complete|incomplete`, entrada antes de la cabecera, entrada
+/// sin 9 campos, `seq` no numérica o cero, ancho o escala no
+/// numéricos, unidad fuera del vocabulario cerrado
+/// (`px|pt|mm|cm|in`), escala cero, más de [`MAX_ENTRIES`]
+/// entradas o tipo de línea desconocido.
+///
+/// # Efectos
+///
+/// Función pura: no guarda estado entre llamadas y no conserva el
+/// texto crudo más allá del [`Batch`] devuelto. Un trío
+/// (ancho, unidad, escala) con algún `-` no es error: se trata
+/// como fuente ausente (`measured`/`available` en `None`) y la
+/// regla lo declara después como `falta_fuente`.
+///
+/// # Ejemplo
+///
+/// ```text
+/// H\tev-1\tcomplete
+/// E\t1\tobj-1\t12000\tpx\t1000\t10000\tpx\t1000
+/// ```
+///
+/// produce un [`Batch`] de una entrada con medida de 12000
+/// milli-px y caja de 10000 milli-px para `obj-1` (ver
+/// [`evaluate_wire`] para el veredicto).
 pub fn parse_wire(text: &str) -> Result<Batch, ClipError> {
     let mut evidence_id: Option<String> = None;
     let mut declared_complete = false;
@@ -359,6 +404,26 @@ fn has_relevant_gap(batch: &Batch) -> bool {
 
 /// Evalúa la regla sobre UN lote (función pura: sin estado entre
 /// lotes, imposible contaminar una evidencia con otra).
+///
+/// # Efectos
+///
+/// No muta `batch` ni conserva estado entre llamadas. Por objeto
+/// manda la entrada vigente (la de mayor `seq`); el orden de
+/// llegada no afecta al resultado. Los veredictos salen ordenados
+/// por `object_id`. Precedencia determinista al no afirmar:
+/// `hueco_relevante` (lote incompleto, `seq` duplicados o no
+/// contiguos desde 1) > `falta_fuente` (medida o caja ausentes en
+/// la entrada vigente) > `escala_distinta` (unidades o escala
+/// distintas; nunca se convierte). Solo afirma
+/// `recorte_confirmado` o `sin_recorte` con ambas fuentes
+/// presentes, mismas unidades y misma escala, y lleva las
+/// unidades solo en ese caso.
+///
+/// # Ejemplo
+///
+/// Con el [`Batch`] del ejemplo de [`parse_wire`], el veredicto
+/// único es `recorte_confirmado` en `px` (12000 > 10000 a igual
+/// unidad y escala); véase [`evaluate_wire`].
 pub fn evaluate(batch: &Batch) -> Summary {
     let gap = has_relevant_gap(batch);
     let mut by_object: BTreeMap<&str, &Entry> = BTreeMap::new();
@@ -412,6 +477,30 @@ pub fn evaluate(batch: &Batch) -> Summary {
 }
 
 /// Atajo del cable compartido: parsea y evalúa en un paso.
+///
+/// # Errores
+///
+/// Los de [`parse_wire`]: un lote inválido no produce veredicto
+/// parcial, solo [`ClipError::InvalidBatch`] con su razón.
+///
+/// # Efectos
+///
+/// El mismo efecto puro que [`parse_wire`] + [`evaluate`]: sin
+/// estado entre llamadas; es la frontera que ejecutan el
+/// subcomando `begira clipping`, el motor nativo del laboratorio
+/// y (compilada a WASM) el invitado del navegador.
+///
+/// # Ejemplo
+///
+/// ```text
+/// H\tev-1\tcomplete
+/// E\t1\tobj-1\t12000\tpx\t1000\t10000\tpx\t1000
+/// ```
+///
+/// se evalúa a un [`Summary`] con `confirmed == 1` y un veredicto
+/// `recorte_confirmado` en `px` para `obj-1`; si la medida fuera
+/// `-` (ausente), el veredicto sería `no_afirmable` con razón
+/// `falta_fuente` y sin unidades.
 pub fn evaluate_wire(text: &str) -> Result<Summary, ClipError> {
     Ok(evaluate(&parse_wire(text)?))
 }
@@ -420,6 +509,24 @@ pub fn evaluate_wire(text: &str) -> Result<Summary, ClipError> {
 /// comparación byte a byte de la matriz DoD usa este formato).
 /// Línea `S` con revisión e identidad; una línea `V` por objeto.
 /// Sin anchos, sin seqs, sin eventos por glifo, sin texto (AC#3).
+///
+/// # Efectos
+///
+/// Función pura sobre el [`Summary`] recibido: no muta nada y
+/// produce siempre la misma cadena para el mismo resumen
+/// (veredictos ya ordenados por `object_id`). Unidades y razón
+/// viajan como `-` cuando no aplican: unidades solo al afirmar,
+/// razón solo al no afirmar.
+///
+/// # Ejemplo
+///
+/// Para el [`Summary`] de [`evaluate_wire`] sobre el lote de su
+/// ejemplo, la salida es:
+///
+/// ```text
+/// S\tbegira.clipping/1\tev-1\t1\t1\t0\t0
+/// V\tobj-1\trecorte_confirmado\tpx\t-
+/// ```
 pub fn render_tsv(summary: &Summary) -> String {
     let mut out = format!(
         "S\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -459,6 +566,23 @@ fn json_string(value: &str) -> String {
 
 /// Resumen JSON para el agente (escritorio/`begira clipping`):
 /// mismos campos acotados que el TSV, ninguna entrada cruda.
+///
+/// # Efectos
+///
+/// Función pura sobre el [`Summary`] recibido, con la misma
+/// disciplina que [`render_tsv`]: sin anchos, sin `seq`, sin
+/// texto medido —solo revisión, identidad de la evidencia,
+/// contadores y veredicto por objeto, con `units`/`reason` en
+/// `null` cuando no aplican. Idéntico resumen, idéntica cadena.
+///
+/// # Ejemplo
+///
+/// Para el [`Summary`] de [`evaluate_wire`] sobre el lote de su
+/// ejemplo, la salida es:
+///
+/// ```text
+/// {"state":"ok","rule_revision":"begira.clipping/1","contract_version":1,"evidence_id":"ev-1","objects":1,"confirmed":1,"sin_recorte":0,"no_afirmable":0,"verdicts":[{"object_id":"obj-1","verdict":"recorte_confirmado","units":"px","reason":null}]}
+/// ```
 pub fn render_json(summary: &Summary) -> String {
     let verdicts: Vec<String> = summary
         .verdicts
@@ -555,6 +679,9 @@ impl AbiBuffers {
         self.input.as_mut_ptr()
     }
 
+    /// Capacidad retenida del búfer de entrada (marca de agua del
+    /// mayor `size` pedido hasta ahora): nunca decrece en la
+    /// instancia; crece solo al pedir más que lo retenido.
     pub fn input_capacity(&self) -> usize {
         self.input.capacity()
     }
@@ -566,10 +693,18 @@ impl AbiBuffers {
         self.output.extend_from_slice(bytes);
     }
 
+    /// Contenido vigente del búfer de salida: lo dejado por la
+    /// última llamada a [`AbiBuffers::set_output`] (o el TSV de la
+    /// última evaluación en el invitado). La siguiente
+    /// evaluación lo sobrescribe: quien lo lea debe copiarlo
+    /// antes de la siguiente llamada.
     pub fn output(&self) -> &[u8] {
         &self.output
     }
 
+    /// Capacidad retenida del búfer de salida (marca de agua de
+    /// la mayor salida producida hasta ahora): nunca decrece en
+    /// la instancia.
     pub fn output_capacity(&self) -> usize {
         self.output.capacity()
     }
@@ -599,6 +734,21 @@ pub struct CollectionCase {
 /// por caso, `CASO\t<nombre>\t<valido|invalido>` con secciones
 /// `WIRE` y `ESPERADO` cerradas por `FIN`. Los errores nombran la
 /// línea y, si se conoce, el caso.
+///
+/// # Errores
+///
+/// `Err` con la línea (y el caso, si se conoce) ante: falta la
+/// cabecera de versión, línea que no es `CASO` con 3 campos,
+/// tipo de caso fuera de `valido|invalido`, nombre duplicado,
+/// sección `WIRE`/`ESPERADO` ausente o fuera de orden, `WIRE` o
+/// `ESPERADO` vacíos, colección truncada sin `FIN`, o colección
+/// sin casos.
+///
+/// # Efectos
+///
+/// Función pura: solo lee `text` y devuelve los casos en orden
+/// de aparición, con `wire`/`expected` literales (incluido el
+/// salto de línea final de cada sección).
 pub fn parse_collection_cases(text: &str) -> Result<Vec<CollectionCase>, String> {
     let mut cases: Vec<CollectionCase> = Vec::new();
     let mut saw_header = false;
