@@ -73,6 +73,7 @@ mod ontology;
 mod otlp;
 mod perception;
 mod pipelinek;
+mod predict;
 mod pressure;
 mod process;
 mod proposal;
@@ -129,7 +130,7 @@ fn main() {
             if native_messaging_invocation(&args) {
                 tabhost::run_stdio()
             } else {
-                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|voice|help> ... (begira help para detalle)");
+                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|voice|predict|help> ... (begira help para detalle)");
                 2
             }
         }
@@ -176,6 +177,10 @@ fn main() {
         // BEG-133: sonda de voz local (motores ya presentes;
         // lo ausente se declara NOT_RUN, nunca se finge).
         Some("voice") => cmd_voice(&args[1..]),
+        // BEG-134: sonda de prediccion EWMA/CUSUM (serie
+        // estacionaria puntuada, deriva abstenida y revision
+        // vieja descartada, todo medido en el arnes declarado).
+        Some("predict") => cmd_predict(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
         // BEG-016: adaptador de lectura de PipelineK (explicar el
@@ -2463,6 +2468,23 @@ fn cmd_voice(args: &[String]) -> i32 {
     }
     let probes = voice::probe_engines();
     println!("{}", voice::render_probe_json(&probes));
+    0
+}
+
+/// `begira predict` (BEG-134): sonda del contrato
+/// `Predictor` con el baseline EWMA/CUSUM. Declara la
+/// prediccion estacionaria con su par archivado y
+/// metricas, la abstencion por deriva y el descarte por
+/// revision vieja. Sondear nunca predice sobre datos de
+/// campo ni llama a ningun modelo: salida 0 siempre que
+/// la sonda misma pudo declararse.
+fn cmd_predict(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
+        eprintln!("uso: begira predict [--probe]  (sonda de prediccion EWMA/CUSUM; sin modelo externo)");
+        return 2;
+    }
+    let report = predict::probe_baseline();
+    println!("{}", predict::render_probe_json(&report));
     0
 }
 
