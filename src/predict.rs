@@ -81,10 +81,38 @@
 //! ([`evaluate_adoption`]). Jev/System One sigue siendo la
 //! referencia de decision; un predictor solo predice
 //! estados, nunca decide ni concede permiso.
+//!
+//! BEG-149: proveedor real opcional tras el mismo sobre.
+//! Un modelo JEPA real seria otro [`Predictor`] con su
+//! identidad y version registradas y su VRAM medida; hasta
+//! que exista en la maquina, su estado es `NOT_RUN` por
+//! componente. La disponibilidad se declara solo por la
+//! ruta de modelo anunciada en el entorno
+//! ([`detect_real_jepa_model`]): ruta existente => hay
+//! artefacto declarado; sin ruta, ruta vacia o ruta
+//! inexistente => `NOT_RUN`. Nunca se descarga, instala
+//! ni escanea en silencio artefacto alguno. La identidad
+//! reservada ([`JEPA_REAL_PREDICTOR_ID`]) no lleva base
+//! registrada: registrarla sin modelo medido haria que el
+//! motor aceptara predicciones de un proveedor inexistente.
+//! La comparativa generica ([`compare_with_candidate`])
+//! ejecuta cualquier proveedor —el doble etiquetado o un
+//! modelo real futuro— por el mismo arnes de sesiones de
+//! BEG-135, declara por sesion quien predijo, quien se
+//! abstuvo y quien acerto ([`compare_sessions`]), y aplica
+//! el criterio falsable de adopcion ([`evaluate_adoption`]).
+//! Empate, derrota, pares insuficientes o `NOT_RUN`
+//! mantienen al baseline EWMA/CUSUM como unico predictor
+//! real ([`comparison_conclusion`]): el doble nunca se
+//! presenta como JEPA real, ni siquiera si sus numeros
+//! pasaran. Sin JEPA el producto es el mismo: la sonda por
+//! defecto ([`probe_baseline`]) no necesita al doble y el
+//! nucleo funciona igual.
 
 #![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::time::Instant;
 
 use crate::evidence::json_string;
@@ -1386,6 +1414,101 @@ pub fn evaluate_adoption(
     }
 }
 
+/// Identidad reservada del futuro proveedor JEPA real
+/// (BEG-149). Sin base registrada a proposito: hasta que
+/// exista un modelo medido en la maquina, `predict.jepa-real@v1`
+/// no resuelve en el registro y el motor descarta contado
+/// cualquier proveedor que la declare, en vez de aceptar
+/// predicciones de un modelo inexistente.
+pub const JEPA_REAL_PREDICTOR_ID: &str = "jepa-real";
+/// Variable de entorno que anuncia la ruta local del
+/// artefacto del modelo JEPA real, si existe. Declarar la
+/// ruta nunca descarga ni instala nada.
+pub const JEPA_MODEL_ENV_VAR: &str = "BEGIRA_JEPA_MODEL";
+/// Variable alternativa de la ruta local del modelo JEPA
+/// real, para quien ya la usa con el sufijo `_PATH`.
+pub const JEPA_MODEL_ENV_VAR_PATH: &str = "BEGIRA_JEPA_MODEL_PATH";
+
+/// Disponibilidad declarada de un modelo JEPA real en esta
+/// maquina (BEG-149): `available` solo cuando una ruta
+/// anunciada por el entorno existe en el disco local. Sin
+/// ruta anunciada, con ruta vacia o con ruta inexistente,
+/// el estado es `NOT_RUN` y manda el baseline EWMA/CUSUM.
+/// Que la ruta exista declara un artefacto presente; la
+/// adopcion sigue exigiendo proveedor real tras el
+/// contrato, base registrada, VRAM medida y el criterio
+/// falsable de [`evaluate_adoption`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RealJepaAvailability {
+    pub available: bool,
+    /// `"available"` o `"NOT_RUN"`: el lado real nunca se
+    /// afirma sin artefacto declarado y existente.
+    pub status: &'static str,
+    /// De donde salio la ruta: la variable de entorno que
+    /// la anuncio, o `"not_configured"` si ninguna la anunco.
+    pub source: &'static str,
+    /// Ruta anunciada, cuando la hay.
+    pub path: Option<String>,
+}
+
+impl RealJepaAvailability {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"available\":{},\"status\":{},\"source\":{},\"path\":{}}}",
+            self.available,
+            json_string(self.status),
+            json_string(self.source),
+            self.path
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_string()),
+        )
+    }
+}
+
+/// Nucleo puro de la disponibilidad: sin ruta (o con ruta
+/// vacia) no hay modelo; con ruta sin existencia tampoco;
+/// solo ruta anunciada y existente declara artefacto.
+/// `source` nombra la variable que anuncio la ruta.
+pub fn real_jepa_availability_from(
+    source: &'static str,
+    candidate: Option<&str>,
+    path_exists: bool,
+) -> RealJepaAvailability {
+    match candidate {
+        Some(path) if !path.trim().is_empty() => RealJepaAvailability {
+            available: path_exists,
+            status: if path_exists { "available" } else { "NOT_RUN" },
+            source,
+            path: Some(path.to_string()),
+        },
+        _ => RealJepaAvailability {
+            available: false,
+            status: "NOT_RUN",
+            source: "not_configured",
+            path: None,
+        },
+    }
+}
+
+/// Comprueba si hay un modelo JEPA real declarado en esta
+/// maquina: lee la primera variable de entorno configurada
+/// ([`JEPA_MODEL_ENV_VAR`], luego [`JEPA_MODEL_ENV_VAR_PATH`])
+/// y contrasta solo la existencia de esa ruta local. No
+/// crea, descarga ni instala artefacto alguno, y no escanea
+/// el disco buscando modelos no anunciados.
+pub fn detect_real_jepa_model() -> RealJepaAvailability {
+    for source in [JEPA_MODEL_ENV_VAR, JEPA_MODEL_ENV_VAR_PATH] {
+        if let Ok(value) = std::env::var(source) {
+            if !value.trim().is_empty() {
+                let exists = Path::new(&value).exists();
+                return real_jepa_availability_from(source, Some(&value), exists);
+            }
+        }
+    }
+    real_jepa_availability_from("not_configured", None, false)
+}
+
 /// Sesion del corpus comparativo: fixture declarado y
 /// autorizado, separado por sesion (ninguna metrica mezcla
 /// sesiones; cada sesion corre en su propio motor). El
@@ -1532,6 +1655,153 @@ pub fn pool_metrics(sessions: &[ProviderSessionResult]) -> ScoreMetrics {
     }
 }
 
+/// Quien manda en una sesion comparada (BEG-149): donde
+/// ambos predicen manda el menor MAE archivado (empate
+/// exacto declarado `Tie`); donde solo uno predice se
+/// declara la abstencion del otro, sin comparar MAE entre
+/// regimenes con distinta cobertura.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionWinner {
+    /// Ambos predicen y el baseline acierta mas (menor MAE).
+    Baseline,
+    /// Ambos predicen y el candidato acierta mas (menor MAE).
+    Candidate,
+    /// Ambos predicen con el mismo MAE archivado.
+    Tie,
+    /// El baseline se abstuvo en toda la sesion y el
+    /// candidato si predijo: cobertura sin comparacion.
+    BaselineAbstains,
+    /// El candidato se abstuvo en toda la sesion y el
+    /// baseline si predijo.
+    CandidateAbstains,
+    /// Ninguno de los dos archivó par alguno en la sesion.
+    BothAbstain,
+}
+
+impl SessionWinner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionWinner::Baseline => "baseline",
+            SessionWinner::Candidate => "candidate",
+            SessionWinner::Tie => "tie",
+            SessionWinner::BaselineAbstains => "baseline_abstains",
+            SessionWinner::CandidateAbstains => "candidate_abstains",
+            SessionWinner::BothAbstain => "both_abstain",
+        }
+    }
+}
+
+/// Comparacion de una sesion entre baseline y candidato,
+/// con las metricas archivadas de cada uno y sus conteos
+/// de abstencion. Es la declaracion por sesion de donde
+/// gana y donde pierde cada predictor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionComparison {
+    pub session: String,
+    pub baseline_metrics: ScoreMetrics,
+    pub candidate_metrics: ScoreMetrics,
+    pub baseline_abstained: u64,
+    pub candidate_abstained: u64,
+    pub winner: SessionWinner,
+}
+
+impl SessionComparison {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"session\":{},\"winner\":{},\"baseline_n\":{},\"candidate_n\":{},\"baseline_mae\":{},\"candidate_mae\":{},\"baseline_abstained\":{},\"candidate_abstained\":{}}}",
+            json_string(&self.session),
+            json_string(self.winner.as_str()),
+            self.baseline_metrics.n,
+            self.candidate_metrics.n,
+            fmt3(self.baseline_metrics.mae),
+            fmt3(self.candidate_metrics.mae),
+            self.baseline_abstained,
+            self.candidate_abstained,
+        )
+    }
+}
+
+/// Declara el ganador de una sesion desde los pares
+/// archivados: sin pares en un lado no hay MAE comparable
+/// y manda la abstencion declarada; con pares en ambos,
+/// el menor MAE (empate exacto: `Tie`).
+pub fn session_winner(
+    baseline: &ProviderSessionResult,
+    candidate: &ProviderSessionResult,
+) -> SessionWinner {
+    match (baseline.metrics.n, candidate.metrics.n) {
+        (0, 0) => SessionWinner::BothAbstain,
+        (0, _) => SessionWinner::BaselineAbstains,
+        (_, 0) => SessionWinner::CandidateAbstains,
+        _ if candidate.metrics.mae < baseline.metrics.mae => SessionWinner::Candidate,
+        _ if candidate.metrics.mae > baseline.metrics.mae => SessionWinner::Baseline,
+        _ => SessionWinner::Tie,
+    }
+}
+
+/// Compara sesion a sesion baseline y candidato por nombre
+/// de sesion (mismo corpus, mismo arnes). Las sesiones sin
+/// pareja en el otro lado se omiten: nunca se compara una
+/// estacionaria con una deriva.
+pub fn compare_sessions(
+    baseline: &[ProviderSessionResult],
+    candidate: &[ProviderSessionResult],
+) -> Vec<SessionComparison> {
+    let mut comparisons = Vec::new();
+    for base in baseline {
+        if let Some(cand) = candidate.iter().find(|s| s.session == base.session) {
+            comparisons.push(SessionComparison {
+                session: base.session.clone(),
+                baseline_metrics: base.metrics,
+                candidate_metrics: cand.metrics,
+                baseline_abstained: base.abstained,
+                candidate_abstained: cand.abstained,
+                winner: session_winner(base, cand),
+            });
+        }
+    }
+    comparisons
+}
+
+/// Conclusion de la comparativa (BEG-149): adoptar al
+/// candidato solo si el criterio falsable lo aprueba Y el
+/// candidato es un proveedor real declarado. Empate,
+/// derrota, `NOT_RUN` o candidato no real (el doble)
+/// mantienen al baseline EWMA/CUSUM como unico predictor
+/// real.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComparisonConclusion {
+    /// El candidato supera el criterio y es real: puede
+    /// sustituir o acompañar al baseline.
+    AdoptCandidate,
+    /// El baseline EWMA/CUSUM sigue como unico predictor
+    /// real; JEPA queda descartado por ahora.
+    KeepBaselineSoleReal,
+}
+
+impl ComparisonConclusion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ComparisonConclusion::AdoptCandidate => "adopt_candidate",
+            ComparisonConclusion::KeepBaselineSoleReal => "keep_baseline_sole_real",
+        }
+    }
+}
+
+/// Aplica la regla de conclusion: adoptable y real a la
+/// vez, o el baseline sigue mandando. Un doble etiquetado
+/// nunca se adopta como real, aunque sus numeros pasaran.
+pub fn comparison_conclusion(
+    adoption: &AdoptionEvaluation,
+    candidate_is_real: bool,
+) -> ComparisonConclusion {
+    if adoption.adoptable && candidate_is_real {
+        ComparisonConclusion::AdoptCandidate
+    } else {
+        ComparisonConclusion::KeepBaselineSoleReal
+    }
+}
+
 /// Latencia medida del calculo de pronostico de un
 /// proveedor (llamadas directas, sin motor): media, p95 y
 /// maximo en nanosegundos. Es coste en este proceso, no
@@ -1654,11 +1924,17 @@ fn probe_wayland_gate() -> WaylandGateReport {
     }
 }
 
-/// Informe completo de la comparativa BEG-135: baseline y
-/// doble sobre el mismo corpus por sesiones, latencias
-/// medidas, evaluacion de adopcion del doble (con el
-/// modelo real en `NOT_RUN`: sin VRAM que medir) y el gate
-/// Wayland. Nada aqui es un modelo real.
+/// Informe completo de la comparativa: baseline EWMA/CUSUM
+/// (unico predictor real por defecto) contra un candidato
+/// —el doble etiquetado de BEG-135 en la sonda, o un modelo
+/// real futuro tras el mismo contrato— sobre el mismo corpus
+/// por sesiones, con latencias medidas, veredicto por sesion,
+/// evaluacion del criterio falsable y conclusion. Los campos
+/// `stub_*` nombran al candidato de la sonda historica; en la
+/// comparativa generica son los del proveedor evaluado.
+/// `candidate_is_real` lo declara el llamante:
+/// `probe_jepa_comparison` lo fija a `false` para el doble, y
+/// solo un proveedor real medido puede fijarlo a `true`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JepaComparisonReport {
     pub baseline_sessions: Vec<ProviderSessionResult>,
@@ -1671,6 +1947,18 @@ pub struct JepaComparisonReport {
     pub adoption: AdoptionEvaluation,
     pub criterion: AdoptionCriterion,
     pub wayland: WaylandGateReport,
+    /// Identidad y version del candidato (`<id>@v<n>`).
+    pub candidate_id: String,
+    /// Si el candidato evaluado es un modelo real declarado.
+    pub candidate_is_real: bool,
+    /// VRAM medida del candidato; `None` es `NOT_RUN`.
+    pub candidate_vram_bytes: Option<u64>,
+    /// Disponibilidad del modelo real en esta maquina.
+    pub availability: RealJepaAvailability,
+    /// Ganador declarado sesion a sesion.
+    pub session_comparisons: Vec<SessionComparison>,
+    /// Conclusion frente al criterio falsable.
+    pub conclusion: ComparisonConclusion,
 }
 
 fn false_abstain_permille(sessions: &[ProviderSessionResult], session: &str) -> u32 {
@@ -1687,18 +1975,28 @@ fn false_abstain_permille(sessions: &[ProviderSessionResult], session: &str) -> 
         .unwrap_or(0)
 }
 
-/// Ejecuta la comparativa completa sobre un corpus fresco:
-/// ambos proveedores por el mismo arnes, latencia medida
-/// por proveedor y criterio de adopcion evaluado con el
-/// lado real en `NOT_RUN` (VRAM `None`).
-pub fn probe_jepa_comparison() -> JepaComparisonReport {
+/// Ejecuta la comparativa generica sobre un corpus fresco:
+/// baseline EWMA/CUSUM y `candidate` por el mismo arnes de
+/// sesiones, latencia medida de ambos, veredicto por sesion,
+/// criterio falsable evaluado con la VRAM declarada del
+/// candidato (`None` es `NOT_RUN` y falla cerrado) y
+/// conclusion. Es el camino ejecutable contra un proveedor
+/// JEPA real cuando exista: basta un `Predictor` con base
+/// registrada, su VRAM medida y `candidate_is_real: true`;
+/// sin modelo, el llamante no tiene candidato que pasar y
+/// el lado real permanece `NOT_RUN` por la disponibilidad
+/// declarada ([`detect_real_jepa_model`]).
+pub fn compare_with_candidate<P: Predictor + ?Sized>(
+    candidate: &P,
+    candidate_vram_bytes: Option<u64>,
+    candidate_is_real: bool,
+) -> JepaComparisonReport {
     let baseline = EwmaCusumPredictor::default();
-    let stub = JepaDoublePredictor::default();
     let corpus = comparison_corpus();
     let baseline_sessions: Vec<ProviderSessionResult> =
         corpus.iter().map(|f| run_session(&baseline, f)).collect();
     let stub_sessions: Vec<ProviderSessionResult> =
-        corpus.iter().map(|f| run_session(&stub, f)).collect();
+        corpus.iter().map(|f| run_session(candidate, f)).collect();
     let baseline_pooled = pool_metrics(&baseline_sessions);
     let stub_pooled = pool_metrics(&stub_sessions);
     let history: Vec<f64> = corpus
@@ -1715,18 +2013,20 @@ pub fn probe_jepa_comparison() -> JepaComparisonReport {
         issued_at_ms: 1_000,
     };
     let baseline_latency = measure_forecast_latency(&baseline, &request, &history, 200);
-    let stub_latency = measure_forecast_latency(&stub, &request, &history, 200);
+    let stub_latency = measure_forecast_latency(candidate, &request, &history, 200);
     let stub_false = false_abstain_permille(&stub_sessions, "estacionaria");
     let criterion = AdoptionCriterion::default();
     let adoption = evaluate_adoption(
         &baseline_pooled,
         &stub_pooled,
         stub_latency.p95_ns,
-        None,
+        candidate_vram_bytes,
         stub_false,
         &criterion,
     );
+    let conclusion = comparison_conclusion(&adoption, candidate_is_real);
     JepaComparisonReport {
+        session_comparisons: compare_sessions(&baseline_sessions, &stub_sessions),
         baseline_sessions,
         stub_sessions,
         baseline_pooled,
@@ -1737,7 +2037,24 @@ pub fn probe_jepa_comparison() -> JepaComparisonReport {
         adoption,
         criterion,
         wayland: probe_wayland_gate(),
+        candidate_id: format!(
+            "{}@v{}",
+            candidate.predictor_id(),
+            candidate.predictor_version()
+        ),
+        candidate_is_real,
+        candidate_vram_bytes,
+        availability: detect_real_jepa_model(),
+        conclusion,
     }
+}
+
+/// Sonda historica de BEG-135: la comparativa generica con
+/// el doble etiquetado (`candidate_is_real: false`, VRAM
+/// `None` => lado real `NOT_RUN`). El doble nunca se
+/// presenta como JEPA real en ninguna salida.
+pub fn probe_jepa_comparison() -> JepaComparisonReport {
+    compare_with_candidate(&JepaDoublePredictor::default(), None, false)
 }
 
 fn session_result_json(result: &ProviderSessionResult) -> String {
@@ -1759,11 +2076,15 @@ fn latency_json(latency: &LatencyReport) -> String {
     )
 }
 
-/// JSON de la comparativa: el doble va etiquetado
-/// `double:true` y el JEPA real queda `NOT_RUN` declarado
-/// por componente (VRAM incluida), junto al criterio de
-/// adopcion y su veredicto. Los numeros son del arnes
-/// declarado; la sonda nunca afirma calidad de campo.
+/// JSON de la comparativa: el candidato va etiquetado con
+/// su identidad real (`double:true`/`real:false` para el
+/// doble de BEG-135) y el JEPA real queda `NOT_RUN`
+/// declarado por componente (VRAM incluida) mientras no se
+/// evalue un proveedor real, junto al criterio de adopcion,
+/// su veredicto, el ganador por sesion, la disponibilidad
+/// declarada del modelo y la conclusion. Los numeros son
+/// del arnes declarado; la sonda nunca afirma calidad de
+/// campo.
 pub fn render_jepa_comparison_json(report: &JepaComparisonReport) -> String {
     let baseline_sessions: Vec<String> = report
         .baseline_sessions
@@ -1775,6 +2096,11 @@ pub fn render_jepa_comparison_json(report: &JepaComparisonReport) -> String {
         .iter()
         .map(session_result_json)
         .collect();
+    let comparisons: Vec<String> = report
+        .session_comparisons
+        .iter()
+        .map(SessionComparison::to_json)
+        .collect();
     let failed: Vec<String> = report
         .adoption
         .failed_checks
@@ -1782,12 +2108,37 @@ pub fn render_jepa_comparison_json(report: &JepaComparisonReport) -> String {
         .map(|c| json_string(c))
         .collect();
     let criterion = &report.criterion;
+    let real_jepa = if report.candidate_is_real {
+        "evaluated"
+    } else {
+        "NOT_RUN"
+    };
+    let vram_state = if report.candidate_vram_bytes.is_some() {
+        "measured"
+    } else {
+        "NOT_RUN"
+    };
+    let vram_bytes = report
+        .candidate_vram_bytes
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let mae_ratio = if report.baseline_pooled.n == 0 || report.baseline_pooled.mae == 0.0 {
+        "null".to_string()
+    } else {
+        fmt3(report.stub_pooled.mae / report.baseline_pooled.mae)
+    };
     format!(
-        "{{\"schema\":{},\"schema_version\":1,\"baseline\":{{\"predictor\":\"ewma-cusum@v1\",\"sessions\":[{}],\"pooled\":{},\"latency\":{}}},\"double\":{{\"predictor\":\"jepa-double@v1\",\"double\":true,\"real\":false,\"real_jepa\":\"NOT_RUN\",\"vram\":\"NOT_RUN\",\"vram_bytes\":null,\"sessions\":[{}],\"pooled\":{},\"latency\":{},\"false_abstain_permille\":{}}},\"criterion\":{{\"min_scored_pairs\":{},\"max_mae_ratio\":{},\"coverage_permille\":{},\"coverage_tolerance_permille\":{},\"max_p95_ns\":{},\"max_vram_bytes\":{},\"max_false_abstain_permille\":{}}},\"adoption\":{{\"adoptable\":{},\"failed_checks\":[{}]}},\"wayland_gate\":{{\"no_consent_declared\":{},\"rejected_no_consent\":{},\"samples_fed_with_consent\":{},\"absent_reason\":{}}}}}",
+        "{{\"schema\":{},\"schema_version\":1,\"baseline\":{{\"predictor\":\"ewma-cusum@v1\",\"sessions\":[{}],\"pooled\":{},\"latency\":{}}},\"double\":{{\"predictor\":{},\"double\":{},\"real\":{},\"real_jepa\":{},\"vram\":{},\"vram_bytes\":{},\"sessions\":[{}],\"pooled\":{},\"latency\":{},\"false_abstain_permille\":{}}},\"criterion\":{{\"min_scored_pairs\":{},\"max_mae_ratio\":{},\"coverage_permille\":{},\"coverage_tolerance_permille\":{},\"max_p95_ns\":{},\"max_vram_bytes\":{},\"max_false_abstain_permille\":{}}},\"adoption\":{{\"adoptable\":{},\"failed_checks\":[{}]}},\"wayland_gate\":{{\"no_consent_declared\":{},\"rejected_no_consent\":{},\"samples_fed_with_consent\":{},\"absent_reason\":{}}},\"availability\":{},\"session_comparisons\":[{}],\"conclusion\":{},\"candidate_is_real\":{},\"mae_ratio\":{}}}",
         json_string("begira-jepa-comparison"),
         baseline_sessions.join(","),
         report.baseline_pooled.to_json(),
         latency_json(&report.baseline_latency),
+        json_string(&report.candidate_id),
+        !report.candidate_is_real,
+        report.candidate_is_real,
+        json_string(real_jepa),
+        json_string(vram_state),
+        vram_bytes,
         stub_sessions.join(","),
         report.stub_pooled.to_json(),
         latency_json(&report.stub_latency),
@@ -1810,6 +2161,11 @@ pub fn render_jepa_comparison_json(report: &JepaComparisonReport) -> String {
             .as_deref()
             .map(json_string)
             .unwrap_or_else(|| "null".to_string()),
+        report.availability.to_json(),
+        comparisons.join(","),
+        json_string(report.conclusion.as_str()),
+        report.candidate_is_real,
+        mae_ratio,
     )
 }
 
@@ -2452,6 +2808,215 @@ mod tests {
             report.baseline_latency.p95_ns,
             report.stub_latency.p95_ns,
             report.adoption.failed_checks
+        );
+    }
+
+    #[test]
+    fn sin_modelo_real_disponibilidad_not_run_y_sin_base_registrada() {
+        // Nucleo puro: sin ruta o ruta inexistente => NOT_RUN;
+        // solo la ruta anunciada y existente declara artefacto.
+        let sin_ruta = real_jepa_availability_from(JEPA_MODEL_ENV_VAR, None, false);
+        assert!(!sin_ruta.available);
+        assert_eq!(sin_ruta.status, "NOT_RUN");
+        assert_eq!(sin_ruta.source, "not_configured");
+        assert_eq!(sin_ruta.path, None);
+        let vacia = real_jepa_availability_from(JEPA_MODEL_ENV_VAR, Some("  "), true);
+        assert!(!vacia.available && vacia.status == "NOT_RUN");
+        let ausente =
+            real_jepa_availability_from(JEPA_MODEL_ENV_VAR, Some("/no/existe/jepa.onnx"), false);
+        assert!(!ausente.available);
+        assert_eq!(ausente.status, "NOT_RUN");
+        assert_eq!(ausente.source, JEPA_MODEL_ENV_VAR);
+        let presente = real_jepa_availability_from(
+            JEPA_MODEL_ENV_VAR_PATH,
+            Some("/modelos/jepa/modelo"),
+            true,
+        );
+        assert!(presente.available);
+        assert_eq!(presente.status, "available");
+        // La identidad real esta reservada sin base: sin modelo
+        // medido, el registro no acepta `predict.jepa-real@v1`.
+        assert_ne!(JEPA_REAL_PREDICTOR_ID, "jepa-double");
+        assert!(
+            basis_registration(BK::Rule, predict_basis(JEPA_REAL_PREDICTOR_ID, 1).id()).is_none()
+        );
+        // La sonda del doble declara disponibilidad coherente,
+        // candidato no real, VRAM NOT_RUN y conclusion honesta.
+        let report = probe_jepa_comparison();
+        assert_eq!(
+            report.availability.available,
+            report.availability.status == "available"
+        );
+        assert!(!report.candidate_is_real);
+        assert_eq!(report.candidate_vram_bytes, None);
+        assert_eq!(
+            report.conclusion,
+            ComparisonConclusion::KeepBaselineSoleReal
+        );
+        let json = render_jepa_comparison_json(&report);
+        assert!(
+            json.contains("\"conclusion\":\"keep_baseline_sole_real\""),
+            "json={json}"
+        );
+        assert!(json.contains("\"candidate_is_real\":false"), "json={json}");
+        assert!(
+            json.contains(&format!(
+                "\"status\":{}",
+                json_string(report.availability.status)
+            )),
+            "json={json}"
+        );
+        // Sin JEPA el producto sigue igual: la sonda por defecto
+        // predice con el baseline, sin necesitar al doble.
+        assert!(probe_baseline().stationary_prediction.is_some());
+        println!(
+            "BEG149-DISPONIBILIDAD status={} source={} path={:?} conclusion={}",
+            report.availability.status,
+            report.availability.source,
+            report.availability.path,
+            report.conclusion.as_str()
+        );
+    }
+
+    #[test]
+    fn comparativa_declara_donde_gana_y_pierde_cada_predictor() {
+        let report = probe_jepa_comparison();
+        assert_eq!(report.session_comparisons.len(), 3);
+        let winner = |name: &str| {
+            report
+                .session_comparisons
+                .iter()
+                .find(|c| c.session == name)
+                .expect("sesion comparada")
+                .winner
+        };
+        // Medido por el arnes (BEG-135): el baseline gana en
+        // estacionaria (menor MAE donde ambos predicen), calla
+        // declarado en tendencia (el doble si predice: cobertura
+        // sin MAE comparable) y aun asi el doble no supera el
+        // criterio agregado, como firma la conclusion.
+        assert_eq!(winner("estacionaria"), SessionWinner::Baseline);
+        assert_eq!(winner("tendencia"), SessionWinner::BaselineAbstains);
+        assert_eq!(winner("deriva"), SessionWinner::Candidate);
+        for comparison in &report.session_comparisons {
+            println!(
+                "BEG149-SESION {} winner={} baseline_n={} candidate_n={} baseline_mae={:.3} candidate_mae={:.3} baseline_abstenciones={} candidate_abstenciones={}",
+                comparison.session,
+                comparison.winner.as_str(),
+                comparison.baseline_metrics.n,
+                comparison.candidate_metrics.n,
+                comparison.baseline_metrics.mae,
+                comparison.candidate_metrics.mae,
+                comparison.baseline_abstained,
+                comparison.candidate_abstained
+            );
+        }
+        let ratio = report.stub_pooled.mae / report.baseline_pooled.mae;
+        println!(
+            "BEG149-POOL baseline_n={} candidate_n={} baseline_mae={:.3} candidate_mae={:.3} mae_ratio={:.3} baseline_p95_ns={} candidate_p95_ns={} conclusion={}",
+            report.baseline_pooled.n,
+            report.stub_pooled.n,
+            report.baseline_pooled.mae,
+            report.stub_pooled.mae,
+            ratio,
+            report.baseline_latency.p95_ns,
+            report.stub_latency.p95_ns,
+            report.conclusion.as_str()
+        );
+        assert!(
+            ratio > ADOPTION_MAX_MAE_RATIO,
+            "el doble no supera la mejora exigida: ratio={ratio}"
+        );
+    }
+
+    fn fabricated(session: &str, n: u64, mae: f64, abstained: u64) -> ProviderSessionResult {
+        ProviderSessionResult {
+            provider_id: "fabricado".to_string(),
+            session: session.to_string(),
+            metrics: ScoreMetrics {
+                n,
+                mae,
+                rmse: mae,
+                bias: 0.0,
+                coverage_permille: 950,
+            },
+            scored: Vec::new(),
+            forecasts_requested: 12,
+            issued: n,
+            abstained,
+        }
+    }
+
+    #[test]
+    fn empate_o_derrota_mantienen_el_baseline_y_el_camino_generico_ejecuta() {
+        let base = fabricated("s", 12, 2.0, 0);
+        assert_eq!(
+            session_winner(&base, &fabricated("s", 12, 2.0, 0)),
+            SessionWinner::Tie
+        );
+        assert_eq!(
+            session_winner(&base, &fabricated("s", 12, 3.0, 0)),
+            SessionWinner::Baseline
+        );
+        assert_eq!(
+            session_winner(&base, &fabricated("s", 0, 0.0, 12)),
+            SessionWinner::CandidateAbstains
+        );
+        assert_eq!(
+            session_winner(&fabricated("s", 0, 0.0, 12), &base),
+            SessionWinner::BaselineAbstains
+        );
+        // Conclusion: solo adoptable Y real adopta; el doble,
+        // aun adoptable en numeros, nunca se adopta como real.
+        let adoptable = AdoptionEvaluation {
+            adoptable: true,
+            failed_checks: Vec::new(),
+        };
+        assert_eq!(
+            comparison_conclusion(&adoptable, true),
+            ComparisonConclusion::AdoptCandidate
+        );
+        assert_eq!(
+            comparison_conclusion(&adoptable, false),
+            ComparisonConclusion::KeepBaselineSoleReal
+        );
+        let not_adoptable = AdoptionEvaluation {
+            adoptable: false,
+            failed_checks: vec!["vram_not_run"],
+        };
+        assert_eq!(
+            comparison_conclusion(&not_adoptable, true),
+            ComparisonConclusion::KeepBaselineSoleReal
+        );
+        // Camino generico ejecutable contra cualquier proveedor:
+        // el baseline contra si mismo empata sesion a sesion y,
+        // sin la mejora del 20 %, el empate mantiene al
+        // estadistico como unico real.
+        let report = compare_with_candidate(&EwmaCusumPredictor::default(), Some(1 << 30), false);
+        assert_eq!(report.candidate_id, "ewma-cusum@v1");
+        assert_eq!(report.stub_pooled, report.baseline_pooled);
+        assert!(!report.adoption.adoptable);
+        assert!(
+            report
+                .adoption
+                .failed_checks
+                .contains(&"mae_sin_mejora_suficiente"),
+            "fallos={:?}",
+            report.adoption.failed_checks
+        );
+        assert_eq!(
+            report.conclusion,
+            ComparisonConclusion::KeepBaselineSoleReal
+        );
+        assert!(report
+            .session_comparisons
+            .iter()
+            .all(|c| matches!(c.winner, SessionWinner::Tie | SessionWinner::BothAbstain)));
+        println!(
+            "BEG149-GENERICO candidate={} fallos={:?} conclusion={}",
+            report.candidate_id,
+            report.adoption.failed_checks,
+            report.conclusion.as_str()
         );
     }
 }
