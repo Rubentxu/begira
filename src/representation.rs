@@ -52,7 +52,7 @@
 
 use crate::clipping::{self, Measurement, Unit};
 use crate::nextdraw::{self, Stamp};
-use crate::tabhost::{json_string, parse_json, Json};
+use crate::jsonwire::{json_string, parse_json, Json};
 
 pub const COMPARISON_REVISION: &str = "begira.representacion/1";
 pub const MAX_SAMPLES: usize = 3;

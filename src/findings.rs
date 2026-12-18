@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::evidence::{json_string, Mark};
-use crate::tabhost::{parse_json, Json};
+use crate::jsonwire::{parse_json, Json};
 use crate::uat::{OutcomeKind, UatReport};
 
 /// Versión (build) del binario que acuña los hallazgos: la misma

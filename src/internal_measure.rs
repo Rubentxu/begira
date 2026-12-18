@@ -71,7 +71,7 @@
 use crate::clipping::Measurement;
 use crate::nextdraw::{self, BridgeStatus, Stamp};
 use crate::representation::{self, ClippingMatrix, Stage, StageSample, VerdictKind};
-use crate::tabhost::{json_string, parse_json, Json};
+use crate::jsonwire::{json_string, parse_json, Json};
 
 /// Revisión del informe de medida interna, en cada salida.
 pub const MEASURE_REVISION: &str = "begira.medida-interna/1";

@@ -46,7 +46,7 @@
 //! texto que sale es el del elemento vinculado autorizado.
 
 use crate::evidence::InstanceId;
-use crate::tabhost::{json_string, Json};
+use crate::jsonwire::{json_string, Json};
 use crate::webmcp::Snapshot;
 
 /// Id de elemento tal como lo acepta la fachada de NextDraw
@@ -979,7 +979,7 @@ impl TranscriptSource {
     }
 
     fn push_line(&mut self, line: &str) -> Result<(), &'static str> {
-        let value = crate::tabhost::parse_json(line).map_err(|_| "bad_json_line")?;
+        let value = crate::jsonwire::parse_json(line).map_err(|_| "bad_json_line")?;
         let obj = value.as_object().ok_or("line_not_object")?;
         let op = match get(obj, "op") {
             Some(Json::Str(s)) => s.clone(),
@@ -1110,7 +1110,7 @@ impl SceneSource for TranscriptSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabhost::parse_json;
+    use crate::jsonwire::parse_json;
     use std::collections::VecDeque;
 
     /// Doble fiel de la página de NextDraw, construido SOLO desde

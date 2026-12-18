@@ -71,7 +71,7 @@
 
 use crate::nextdraw::{valid_revision, Stamp};
 use crate::representation;
-use crate::tabhost::{json_string, parse_json, Json};
+use crate::jsonwire::{json_string, parse_json, Json};
 
 /// Revisión del informe de escucha, en cada salida.
 pub const WATCH_REVISION: &str = "begira.vigia-guardado/1";

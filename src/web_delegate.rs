@@ -50,7 +50,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::tabhost::json_string;
+use crate::jsonwire::json_string;
 use crate::uat::Attribution;
 use crate::webmcp::ToolEntry;
 
