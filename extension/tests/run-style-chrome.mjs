@@ -139,6 +139,25 @@ if (defClaro?.visualEvidence?.status === "allowed") {
   check("AC3 captura recortada a la región", false, "sin clip autorizado");
 }
 
+// ── BEG-092 cascada en Chromium real: dos selectores ──
+// .base (14px, antes) contra #titulo-cascada (20px): el computado
+// es 20px y la ganadora debe ser el ID, no la primera casante.
+const cascada = await evaluate(INSPECT("titulo-cascada"));
+console.log("cascada-beg092=" + JSON.stringify({ computado: cascada?.computed?.fontSize, declaracion: cascada?.declarations?.["font-size"]?.selector, token: cascada?.token }));
+check("BEG-092 cascada: estilo computado 20px", cascada?.computed?.fontSize === "20px", cascada?.computed?.fontSize);
+check("BEG-092 cascada: ganadora #titulo-cascada", cascada?.token?.rule === "#titulo-cascada" && cascada?.declarations?.["font-size"]?.status === "winner" && cascada?.declarations?.["font-size"]?.selector === "#titulo-cascada", JSON.stringify(cascada?.token));
+check("BEG-092 cascada: .base queda solo como candidata", (cascada?.candidateRules || []).some((r) => r.selector === ".base") && !(cascada?.winningRules || []).some((r) => r.selector === ".base" && r.declarations?.["font-size"] === "14px"), JSON.stringify(cascada?.winningRules));
+check("BEG-092 cascada: token conforme con la ganadora", cascada?.token?.classification === "conforming" && cascada?.token?.isDefect === false, JSON.stringify(cascada?.token));
+// #titulo-inverso (22px, primero) contra .despues (12px, después):
+// la especificidad del ID vence aunque la clase vaya luego.
+const inverso = await evaluate(INSPECT("titulo-inverso"));
+console.log("inverso-beg092=" + JSON.stringify({ computado: inverso?.computed?.fontSize, token: inverso?.token }));
+check("BEG-092 inverso: computado 22px y ganadora por especificidad", inverso?.computed?.fontSize === "22px" && inverso?.token?.rule === "#titulo-inverso", JSON.stringify(inverso?.token));
+// em contra el padre real: hijo 1.25em de un padre de 20px = 25px.
+const emHijo = await evaluate(INSPECT("em-hijo"));
+console.log("em-beg092=" + JSON.stringify({ computado: emHijo?.computed?.fontSize, token: emHijo?.token }));
+check("BEG-092 em: computado 25px resuelto contra el padre (20px)", emHijo?.computed?.fontSize === "25px" && emHijo?.token?.emBasePx === 20 && emHijo?.token?.classification === "conforming" && emHijo?.token?.rule === ".em-hijo", JSON.stringify(emHijo?.token));
+
 // ── AC1/AC2: sin referencia aplicable → propuesta, jamás error ──
 const prop = await evaluate(INSPECT("truncado-propuesta"));
 console.log("propuesta=" + JSON.stringify(prop?.token));
@@ -180,6 +199,8 @@ console.log(`zoom=viewport ${800}→${wideWidth} dpr=${despuesZoom?.geometry?.sc
 check("zoom distinto: escala DPR=2 aplicada", despuesZoom?.geometry?.scale?.devicePixelRatio === 2, JSON.stringify(despuesZoom?.geometry?.scale));
 check("zoom adverso: el truncamiento desaparece por geometría", antesZoom?.geometry?.truncation?.isTruncated === true && despuesZoom?.geometry?.truncation?.isTruncated === false, JSON.stringify(despuesZoom?.geometry?.truncation));
 check("zoom adverso: no se convierte en defecto de token", despuesZoom?.token?.classification === "design-proposal" && despuesZoom?.token?.isDefect === false, JSON.stringify(despuesZoom?.token));
+const cascadaZoom = await evaluate(INSPECT("titulo-cascada"));
+check("BEG-092 zoom: con otro zoom la ganadora y la conformidad no cambian", cascadaZoom?.token?.rule === "#titulo-cascada" && cascadaZoom?.token?.classification === "conforming" && cascadaZoom?.component === "tarjeta-titulo", JSON.stringify({ token: cascadaZoom?.token, component: cascadaZoom?.component }));
 await send("Emulation.setDeviceMetricsOverride", {
   width: 800, height: 600, deviceScaleFactor: 1, mobile: false,
 }, sessionId);

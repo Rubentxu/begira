@@ -39,6 +39,15 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     width: 280px; font-size: 14px;
   }
+  /* BEG-092 cascada: .base va antes que el ID; gana #titulo-cascada. */
+  .base { font-size: 14px; }
+  #titulo-cascada { font-size: 20px; }
+  /* BEG-092 especificidad sobre orden: el ID va primero y aun así gana. */
+  #titulo-inverso { font-size: 22px; }
+  .despues { font-size: 12px; }
+  /* BEG-092 em contra el padre: 1.25em de 20px son 25px. */
+  .padre-em { font-size: 20px; }
+  .em-hijo { font-size: 1.25em; }
 </style>
 </head>
 <body>
@@ -61,6 +70,21 @@
   </div>
 
   <p class="truncado" id="control-negativo" style="white-space:normal;text-overflow:clip;overflow:visible">Corto.</p>
+
+  <h2 class="base" id="titulo-cascada"
+      data-component="tarjeta-titulo" data-variant="compacta"
+      data-token-reference="escala/titulo=20px"
+      data-expected-font-size="20px">Título cascada BEG-092</h2>
+
+  <h2 class="despues" id="titulo-inverso"
+      data-token-reference="escala/titulo-inverso=22px"
+      data-expected-font-size="22px">Título inverso BEG-092</h2>
+
+  <div class="padre-em" data-component="bloque-em">Padre 20px
+    <span class="em-hijo" id="em-hijo"
+          data-token-reference="escala/hijo=1.25em"
+          data-expected-font-size="1.25em">Hijo em</span>
+  </div>
 
   <script>
     window.__begiraStyleEnsayo = { ready: true };
