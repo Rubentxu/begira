@@ -2,7 +2,10 @@
 //
 // Ejercita cada responsabilidad por separado, sin componer el runner:
 //   1. SELECCIÓN sola: manifiesto + mapa + ficheros tocados explícitos
-//      → PlanNivel y omitidas, sin ejecutar ninguna prueba ni git.
+//      → PlanNivel y omitidas, sin ejecutar ninguna prueba. Incluye
+//      BEG-116: untracked/modificados sin commitear (repo temporal),
+//      completitud del mapa contra el inventario ejercido vigente y
+//      selección vacía siempre con motivo declarado.
 //   2. EVALUACIÓN sola: un TAP grabado (sintético) con registros de
 //      coste sintéticos → veredictos ok/fallida y conteo, sin
 //      ejecutar nada (no se lanza ningún proceso de tests).
@@ -13,10 +16,13 @@
 // Uso: node lab/042-puertas/comprobar-unidades.mjs
 // También accesible desde la puerta: run-puertas.mjs --comprobar-unidades
 // Salida 0 si las tres comprobaciones cuadran; 1 si alguna falla.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  cargarManifiesto, cargarMapaImpacto, planificarNivel,
+  cargarManifiesto, cargarMapaImpacto, inventarioVigente, planificarNivel,
   resolverFicherosImpacto, seleccionarImpacto,
 } from "./seleccionar.mjs";
 import { comprobarBinarioUnaVez, ejecutarNivelCrudo } from "./ejecutar.mjs";
@@ -60,6 +66,80 @@ console.log("unidad seleccion (sin ejecutar):");
   const selCompleta = seleccionarImpacto(manifiesto, mapa, ["fichero-que-no-existe.rs"]);
   comprobar(selCompleta.modo === "completa" && selCompleta.sinCobertura.length === 1,
     "sin cobertura del mapa → modo completa declarado");
+  // BEG-116 AC2: completitud contra el inventario ejercido vigente.
+  // Sin huecos (inventario = lo declarado en el mapa) la selección
+  // acotada se mantiene; con un fichero ejercido no declarado, la
+  // referencia válida pero incompleta se detecta: hueco declarado y
+  // suite completa aunque el tocado esté mapeado.
+  const inventarioDeclarado = [
+    ...Object.keys(mapa.doc.ficheros),
+    ...mapa.fueraCobertura.keys(),
+  ];
+  const selSinHuecos = seleccionarImpacto(manifiesto, mapa, tocados, inventarioDeclarado);
+  comprobar(selSinHuecos.modo === "seleccion" && selSinHuecos.huecosMapa.length === 0,
+    "AC2: mapa completo contra el inventario → selección acotada sin huecos");
+  const hueco = "extension/ejercido-no-mapeado.js";
+  const selConHueco = seleccionarImpacto(manifiesto, mapa, tocados, [...inventarioDeclarado, hueco]);
+  comprobar(selConHueco.modo === "completa"
+    && selConHueco.huecosMapa.length === 1 && selConHueco.huecosMapa[0] === hueco
+    && selConHueco.sinCobertura.length === 0,
+  "AC2: fichero ejercido sin mapear ni declarar → hueco declarado y suite completa");
+  comprobar(selConHueco.paraInforme.huecos_mapa[0] === hueco,
+    "AC2: el hueco queda en el informe de impacto");
+  // Y contra el inventario real de git: el mapa versionado cubre (o
+  // declara fuera) todo el inventario ejercido vigente.
+  const reales = inventarioVigente(ROOT);
+  const selReales = seleccionarImpacto(manifiesto, mapa, tocados, reales);
+  comprobar(selReales.huecosMapa.length === 0,
+    `AC2: mapa versionado completo contra git (${reales.length} ficheros ejercidos; huecos: ${selReales.huecosMapa.join(", ") || "ninguno"})`);
+  // BEG-116 AC3: ninguna selección vacía silenciosa.
+  const selVacia = seleccionarImpacto(manifiesto, mapa, [], inventarioDeclarado);
+  comprobar(selVacia.modo === "seleccion"
+    && selVacia.paraInforme.seleccionadas_integracion.length === 0
+    && /sin ficheros tocados/.test(selVacia.vacioMotivo ?? ""),
+  "AC3: sin tocados → vacío con motivo declarado, no silencioso");
+  comprobar(planificarNivel("puro", manifiesto, selVacia).planificadas === 53,
+    "AC3: la puerta pura corre siempre completa aunque la selección de integración vacíe");
+  const fueraUno = mapa.fueraCobertura.keys().next().value;
+  const selFuera = seleccionarImpacto(manifiesto, mapa, [fueraUno], inventarioDeclarado);
+  comprobar(selFuera.modo === "seleccion" && selFuera.sinCobertura.length === 0
+    && selFuera.tocadosFueraCobertura.length === 1
+    && selFuera.tocadosFueraCobertura[0].fichero === fueraUno
+    && (selFuera.vacioMotivo ?? "").includes(fueraUno),
+  "AC3: tocado fuera de cobertura declarado → vacío justificado con su motivo");
+}
+
+// ── 1b. Selección: lo no rastreado y lo sin commitear también cuentan ──
+// BEG-116 AC1 en un repo git temporal: un fichero nuevo sin rastrear y
+// uno modificado sin commitear no los ve «git diff HEAD», pero la
+// resolución con --diff sí los incluye vía el estado de trabajo.
+console.log("unidad seleccion BEG-116 AC1 (estado de trabajo, repo temporal):");
+{
+  const dir = mkdtempSync(join(tmpdir(), "beg116-unidad-"));
+  try {
+    const git = (args) => {
+      const r = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${(r.stderr ?? "").trim()}`);
+    };
+    git(["init", "-q"]);
+    git(["config", "user.email", "beg116@local"]);
+    git(["config", "user.name", "BEG-116"]);
+    writeFileSync(join(dir, "tracked.rs"), "v1\n");
+    git(["add", "tracked.rs"]);
+    git(["commit", "-qm", "chore(beg-116): inicial"]);
+    writeFileSync(join(dir, "tracked.rs"), "v2 sin commitear\n");
+    writeFileSync(join(dir, "nuevo-sin-rastrear.rs"), "// nuevo\n");
+    const tocadosTmp = resolverFicherosImpacto({ diff: "HEAD", ficheros: null, cwd: dir });
+    comprobar(tocadosTmp.includes("nuevo-sin-rastrear.rs"),
+      "AC1: lo no rastreado entra en los tocados con --diff");
+    comprobar(tocadosTmp.includes("tracked.rs"),
+      "AC1: lo modificado sin commitear entra en los tocados con --diff");
+    // Sin --diff no se invoca git: la lista explícita manda tal cual.
+    comprobar(resolverFicherosImpacto({ diff: null, ficheros: "tracked.rs", cwd: dir }).length === 1,
+      "AC1: con --ficheros solos no se toca el estado de trabajo");
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ya borrado */ }
+  }
 }
 
 // ── 2. Evaluación sola, con TAP grabado ────────────────────────────

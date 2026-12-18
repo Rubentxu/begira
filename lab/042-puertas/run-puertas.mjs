@@ -53,6 +53,11 @@
 //   cobertura del mapa se ejecuta la suite completa, declarado. Sin
 //   --diff ni --ficheros, el comportamiento no cambia. Incompatible
 //   con --nivel (exit 1 en voz alta).
+// - Selección conservadora (BEG-116): con --diff también cuentan lo
+//   no rastreado y lo modificado sin commitear; la completitud del
+//   mapa se comprueba contra el inventario ejercido vigente y todo
+//   hueco ejecuta la suite completa, declarado; ninguna selección
+//   vacía es silenciosa (motivo impreso antes de ejecutar).
 //
 // Códigos de salida: 0 = todo lo ejecutado aprueba; 1 = fallo real o
 // error de manifiesto/conteo; 2 = integración bloqueada por host ausente.
@@ -67,7 +72,7 @@ import { hostname, cpus } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  cargarManifiesto, cargarMapaImpacto, imprimirImpacto,
+  cargarManifiesto, cargarMapaImpacto, imprimirImpacto, inventarioVigente,
   planificarNivel, resolverFicherosImpacto, seleccionarImpacto,
 } from "./seleccionar.mjs";
 import { comprobarBinarioUnaVez, ejecutarNivelCrudo } from "./ejecutar.mjs";
@@ -280,7 +285,10 @@ function main() {
     try {
       const tocados = resolverFicherosImpacto({ diff: IMPACTO_DIFF, ficheros: IMPACTO_FICHEROS, cwd: ROOT });
       const mapa = cargarMapaImpacto(manifiesto, MAPA_IMPACTO);
-      seleccion = seleccionarImpacto(manifiesto, mapa, tocados);
+      // BEG-116 AC2: la completitud se comprueba contra el inventario
+      // ejercido vigente en cada invocación de impacto; sin impacto
+      // no se lee ni el mapa ni el inventario.
+      seleccion = seleccionarImpacto(manifiesto, mapa, tocados, inventarioVigente(ROOT));
     } catch (e) {
       console.error(`error de impacto: ${e.message}`);
       process.exit(1);
