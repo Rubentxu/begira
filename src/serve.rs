@@ -1825,6 +1825,11 @@ impl Inner {
             .lock()
             .unwrap()
             .create_json(&recipient, ttl_ms);
+        // BEG-109: almacén lleno de activas — rechazo declarado,
+        // sin crear nada ni dejar indicador de creada en evidencia.
+        if body.starts_with("{\"error\"") {
+            return (409, "Conflict", body);
+        }
         // Indicador en evidencia: destinatario sí, token jamás.
         self.record_supervisor(
             "remote_invite_created",

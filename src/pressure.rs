@@ -73,6 +73,13 @@ pub const REVISION: &str = "begira.presion/1";
 pub const MAX_PENDING: usize = 256;
 /// Máximo de bytes retenidos a la vez (suma de cargas pendientes).
 pub const MAX_BUFFERED_BYTES: usize = 256 * 1024;
+/// Máximo de fotos de descarte por secuencia retenidas (BEG-109):
+/// una por entrega asignada; sin cota crecerían sin límite si el
+/// consumidor dejara de confirmar/aplicar. Al llenarla se olvida
+/// la más antigua y acreditar hasta una secuencia olvidada falla
+/// cerrado (no acredita nada), como ya documenta
+/// [`PressureQueue::accredit_resync`].
+pub const MAX_DROPPED_SEQ_SNAPSHOTS: usize = 4096;
 
 /// Fuente de cambios acompañados: vocabulario cerrado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -322,6 +329,9 @@ impl PressureQueue {
         // secuencia, para acreditar resincronizaciones «hasta aquí».
         let dropped_then = st.dropped_bytes;
         st.dropped_at_seq.push_back((seq, dropped_then));
+        while st.dropped_at_seq.len() > MAX_DROPPED_SEQ_SNAPSHOTS {
+            st.dropped_at_seq.pop_front();
+        }
         st.entries.push_back(Entry {
             seq,
             source,
@@ -1100,6 +1110,51 @@ mod tests {
         let f = q.fence();
         assert_eq!(f.in_flight, 0);
         assert_eq!(f.applied_bytes, 1, "ack cuenta lo procesado");
+    }
+
+    #[test]
+    fn fotos_de_descarte_acotadas_y_acreditar_la_olvidada_falla_cerrado() {
+        // BEG-109: retirar entregas sin confirmar nunca apila fotos
+        // de descarte sin límite; la olvidada no acredita (cerrado:
+        // la época no avanza) y la retenida sí.
+        let q = queue();
+        let mut first_seq = 0u64;
+        let mut last_seq = 0u64;
+        for i in 0..(MAX_DROPPED_SEQ_SNAPSHOTS + 16) {
+            match q.offer(
+                SourceKind::Domain,
+                &format!("k{i}"),
+                b"d".to_vec(),
+                Coalesce::Replace,
+            ) {
+                OfferOutcome::Queued(seq) => {
+                    if i == 0 {
+                        first_seq = seq;
+                    }
+                    last_seq = seq;
+                }
+                other => panic!("oferta {i} descartada: {other:?}"),
+            }
+            let d = q
+                .take_next(Some(Duration::from_secs(2)))
+                .expect("entrega retirada");
+            assert_eq!(d.seq, last_seq);
+        }
+        assert_eq!(
+            q.state.lock().unwrap().dropped_at_seq.len(),
+            MAX_DROPPED_SEQ_SNAPSHOTS,
+            "las fotos no crecen más allá de la cota"
+        );
+        assert_eq!(
+            q.accredit_resync(first_seq),
+            0,
+            "acreditar hasta una secuencia olvidada no abre época"
+        );
+        assert_eq!(
+            q.accredit_resync(last_seq),
+            1,
+            "acreditar hasta una secuencia retenida abre la época"
+        );
     }
 
     #[test]
