@@ -1,19 +1,22 @@
 // BEG-042 — Preload de descubrimiento de nombres de prueba.
 //
-// Lo usa run-puertas.mjs en un proceso `node --test` por fichero, antes
-// de ejecutar el nivel, para saber qué casos registra realmente cada
-// fichero sin ejecutar ningún cuerpo de prueba:
+// Lo usa run-puertas.mjs en UN proceso `node --test` para toda la
+// suite (BEG-094: antes era un proceso por fichero y nivel), antes de
+// ejecutar, para saber qué casos registra realmente cada fichero sin
+// ejecutar ningún cuerpo de prueba:
 //
-//   node --import <este-fichero> --test --test-reporter=tap <fichero>
+//   node --import <este-fichero> --test --test-reporter=tap <ficheros...>
 //
 // Mecanismo (verificado empíricamente en Node v25.9.0): este preload
 // envuelve `test`/`it` del módulo `node:test` antes de que cargue el
-// fichero de prueba. Cada llamada registra el nombre exacto en el
-// fichero JSONL indicado por BEG042_DESCUBRE y registra un caso real
-// con { skip: true }, así que el runner enumera todos los nombres como
-// omitidos y no ejecuta ningún cuerpo. Filtrar con
-// --test-name-pattern o --test-skip-pattern no sirve para esto en esta
-// versión de Node: los casos filtrados no aparecen en la salida TAP.
+// fichero de prueba. Cada llamada anota {fichero, nombre} en el JSONL
+// indicado por BEG042_DESCUBRE —el fichero es `process.argv[1]`, que
+// en cada hijo del runner es la ruta del fichero de prueba cargado—
+// y registra un caso real con { skip: true }, así que el runner
+// enumera todos los nombres como omitidos y no ejecuta ningún cuerpo.
+// Filtrar con --test-name-pattern o --test-skip-pattern no sirve para
+// esto en esta versión de Node: los casos filtrados no aparecen en la
+// salida TAP.
 //
 // Si BEG042_DESCUBRE no está fijado, el preload no hace nada.
 //
@@ -25,6 +28,7 @@
 // corrida en voz alta, nunca aprobarla por defecto.
 import { createRequire } from "node:module";
 import { appendFileSync } from "node:fs";
+import { basename } from "node:path";
 
 const destino = process.env.BEG042_DESCUBRE;
 
@@ -34,9 +38,14 @@ if (destino) {
     throw new Error("descubrimiento BEG-042: node:test no expone test()");
   }
   const original = real.test;
+  // En cada hijo de `node --test`, argv[1] es la ruta del fichero de
+  // prueba que ese hijo está cargando: de ahí sale la atribución por
+  // fichero en el proceso agrupado de la suite (BEG-094). Sin argv[1]
+  // no hay atribución posible y el ejecutor marca la corrida fallida.
+  const fichero = basename(process.argv[1] ?? "") || null;
 
   function registrar(nombre) {
-    appendFileSync(destino, `${JSON.stringify(String(nombre))}\n`);
+    appendFileSync(destino, `${JSON.stringify({ fichero, nombre: String(nombre) })}\n`);
     return original(String(nombre), { skip: true }, () => {});
   }
 
