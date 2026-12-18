@@ -13,7 +13,8 @@ filtrar. Argumentos `clave=valor`:
   object          valor del campo `object`
   operation       valor del campo `operation`
   motive, code    campos autorizados extra del payload
-  malformed       none|read|text (respuesta malformada en read)
+  malformed       none|read|text|ambiguous (respuesta malformada en read;
+                  ambiguous sirve dos contenidos a la vez, BEG-061)
   log             ruta a la que anotar cada método recibido
 """
 
@@ -90,6 +91,28 @@ def main():
                         "mimeType": "text/plain",
                         "text": "motivo en texto plano, no JSON",
                     }]},
+                })
+                continue
+            if MALFORMED == "ambiguous":
+                base = {
+                    "instance": SCOPE,
+                    "object": OBJECT,
+                    "operation": OPERATION,
+                    "kind": "rejected",
+                    "code": CODE,
+                    "secret_token": "no-debe-salir",
+                }
+                uno = dict(base, motive=MOTIVE + "-uno")
+                dos = dict(base, motive=MOTIVE + "-dos")
+                send({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {"contents": [
+                        {"uri": uri, "mimeType": "application/json",
+                         "text": json.dumps(uno)},
+                        {"uri": uri, "mimeType": "application/json",
+                         "text": json.dumps(dos)},
+                    ]},
                 })
                 continue
             payload = {
