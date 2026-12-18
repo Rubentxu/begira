@@ -94,6 +94,35 @@ tras calentamiento, pasadas completas de la matriz). También se
 contrastó el `.wasm` con wasmtime (`--invoke sonda_measure_pass` ⇒
 mismo valor por pasada: 3479539.68 × 46 pasadas = checksum total).
 
+## BEG-074 — Observar en vivo sin recompilar la aplicación
+
+Seguimiento de BEG-032: la misma sonda, pero sobre la instancia **ya
+abierta** en el navegador. `index.html` ahora es una instancia viva:
+instancia el WASM una sola vez y desde la página eliges **uno de dos
+objetos** (`app-obj-A`, `app-obj-B`), lo observas durante **10 s**
+(reloj real: `performance.now()`), pausas y reanudas. La aplicación
+observada mide ambos objetos cada 50 ms haya sonda o no: la sonda
+nunca la recarga, la recompila ni la bloquea.
+
+- `Session` (en `lib.rs`) + exports `sonda_session_new`,
+  `sonda_activate`, `sonda_pause`, `sonda_resume`, `sonda_app_tick`,
+  contadores (`sonda_emitted/dropped/paused_missed/app_ticks`) y
+  `sonda_drain_json`: activación en caliente sobre la instancia abierta.
+- **Pérdida visible:** durante la pausa, cada intento del objeto
+  seleccionado suma `paused_missed` (contado y mostrado), sin emitir
+  y sin bloquear el cálculo. Vencido el plazo, la entrega cesa en la
+  misma instancia (estado `INACTIVA`) y la app sigue midiendo.
+- **Coste con y sin observación, medido:** pasada de matriz
+  0,875 → 0,940 ms (+7,43 % en la corrida registrada; 12,50 % en otra),
+  tick de la app 0,00085 → 0,00090 ms (+5,88 %), heap JS sin delta
+  sobre el cuanto de 10 MB de Chromium headless.
+- **Calentamiento distinguido:** 3 pasadas descartadas + una
+  activación recortada antes de medir; las ventanas usan deltas.
+- Verificación en navegador real (Chromium local vía Playwright, 32/32
+  PASS, ambos objetos, pausa y vencimiento reales): ver
+  `mediciones-beg074.md` y `mediciones-beg074.json`, reproducibles con
+  `PLAYWRIGHT_BROWSERS_PATH=/tmp/beg026-pw-browsers python3 verify_beg074.py`.
+
 ## Límites declarados
 
 - La medida es **sintética**: valida el mecanismo de sonda (contrato,
