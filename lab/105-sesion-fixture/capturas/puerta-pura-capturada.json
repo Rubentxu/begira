@@ -1,0 +1,132 @@
+{
+  "tarea": "BEG-042",
+  "corrida": 1,
+  "generado_en": "2026-12-18T15:11:22.730Z",
+  "nivel_pedido": "puro",
+  "veces_pedidas": 1,
+  "equipo": {
+    "anfitrion": "bazzite-rubentxu",
+    "cpu": "Intel(R) Xeon(R) CPU E5-2682 v4 @ 2.50GHz",
+    "nucleos": 64,
+    "node": "v25.9.0",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "declaracion": "Mediciones de este equipo en esta corrida; no son tiempos de referencia de otra máquina."
+  },
+  "binario": {
+    "ruta": "/var/mnt/DiscoChino2-fast/cargo-targets/debug/begira",
+    "disponible": true,
+    "motivo": null,
+    "origen_ruta": "target-dir de cargo metadata (resuelto una vez)",
+    "comprobacion": "una vez al inicio de la corrida",
+    "duracion_comprobacion_ms": 42,
+    "sin_host_forzado": false
+  },
+  "union": {
+    "casos_node_unicos": 72,
+    "puro_planificados": 53,
+    "integracion_planificados": 19
+  },
+  "niveles": {
+    "puro": {
+      "estado": "ok",
+      "pruebas_planificadas": 53,
+      "pruebas_ejecutadas": 53,
+      "aprobadas": 53,
+      "fallidas": 0,
+      "bloqueadas": 0,
+      "duracion_ms": 432,
+      "ficheros": [
+        {
+          "fichero": "atspi-guide.test.mjs",
+          "planificadas": 6,
+          "ejecutadas": 6,
+          "aprobadas": 6,
+          "fallidas": 0,
+          "duracion_ms": null
+        },
+        {
+          "fichero": "ax-inspect.test.mjs",
+          "planificadas": 14,
+          "ejecutadas": 14,
+          "aprobadas": 14,
+          "fallidas": 0,
+          "duracion_ms": null
+        },
+        {
+          "fichero": "background.test.mjs",
+          "planificadas": 2,
+          "ejecutadas": 2,
+          "aprobadas": 2,
+          "fallidas": 0,
+          "duracion_ms": null
+        },
+        {
+          "fichero": "content.test.mjs",
+          "planificadas": 4,
+          "ejecutadas": 4,
+          "aprobadas": 4,
+          "fallidas": 0,
+          "duracion_ms": null
+        },
+        {
+          "fichero": "style-inspect.test.mjs",
+          "planificadas": 17,
+          "ejecutadas": 17,
+          "aprobadas": 17,
+          "fallidas": 0,
+          "duracion_ms": null
+        },
+        {
+          "fichero": "web-delegate.test.mjs",
+          "planificadas": 3,
+          "ejecutadas": 3,
+          "aprobadas": 3,
+          "fallidas": 0,
+          "duracion_ms": null
+        },
+        {
+          "fichero": "webmcp-content.test.mjs",
+          "planificadas": 6,
+          "ejecutadas": 6,
+          "aprobadas": 6,
+          "fallidas": 0,
+          "duracion_ms": null
+        },
+        {
+          "fichero": "webmcp.test.mjs",
+          "planificadas": 1,
+          "ejecutadas": 1,
+          "aprobadas": 1,
+          "fallidas": 0,
+          "duracion_ms": null
+        }
+      ],
+      "descubrimiento": {
+        "verificado": true,
+        "ficheros_comprobados": [
+          "atspi-guide.test.mjs",
+          "ax-inspect.test.mjs",
+          "background.test.mjs",
+          "content.test.mjs",
+          "style-inspect.test.mjs",
+          "web-delegate.test.mjs",
+          "webmcp-content.test.mjs",
+          "webmcp.test.mjs"
+        ],
+        "casos_por_fichero": {
+          "atspi-guide.test.mjs": 6,
+          "ax-inspect.test.mjs": 14,
+          "background.test.mjs": 12,
+          "content.test.mjs": 4,
+          "style-inspect.test.mjs": 17,
+          "web-delegate.test.mjs": 8,
+          "webmcp-content.test.mjs": 6,
+          "webmcp.test.mjs": 5
+        },
+        "duracion_ms": 188,
+        "reutilizado": false
+      }
+    }
+  },
+  "fallo_real": null
+}
