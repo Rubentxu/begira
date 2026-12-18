@@ -376,3 +376,360 @@ fn usos_invalidos_dan_codigo_2() {
         Some(2)
     );
 }
+
+// ---------------------------------------------------------------------------
+// BEG-051: paginación de consola. Doble local etiquetado que imita al
+// productor real (medido con PipelineK 0.103.0): página por defecto
+// de 1024 frames, `--frame-limit N`, `--after-ordinal N` exclusivo y
+// token `out-frame-ord-v1:<último ordinal>` por stderr al llenarse
+// la página. Sin `--frame-limit` explícito sirve la página por
+// defecto: un lector de una sola pasada pierde todo lo demás.
+// ---------------------------------------------------------------------------
+
+fn fake_paginado_bin() -> PathBuf {
+    let path = tmp_path("fake-paginado");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+verb = sys.argv[1]
+if verb == "events":
+    sys.stdout.write(open(os.environ["BEG051_FAKE_EVENTS_FILE"]).read())
+elif verb == "console":
+    args = sys.argv[2:]
+    limit = 1024
+    after = None
+    positional = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--frame-limit":
+            limit = int(args[i + 1]); i += 2
+        elif a == "--after-ordinal":
+            after = int(args[i + 1]); i += 2
+        elif a in ("--control-dir", "--format"):
+            i += 2
+        elif a.startswith("--"):
+            i += 1
+        else:
+            positional.append(a); i += 1
+    op = positional[1] if len(positional) > 1 else ""
+    raw = [l.rstrip("\n") for l in open(os.environ["BEG051_FAKE_CONSOLE_FILE"]) if l.strip()]
+    def fop(l):
+        try: return json.loads(l).get("operation", "")
+        except Exception: return ""
+    def ford(l):
+        try: return int(json.loads(l).get("ordinal", 0))
+        except Exception: return 0
+    if os.environ.get("BEG051_FAKE_MIXED") != "1":
+        raw = [l for l in raw if fop(l) == op]
+    if os.environ.get("BEG051_FAKE_STUCK") != "1" and after is not None:
+        raw = [l for l in raw if ford(l) > after]
+    page = raw[:limit]
+    if os.environ.get("BEG051_FAKE_DISCONNECT2") == "1" and after is not None:
+        for l in page[:3]:
+            print(l)
+        print("desconexion simulada en segunda pagina", file=sys.stderr)
+        sys.exit(3)
+    for l in page:
+        print(l)
+    if page and len(page) == limit:
+        print(f"out-frame-ord-v1:{ford(page[-1])}", file=sys.stderr)
+else:
+    print(f"fake: verbo no soportado: {verb}", file=sys.stderr)
+    sys.exit(9)
+"#;
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn run_env_str(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(bin());
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+/// Escribe frames de consola JSONL mínimos (textos sin comillas ni
+/// barras: solo se escapa el salto de línea final).
+fn console_frames_file(tag: &str, frames: &[(&str, u64, &str)]) -> PathBuf {
+    let path = tmp_path(tag);
+    let mut content = String::new();
+    for (op, ordinal, text) in frames {
+        content.push_str(&format!(
+            "{{\"type\":\"output\",\"channel\":\"stdout\",\"operation\":\"{op}\",\"ordinal\":{ordinal},\"from\":0,\"to\":1,\"text\":\"{text}\\n\"}}\n"
+        ));
+    }
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+fn excerpt_args<'a>(state: &'a str, fake: &'a str, op: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "pipelinek",
+        "excerpt",
+        "--run",
+        RUN_FAIL,
+        "--db",
+        "/tmp/beg016-no-existe.db",
+        "--control-dir",
+        "/tmp/beg016-control",
+        "--pipelinek-bin",
+        fake,
+        "--state",
+        state,
+        "--op",
+        op,
+    ];
+    args.extend_from_slice(extra);
+    args
+}
+
+#[test]
+fn extracto_dos_paginas_error_tras_el_millar() {
+    // BEG-051 AC#1/2: 1101 frames (0..=1100); el error vive en el
+    // ordinal 1025, en la segunda página. Debe leerse una sola vez
+    // y el resultado seguir saliendo del RunFinished (failure).
+    let op = format!("{RUN_FAIL}-s0-0");
+    let frames: Vec<(String, u64, String)> = (0..=1100u64)
+        .map(|n| {
+            let text = if n == 1025 {
+                "BEG051-ERROR-1025".to_string()
+            } else {
+                format!("linea-{n}")
+            };
+            (op.clone(), n, text)
+        })
+        .collect();
+    let refs: Vec<(&str, u64, &str)> = frames
+        .iter()
+        .map(|(o, n, t)| (o.as_str(), *n, t.as_str()))
+        .collect();
+    let console_path = console_frames_file("console-dos-paginas.jsonl", &refs);
+    let fake = fake_paginado_bin();
+    let state = tmp_path("state-dos-paginas.json");
+    let events = fixture("pipelinek-fail.jsonl");
+    let out = run_env_str(
+        &excerpt_args(
+            state.to_str().unwrap(),
+            fake.to_str().unwrap(),
+            &op,
+            &["--max-lines", "2000", "--max-bytes", "1048576"],
+        ),
+        &[
+            ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+            ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+        ],
+    );
+    let json = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(json.contains("\"frames_new\":1101"), "{json}");
+    assert_eq!(
+        json.matches("BEG051-ERROR-1025").count(),
+        1,
+        "el registro 1025 llega una sola vez: {json}"
+    );
+    assert!(json.contains("linea-1100"), "{json}");
+    assert!(json.contains("\"outcome\":\"failure\""), "{json}");
+    assert!(json.contains("\"console_cursor\":1100"), "{json}");
+    assert!(json.contains("\"events_cursor\":9"), "{json}");
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&console_path);
+    let _ = std::fs::remove_file(&fake);
+}
+
+#[test]
+fn extracto_pasos_en_orden_inverso_no_se_confunden() {
+    // BEG-051 AC#1 (sin confundir pasos): se pide primero el paso
+    // s0-1 y después el s0-0 con el mismo estado. Los ordinales de
+    // cada operación son independientes: el segundo extracto no
+    // puede quedar vacío por el cursor del primero.
+    let op_a = format!("{RUN_FAIL}-s0-0");
+    let op_b = format!("{RUN_FAIL}-s0-1");
+    let mut owned: Vec<(String, u64, String)> = Vec::new();
+    for n in 0..3u64 {
+        owned.push((op_b.clone(), n, format!("paso-b-{n}")));
+    }
+    for n in 0..3u64 {
+        owned.push((op_a.clone(), n, format!("paso-a-{n}")));
+    }
+    let refs: Vec<(&str, u64, &str)> = owned
+        .iter()
+        .map(|(o, n, t)| (o.as_str(), *n, t.as_str()))
+        .collect();
+    let console_path = console_frames_file("console-inverso.jsonl", &refs);
+    let fake = fake_paginado_bin();
+    let state = tmp_path("state-inverso.json");
+    let events = fixture("pipelinek-fail.jsonl");
+    let envs: &[(&str, &str)] = &[
+        ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+        ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+    ];
+
+    let first = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op_b, &[]),
+        envs,
+    );
+    assert_eq!(first.status.code(), Some(0), "stderr: {}", stderr(&first));
+    let first_out = stdout(&first);
+    assert!(first_out.contains("\"frames_new\":3"), "{first_out}");
+    assert!(first_out.contains("paso-b-2"), "{first_out}");
+    assert!(!first_out.contains("paso-a-"), "{first_out}");
+
+    let second = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op_a, &[]),
+        envs,
+    );
+    assert_eq!(second.status.code(), Some(0), "stderr: {}", stderr(&second));
+    let second_out = stdout(&second);
+    assert!(second_out.contains("\"frames_new\":3"), "{second_out}");
+    assert!(second_out.contains("paso-a-2"), "{second_out}");
+    assert!(!second_out.contains("paso-b-"), "{second_out}");
+    assert!(second_out.contains("\"console_cursor\":2"), "{second_out}");
+
+    // Repetir el paso A: su cursor ya avanzó, cero frames nuevos.
+    let third = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op_a, &[]),
+        envs,
+    );
+    assert_eq!(third.status.code(), Some(0), "stderr: {}", stderr(&third));
+    let third_out = stdout(&third);
+    assert!(third_out.contains("\"frames_new\":0"), "{third_out}");
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&console_path);
+    let _ = std::fs::remove_file(&fake);
+}
+
+#[test]
+fn extracto_mixto_aparta_frames_de_otra_operacion() {
+    // BEG-051 AC#1 (identidades separadas aunque lleguen mezcladas
+    // y en orden inverso): el doble mezcla frames de B antes que
+    // de A. El extracto de A solo trae A; pedir B después no lo ha
+    // perdido (sus frames no se aceptaron como de A).
+    let op_a = format!("{RUN_FAIL}-s0-0");
+    let op_b = format!("{RUN_FAIL}-s0-1");
+    let owned: Vec<(String, u64, String)> = vec![
+        (op_b.clone(), 0, "paso-b-0".into()),
+        (op_b.clone(), 1, "paso-b-1".into()),
+        (op_a.clone(), 0, "paso-a-0".into()),
+        (op_a.clone(), 1, "paso-a-1".into()),
+        (op_a.clone(), 2, "paso-a-2".into()),
+    ];
+    let refs: Vec<(&str, u64, &str)> = owned
+        .iter()
+        .map(|(o, n, t)| (o.as_str(), *n, t.as_str()))
+        .collect();
+    let console_path = console_frames_file("console-mixto.jsonl", &refs);
+    let fake = fake_paginado_bin();
+    let state = tmp_path("state-mixto.json");
+    let events = fixture("pipelinek-fail.jsonl");
+    let mixed = |op: &str| {
+        run_env_str(
+            &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), op, &[]),
+            &[
+                ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+                ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+                ("BEG051_FAKE_MIXED", "1"),
+            ],
+        )
+    };
+
+    let a_out = mixed(&op_a);
+    assert_eq!(a_out.status.code(), Some(0), "stderr: {}", stderr(&a_out));
+    let a_json = stdout(&a_out);
+    assert!(a_json.contains("\"frames_new\":3"), "{a_json}");
+    assert!(a_json.contains("paso-a-"), "{a_json}");
+    assert!(!a_json.contains("paso-b-"), "{a_json}");
+
+    let b_out = mixed(&op_b);
+    assert_eq!(b_out.status.code(), Some(0), "stderr: {}", stderr(&b_out));
+    let b_json = stdout(&b_out);
+    assert!(b_json.contains("\"frames_new\":2"), "{b_json}");
+    assert!(b_json.contains("paso-b-1"), "{b_json}");
+    assert!(!b_json.contains("paso-a-"), "{b_json}");
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&console_path);
+    let _ = std::fs::remove_file(&fake);
+}
+
+#[test]
+fn extracto_pagina_sin_avance_declara_motivo() {
+    // BEG-051 AC#2: un productor que reenvía siempre la primera
+    // página (ignora --after-ordinal) no puede dejar al lector en
+    // bucle mudo ni cortar en silencio: motivo explícito, código 1
+    // y sin extracto fabricado.
+    let op = format!("{RUN_FAIL}-s0-0");
+    let owned: Vec<(String, u64, String)> = (0..=1100u64)
+        .map(|n| (op.clone(), n, format!("linea-{n}")))
+        .collect();
+    let refs: Vec<(&str, u64, &str)> = owned
+        .iter()
+        .map(|(o, n, t)| (o.as_str(), *n, t.as_str()))
+        .collect();
+    let console_path = console_frames_file("console-sin-avance.jsonl", &refs);
+    let fake = fake_paginado_bin();
+    let state = tmp_path("state-sin-avance.json");
+    let events = fixture("pipelinek-fail.jsonl");
+    let out = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op, &[]),
+        &[
+            ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+            ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+            ("BEG051_FAKE_STUCK", "1"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no avanzó"),
+        "motivo explícito: {}",
+        stderr(&out)
+    );
+    assert!(
+        !stdout(&out).contains("\"lines\""),
+        "sin extracto inventado: {}",
+        stdout(&out)
+    );
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&console_path);
+    let _ = std::fs::remove_file(&fake);
+}
+
+#[test]
+fn extracto_desconexion_en_segunda_pagina_no_inventa() {
+    // BEG-051 DoD (desconexión): la segunda página se corta. Debe
+    // declararse la desconexión, sin extracto ni resultado
+    // inventado, aunque la primera página llegó entera.
+    let op = format!("{RUN_FAIL}-s0-0");
+    let owned: Vec<(String, u64, String)> = (0..=1100u64)
+        .map(|n| (op.clone(), n, format!("linea-{n}")))
+        .collect();
+    let refs: Vec<(&str, u64, &str)> = owned
+        .iter()
+        .map(|(o, n, t)| (o.as_str(), *n, t.as_str()))
+        .collect();
+    let console_path = console_frames_file("console-desconexion.jsonl", &refs);
+    let fake = fake_paginado_bin();
+    let state = tmp_path("state-desconexion.json");
+    let events = fixture("pipelinek-fail.jsonl");
+    let out = run_env_str(
+        &excerpt_args(state.to_str().unwrap(), fake.to_str().unwrap(), &op, &[]),
+        &[
+            ("BEG051_FAKE_EVENTS_FILE", events.to_str().unwrap()),
+            ("BEG051_FAKE_CONSOLE_FILE", console_path.to_str().unwrap()),
+            ("BEG051_FAKE_DISCONNECT2", "1"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("console"), "{err}");
+    assert!(err.contains("no se entrega extracto"), "{err}");
+    assert!(
+        !stdout(&out).contains("\"lines\""),
+        "sin extracto inventado: {}",
+        stdout(&out)
+    );
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&console_path);
+    let _ = std::fs::remove_file(&fake);
+}

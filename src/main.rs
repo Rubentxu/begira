@@ -3278,46 +3278,96 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
                 }
             };
             let events_cursor_before = tracker.events_cursor();
-            let console_cursor_before = tracker.console_cursor();
-            let cli_args: [&str; 7] = [
-                "console",
-                "--control-dir",
-                &control_dir.to_string_lossy(),
-                &parsed.run_id,
-                &operation,
-                "--frames",
-                "--format",
-            ];
-            // Ojo: `--format` necesita su valor; se construye aparte
-            // porque el array es de prestados (ver argv completo).
-            let mut argv: Vec<String> = cli_args.iter().map(|s| s.to_string()).collect();
-            argv.push("jsonl".to_string());
-            let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-            let (lines, console_exit) = match pipelinek::run_reader(&parsed.bin, &argv_refs) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("begira pipelinek excerpt: {e}");
-                    return 1;
+            let console_cursor_before = tracker.console_cursor_for(&operation);
+            // BEG-051: la consola se lee por páginas. Cada página
+            // se pide con `--frame-limit` y, si viene llena, la
+            // siguiente continúa con `--after-ordinal` desde el
+            // último ordinal aceptado de ESTA operación. Los
+            // frames entran en streaming al constructor acotado del
+            // extracto: nada retiene la página entera en memoria.
+            // Una página completa sin avance o una desconexión a
+            // mitad se declara y no entrega extracto (no se
+            // fabrica uno desde los eventos, y el resultado sigue
+            // saliendo del RunFinished ya leído).
+            let page_arg = pipelinek::CONSOLE_PAGE_FRAMES.to_string();
+            let mut builder =
+                pipelinek::ExcerptBuilder::new(parsed.max_lines, parsed.max_bytes);
+            let mut console_pages: u64 = 0;
+            let mut page_error: Option<String> = None;
+            loop {
+                console_pages += 1;
+                let cursor_before_page = tracker.console_cursor_for(&operation);
+                let mut argv: Vec<String> = vec![
+                    "console".into(),
+                    "--control-dir".into(),
+                    control_dir.to_string_lossy().into_owned(),
+                    parsed.run_id.clone(),
+                    operation.clone(),
+                    "--frames".into(),
+                    "--frame-limit".into(),
+                    page_arg.clone(),
+                    "--format".into(),
+                    "jsonl".into(),
+                ];
+                if let Some(ordinal) = cursor_before_page {
+                    argv.push("--after-ordinal".into());
+                    argv.push(ordinal.to_string());
                 }
-            };
-            if console_exit != Some(0) {
-                // Sin lectura de consola no hay extracto: se declara,
-                // no se fabrica uno desde los eventos.
-                eprintln!(
-                    "begira pipelinek excerpt: pipelinek console terminó con {console_exit:?}; \
-                     no se entrega extracto"
-                );
+                let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                let mut page_lines: usize = 0;
+                let streamed = pipelinek::stream_reader(&parsed.bin, &argv_refs, |line| {
+                    page_lines += 1;
+                    if let pipelinek::ConsoleFeed::New(frame) =
+                        tracker.feed_console_line_for(line, &operation)
+                    {
+                        builder.push_frame(&frame);
+                    }
+                });
+                match streamed {
+                    Err(e) => {
+                        page_error = Some(format!(
+                            "pipelinek console no terminó la página tras el ordinal \
+                             {cursor_before_page:?}: {e}; desconexión declarada, \
+                             no se entrega extracto"
+                        ));
+                        break;
+                    }
+                    Ok(exit) if exit != Some(0) => {
+                        page_error = Some(format!(
+                            "pipelinek console terminó con {exit:?} en la página tras \
+                             el ordinal {cursor_before_page:?}; desconexión declarada, \
+                             no se entrega extracto"
+                        ));
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+                if page_lines < pipelinek::CONSOLE_PAGE_FRAMES {
+                    // Página corta: no hay más frames de la operación.
+                    break;
+                }
+                let cursor_after_page = tracker.console_cursor_for(&operation);
+                let advanced = match (cursor_before_page, cursor_after_page) {
+                    (None, Some(_)) => true,
+                    (Some(a), Some(b)) => b > a,
+                    _ => false,
+                };
+                if !advanced {
+                    page_error = Some(format!(
+                        "la paginación de consola no avanzó desde el ordinal \
+                         {cursor_before_page:?} (página completa sin frames nuevos \
+                         de la operación {operation}); no se entrega extracto"
+                    ));
+                    break;
+                }
+            }
+            if let Some(motive) = page_error {
+                eprintln!("begira pipelinek excerpt: {motive}");
                 let _ = pipelinek_save(&state_path, &tracker);
                 return 1;
             }
-            let mut new_frames = Vec::new();
-            for line in &lines {
-                if let pipelinek::ConsoleFeed::New(frame) = tracker.feed_console_line(line) {
-                    new_frames.push(frame);
-                }
-            }
-            let excerpt =
-                pipelinek::depurar_extracto(&new_frames, parsed.max_lines, parsed.max_bytes);
+            let excerpt = builder.finish();
+            let console_exit = Some(0);
             let lines_json: Vec<String> = excerpt
                 .lines
                 .iter()
@@ -3335,7 +3385,7 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
                 Some(n) => n.to_string(),
                 None => "null".to_string(),
             };
-            let console_after = match tracker.console_cursor() {
+            let console_after = match tracker.console_cursor_for(&operation) {
                 Some(n) => n.to_string(),
                 None => "null".to_string(),
             };
@@ -3358,10 +3408,11 @@ fn cmd_pipelinek(args: &[String]) -> i32 {
                 None => "null".to_string(),
             };
             println!(
-                "{{\"run_id\":{},\"operation\":{},\"state\":\"{state}\",\"outcome\":{outcome},\"outcome_raw\":{outcome_raw},\"console_reader_exit\":{},\"events_cursor_before\":{events_cursor_before},\"events_cursor\":{},\"console_cursor_before\":{console_before},\"console_cursor\":{console_after},\"frames_new\":{},\"lines\":[{}],\"truncated\":{},\"failed_step\":{step_json}}}",
+                "{{\"run_id\":{},\"operation\":{},\"state\":\"{state}\",\"outcome\":{outcome},\"outcome_raw\":{outcome_raw},\"console_reader_exit\":{},\"console_pages\":{},\"events_cursor_before\":{events_cursor_before},\"events_cursor\":{},\"console_cursor_before\":{console_before},\"console_cursor\":{console_after},\"frames_new\":{},\"lines\":[{}],\"truncated\":{},\"failed_step\":{step_json}}}",
                 evidence::json_string(&parsed.run_id),
                 evidence::json_string(&operation),
                 console_exit.unwrap_or(-1),
+                console_pages,
                 tracker.events_cursor(),
                 excerpt.frames_seen,
                 lines_json.join(","),
