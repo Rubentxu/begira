@@ -125,7 +125,10 @@ pub const MAX_COUNT_KEYS: usize = 4096;
 /// Últimas emisiones retenidas para cooldown (expulsión FIFO).
 pub const MAX_LAST_EMIT: usize = 4096;
 /// Longitud máxima de identificadores y literales.
-pub const MAX_ID_LEN: usize = 64;
+/// Reexportada de `crate::decision` (BEG-153): fuente única;
+/// la ruta pública `reflex::MAX_ID_LEN` se conserva (la
+/// consume `distill`, fuera de esta oleada).
+pub use crate::decision::MAX_ID_LEN;
 
 /// Nombre propio del sobre de candidatos. Sin literal de tarea
 /// en el payload (contrato BEG-113).
@@ -133,13 +136,8 @@ pub const REFLEX_SCHEMA: &str = "begira-reflex-candidate";
 /// Versión del esquema de candidato emitido aquí.
 pub const REFLEX_SCHEMA_VERSION: u32 = 1;
 
-fn valid_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_ID_LEN
-        && value
-            .chars()
-            .all(|c| c >= ' ' && c != '\u{7f}' && c != '"' && c != '\\')
-}
+// `valid_id` vive en `crate::decision` (BEG-153, fuente única).
+use crate::decision::valid_id;
 
 /// Valor tipado de un campo de evento y de un literal de filtro:
 /// el tipo lo decide su variante y la comparación lo respeta.

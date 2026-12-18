@@ -133,7 +133,9 @@ pub const MAX_HORIZON_STEPS: u32 = 100;
 /// Muestras de historia que se pasan como maximo al predictor.
 pub const MAX_HISTORY_FOR_PROVIDER: usize = 128;
 /// Longitud maxima de identificadores (serie, entidad).
-pub const MAX_ID_LEN: usize = 64;
+/// Reexportada de `crate::decision` (BEG-153): fuente única;
+/// la ruta pública `predict::MAX_ID_LEN` se conserva.
+pub use crate::decision::MAX_ID_LEN;
 
 /// Nombre propio del sobre de prediccion. Sin literal de
 /// tarea en el payload (contrato BEG-113).
@@ -141,13 +143,8 @@ pub const PREDICT_SCHEMA: &str = "begira-prediction";
 /// Version del esquema de prediccion emitido aqui.
 pub const PREDICT_SCHEMA_VERSION: u32 = 1;
 
-fn valid_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_ID_LEN
-        && value
-            .chars()
-            .all(|c| c >= ' ' && c != '\u{7f}' && c != '"' && c != '\\')
-}
+// `valid_id` vive en `crate::decision` (BEG-153, fuente única).
+use crate::decision::valid_id;
 
 fn fmt3(value: f64) -> String {
     format!("{value:.3}")
