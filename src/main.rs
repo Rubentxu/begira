@@ -62,6 +62,7 @@ mod mcpclient;
 mod nextdraw;
 mod notice;
 mod obi;
+mod ontology;
 mod otlp;
 mod pipelinek;
 mod pressure;
