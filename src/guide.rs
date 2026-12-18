@@ -554,6 +554,10 @@ impl Guide {
                         None => {}
                     }
                 }
+                // Indicio sin cierre (BEG-086): el ciclo cierto
+                // sigue abierto; no desbloquea ni cuenta como fin
+                // (solo queda en last_notice, arriba).
+                EventKind::CommandWaiting => {}
             }
         }
         self.cursor = next_cursor;

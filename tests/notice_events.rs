@@ -176,10 +176,10 @@ fn marks_silent_and_failed_paired_certain() {
 
 #[test]
 fn marks_slow_command_late_d_links_after_silence_window() {
-    // BEG-046: C, salida inmediata, silencio más largo que el umbral
-    // (300 ms) y D;7 tardío. El silencio no debe robar el cierre:
-    // un solo fin cierto, enlazado con el comienzo, sin duplicar
-    // al releer desde el cursor devuelto.
+    // BEG-046+BEG-086: C, salida inmediata, silencio más largo que
+    // el umbral (300 ms) y D;7 tardío. El silencio anota un indicio
+    // sin cierre del mismo comando y no roba el cierre: un solo fin
+    // cierto, enlazado con el comienzo, sin duplicar al releer.
     let socket = test_socket("marks-slow");
     let script = format!(
         "printf '{}{}salida\\r\\n'; sleep 1.2; printf '{}'; sleep 3",
@@ -197,17 +197,20 @@ fn marks_slow_command_late_d_links_after_silence_window() {
     );
     assert!(
         body.contains(
-            "\"seq\":2,\"kind\":\"command_finished\",\"command_id\":1,\"started_seq\":1,\
+            "\"seq\":3,\"kind\":\"command_finished\",\"command_id\":1,\"started_seq\":1,\
              \"certainty\":\"certain\",\"origin\":\"osc133_d\",\"code\":7"
         ),
         "el D tardío enlaza con su C: {body}"
     );
     assert!(
-        !body.contains("\"indication\""),
-        "el silencio no emitió indicio contra la marca: {body}"
+        body.contains(
+            "\"seq\":2,\"kind\":\"command_waiting\",\"command_id\":1,\"started_seq\":1,\
+             \"certainty\":\"indication\",\"origin\":\"silence\",\"code\":null,\"silence_ms\":300"
+        ),
+        "el silencio anotó sin cerrar, mismo comando: {body}"
     );
     let cursor = json_u64(&body, "next_cursor");
-    assert_eq!(cursor, 2, "{body}");
+    assert_eq!(cursor, 3, "{body}");
     let (status, again) = http(
         &socket,
         "GET",
@@ -215,6 +218,64 @@ fn marks_slow_command_late_d_links_after_silence_window() {
     );
     assert_eq!(status, 200, "{again}");
     assert!(again.contains("\"events\":[]"), "sin duplicado: {again}");
+    cleanup(&socket, &mut serve);
+}
+
+#[test]
+fn beg086_prompt_and_silence_keep_d_attribution_pty() {
+    // BEG-086 (DoD PTY, salida 7): prompt visible «$ » entre
+    // comandos A y B, comando iniciado en C con espera prolongada
+    // (300 ms) y cierre D;7 tardío. Ni el prompt ni el silencio
+    // cambian qué comando terminó: el D conserva código 7 y el
+    // started_seq del C correcto, con un solo fin cierto por
+    // comando y sin duplicar al releer desde el cursor.
+    let socket = test_socket("beg086-pty");
+    let script = format!(
+        "printf '$ '; printf '{}'; printf 'A\\r\\n'; printf '{}'; printf '{}'; \
+         printf '$ '; printf '{}'; printf 'B\\r\\n'; sleep 0.9; printf '{}'; printf '{}'; sleep 3",
+        osc("C"),
+        osc("D;0"),
+        osc("A"),
+        osc("C"),
+        osc("D;7"),
+        osc("A")
+    );
+    let mut serve = spawn_serve_pty(&socket, &script, &["--silence-ms", "300"]);
+    wait_socket(&socket);
+    let body = wait_events_contains(&socket, "\"code\":7");
+    assert_eq!(
+        body.matches("command_finished").count(),
+        2,
+        "un fin cierto por comando: {body}"
+    );
+    assert!(
+        body.contains(
+            "\"seq\":5,\"kind\":\"command_finished\",\"command_id\":2,\"started_seq\":3,\
+             \"certainty\":\"certain\",\"origin\":\"osc133_d\",\"code\":7"
+        ),
+        "el D tardío conserva código y secuencia del C correcto: {body}"
+    );
+    assert!(
+        body.contains(
+            "\"seq\":4,\"kind\":\"command_waiting\",\"command_id\":2,\"started_seq\":3,\
+             \"certainty\":\"indication\",\"origin\":\"silence\",\"code\":null,\"silence_ms\":300"
+        ),
+        "la espera anotó sin cerrar, mismo comando: {body}"
+    );
+    assert!(
+        body.contains(
+            "\"seq\":2,\"kind\":\"command_finished\",\"command_id\":1,\"started_seq\":1,\
+             \"certainty\":\"certain\",\"origin\":\"osc133_d\",\"code\":0"
+        ),
+        "el primer comando conserva su cierre pese al prompt intercalado: {body}"
+    );
+    assert_eq!(json_u64(&body, "next_cursor"), 5, "{body}");
+    let (status, again) = http(&socket, "GET", "/events?since=5&timeout_ms=150");
+    assert_eq!(status, 200, "{again}");
+    assert!(
+        again.contains("\"events\":[]"),
+        "sin duplicado al releer: {again}"
+    );
     cleanup(&socket, &mut serve);
 }
 
