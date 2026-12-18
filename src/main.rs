@@ -46,6 +46,7 @@ mod acp;
 mod capsule;
 mod channel_compare;
 mod client;
+mod childproc;
 mod clipping;
 // BEG-068: el oráculo wasmtime nativo-vs-WASM solo existe en el
 // perfil completo; en el ligero se omite expresamente vía cfg (ver

@@ -1346,29 +1346,9 @@ pub fn select_provider<'a>(
 // binario, ausencia declarada: el doble OCR y el nucleo siguen operando.
 // ---------------------------------------------------------------------------
 
-/// Resultado acotado de un proceso hijo con deadline: mata
-/// al hijo si no sale a tiempo (mismo patron que la sonda
-/// del portal en `wayland.rs`, con su propio plazo).
-fn run_with_deadline(
-    mut child: std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::Output, &'static str> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().map_err(|_| "proceso_hijo_error"),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("proceso_hijo_timeout");
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return Err("proceso_hijo_error"),
-        }
-    }
-}
+// `run_with_deadline` vive en `crate::childproc` (BEG-153,
+// fuente única compartida con `voice`).
+use crate::childproc::run_with_deadline;
 
 /// Sonda del runtime OCR local: presencia del binario, su
 /// version (`tesseract --version`, primera linea) y los
