@@ -748,6 +748,13 @@ mod tests {
         let mut cat = WebMcpCatalog::default();
         cat.apply(&snap(vec![tool("buscar", "declarative", "Busca")]));
         let json = cat.ontology_json();
+        // BEG-113: sobre con esquema propio del protocolo, sin
+        // literal de tarea del backlog en el payload.
+        assert!(
+            json.contains("\"schema\":\"begira-observation\",\"schema_version\":1"),
+            "{json}"
+        );
+        assert!(!json.contains("\"task\":\"BEG-107\""), "{json}");
         assert!(json.contains("\"adapter\":\"webmcp\""), "{json}");
         assert!(
             json.contains("\"name\":\"active_count\",\"level\":\"observed\""),
@@ -773,6 +780,10 @@ mod tests {
         // Superficie existente: clave aditiva en to_json.
         let status = cat.to_json();
         assert!(status.contains("\"ontology\":{"), "{status}");
+        assert!(
+            status.contains("\"ontology\":{\"schema\":\"begira-observation\""),
+            "{status}"
+        );
         assert!(status.contains("\"adapter\":\"webmcp\""), "{status}");
     }
 }

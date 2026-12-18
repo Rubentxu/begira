@@ -1043,6 +1043,13 @@ mod tests {
             last_accepted_monotonic_ms: Some(mono),
         };
         let json = ontology_json_at(&cfg, &observed, mono);
+        // BEG-113: sobre con esquema propio del protocolo, sin
+        // literal de tarea del backlog en el payload.
+        assert!(
+            json.contains("\"schema\":\"begira-observation\",\"schema_version\":1"),
+            "{json}"
+        );
+        assert!(!json.contains("\"task\":\"BEG-107\""), "{json}");
         assert!(json.contains("\"adapter\":\"obi\""), "{json}");
         assert!(
             json.contains("\"name\":\"accepted_obi_spans\",\"level\":\"observed\""),
@@ -1067,6 +1074,10 @@ mod tests {
         // La superficie existente lleva la clasificación aditiva.
         let status = status_json_at(&cfg, &observed, mono);
         assert!(status.contains("\"ontology\":{"), "{status}");
+        assert!(
+            status.contains("\"ontology\":{\"schema\":\"begira-observation\""),
+            "{status}"
+        );
         assert!(
             status.contains("\"name\":\"producer_detected\",\"level\":\"deduced\""),
             "{status}"
