@@ -121,6 +121,68 @@ fn tras_corregir_el_foco_hay_paridad_completa() {
 }
 
 #[test]
+fn dos_versiones_completas_emiten_dos_grupos() {
+    // BEG-096: v1 completa con paridad y v2 completa con el
+    // teclado en fallo se comparan sin mezclarse ni duplicarse.
+    let v2_raton = "{\"operacion\":\"exportar-png\",\"canal\":\"raton\",\"intento\":\"raton-2\",\"actor\":\"cdp-raton\",\"version\":\"v2\",\"resultado\":\"success\",\"evidencia\":\"clic CDP v2\"}\n";
+    let v2_teclado_fallo = "{\"operacion\":\"exportar-png\",\"canal\":\"teclado\",\"intento\":\"teclado-2\",\"actor\":\"cdp-teclado\",\"version\":\"v2\",\"resultado\":\"failure\",\"evidencia\":\"sin foco en v2\"}\n";
+    let v2_agente = "{\"operacion\":\"exportar-png\",\"canal\":\"agente\",\"intento\":\"agente-2\",\"actor\":\"agente-webmcp\",\"version\":\"v2\",\"resultado\":\"success\",\"evidencia\":\"ejecutada en v2\",\"herramienta_anunciada\":true,\"ejecuciones_herramienta\":1}\n";
+    let v1_teclado_ok = "{\"operacion\":\"exportar-png\",\"canal\":\"teclado\",\"intento\":\"teclado-1\",\"actor\":\"cdp-teclado\",\"version\":\"formulario-bloqueo-v1\",\"resultado\":\"success\",\"evidencia\":\"Tab y Enter\"}\n";
+    // Primera versión completa en bloque (todos formulario-bloqueo-v1).
+    let stdin =
+        format!("{RATON_OK}{v1_teclado_ok}{AGENTE_OK}{v2_raton}{v2_teclado_fallo}{v2_agente}");
+    let out = compare(&[], &stdin);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = stdout_of(&out);
+    assert_eq!(
+        s.matches(r#""veredicto":"paridad_completa""#).count(),
+        1,
+        "{s}"
+    );
+    assert_eq!(
+        s.matches(r#""veredicto":"discrepancia_teclado""#).count(),
+        1,
+        "{s}"
+    );
+    assert!(
+        s.contains(r#""operacion":"exportar-png","version":"formulario-bloqueo-v1""#),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#""operacion":"exportar-png","version":"v2""#),
+        "{s}"
+    );
+    assert!(s.contains(r#""intento":"teclado-2""#), "{s}");
+}
+
+#[test]
+fn fallo_en_v2_no_se_mezcla_con_exitos_de_v1_por_cli() {
+    // BEG-096: ratón/agente acreditados en v1 y teclado fallido en
+    // v2 no forman un conjunto homogéneo: en v1 el teclado queda
+    // pendiente y el fallo `teclado_inalcanzable` es solo de v2.
+    let v2_teclado_fallo = "{\"operacion\":\"exportar-png\",\"canal\":\"teclado\",\"intento\":\"teclado-9\",\"actor\":\"cdp-teclado\",\"version\":\"v2\",\"resultado\":\"failure\",\"evidencia\":\"sin foco en v2\"}\n";
+    let stdin = format!("{RATON_OK}{AGENTE_OK}{v2_teclado_fallo}");
+    let out = compare(&[], &stdin);
+    assert_eq!(out.status.code(), Some(0));
+    let s = stdout_of(&out);
+    assert!(!s.contains("paridad_completa"), "{s}");
+    assert_eq!(s.matches("teclado_inalcanzable").count(), 1, "{s}");
+    assert!(
+        s.contains(r#""canal":"teclado","estado":"pendiente","intento":null"#),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#""canal":"teclado","estado":"probado_fallo""#),
+        "{s}"
+    );
+}
+
+#[test]
 fn anunciada_no_ejecutada_no_cuenta_como_exito_del_agente() {
     let stdin = format!("{RATON_OK}{TECLADO_OK}{AGENTE_ANUNCIADA}");
     let out = compare(&[], &stdin);
