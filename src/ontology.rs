@@ -276,6 +276,10 @@ pub const BASIS_REGISTRY: &[BasisRegistration] = &[
     // capsule: entrega a agentes de la situación proyectada (BEG-124).
     reg(BasisKind::Rule, "capsule.snapshot_diff", "regla: delta de cápsula por identidad de referencia dentro de la sesión fijada y el mismo sujeto; cambio de sesión o de sujeto es mismatch declarado, nunca mezcla"),
     reg(BasisKind::Evidence, "capsule.approved_summary", "evidencia: resumen del flight recorder exportado solo con el fragmento de marcas aprobado (BEG-123)"),
+    // reflex: candidatos deducidos del DSL determinista (BEG-126).
+    reg(BasisKind::Rule, "reflex.operation_timeout", "regla Reflex: operación iniciada sin completar correlacionado dentro de la ventana declarada, solo con cobertura presente de la fuente"),
+    reg(BasisKind::Rule, "reflex.hidden_error", "regla Reflex: error no surgido seguido, correlacionado y dentro de ventana, de un cierre declarado en éxito"),
+    reg(BasisKind::Rule, "reflex.repeated_failure", "regla Reflex: repetición correlacionada de fallos que alcanza el umbral dentro de la ventana declarada"),
     // ensayo (solo pruebas de este módulo).
     reg(BasisKind::Source, "ensayo.lecturas_almacenadas", "fuente: lecturas almacenadas del ensayo"),
     reg(BasisKind::Rule, "ensayo.tendencia", "regla: hay tendencia si lecturas > 0 (inferencia del ensayo)"),
@@ -710,7 +714,8 @@ impl Coverage {
 
 /// Fila del inventario por módulo de `src/` preexistente a
 /// BEG-107 (39 ficheros, mas `situation` en BEG-121,
-/// `health` en BEG-122 y `capsule` en BEG-124 = 42; el
+/// `health` en BEG-122, `capsule` en BEG-124 y `reflex`
+/// en BEG-126 = 43; el
 /// módulo `ontology` es este contrato).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdapterInventory {
@@ -758,6 +763,7 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "proposal", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — borradores de propuesta desde hallazgos guardados; no es productor de observaciones" },
     AdapterInventory { adapter: "protocol", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — protocolo sobre el socket Unix y JSON de estado; transporte, no productor" },
     AdapterInventory { adapter: "pty", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — adaptador PTY mínimo de transporte de bytes; no emite observaciones clasificadas" },
+    AdapterInventory { adapter: "reflex", coverage: Coverage::AbsentDeclared, note: "decisión BEG-126: absent_declared — DSL determinista de detección sobre eventos con candidatos deducidos (bases reflex.* registradas); no emite observaciones de adaptador, emite candidatos propios ya validados contra el registro" },
     AdapterInventory { adapter: "remote", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — transporte remoto opcional de solo lectura; no es productor de observaciones" },
     AdapterInventory { adapter: "repetition", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — evaluación de intentos sobre AttemptObservation propio; traducción diferida sin veredicto nuevo en BEG-112" },
     AdapterInventory { adapter: "representation", coverage: Coverage::AbsentDeclared, note: "decisión BEG-112: absent_declared — comparación de representación por etapas con el sello BEG-017; diagnóstico propio, no exportación clasificada" },
@@ -1024,7 +1030,7 @@ mod tests {
 
     #[test]
     fn inventory_declares_coverage_honestly() {
-        assert_eq!(ADAPTER_INVENTORY.len(), 42);
+        assert_eq!(ADAPTER_INVENTORY.len(), 43);
         let classified: Vec<&str> = ADAPTER_INVENTORY
             .iter()
             .filter(|r| r.coverage == Coverage::Classified)
@@ -1041,7 +1047,8 @@ mod tests {
                 row.note.contains("decisión BEG-112")
                     || row.note.contains("decisión BEG-121")
                     || row.note.contains("decisión BEG-122")
-                    || row.note.contains("decisión BEG-124"),
+                    || row.note.contains("decisión BEG-124")
+                    || row.note.contains("decisión BEG-126"),
                 "{row:?}"
             );
             match row.coverage {

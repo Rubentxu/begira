@@ -76,6 +76,7 @@ mod proposal;
 mod protocol;
 mod representation;
 mod pty;
+mod reflex;
 mod remote;
 mod repetition;
 mod save_watch;
