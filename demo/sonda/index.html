@@ -1,18 +1,49 @@
 <!doctype html>
 <html lang="es">
-<head><meta charset="utf-8"><title>BEG-032 sonda de geometría (WASM propio)</title></head>
+<head><meta charset="utf-8"><title>BEG-074 sonda temporal en vivo (WASM propio)</title></head>
 <body>
-<h1>BEG-032 — sonda de geometría en WASM propio</h1>
-<pre id="result">running…</pre>
+<h1>BEG-074 — observación temporal sin recompilar la aplicación</h1>
+<p>La instancia WASM se abre una sola vez. Desde aquí eliges <strong>uno de dos
+objetos</strong> de la instancia abierta, lo observas durante <strong>10 s</strong>,
+pausas/reanudas y ves la pérdida contada. La aplicación (ambos objetos) sigue
+midiendo siempre: la sonda nunca la detiene ni la recarga.</p>
+<fieldset>
+  <legend>Objeto a observar</legend>
+  <button id="obj-a" type="button">app-obj-A</button>
+  <button id="obj-b" type="button">app-obj-B</button>
+  <span id="sel">ninguno</span>
+</fieldset>
+<fieldset>
+  <legend>Ventana de observación</legend>
+  <button id="btn-start" type="button">Observar 10 s</button>
+  <button id="btn-pause" type="button">Pausar</button>
+  <button id="btn-resume" type="button">Reanudar</button>
+  <button id="btn-stop" type="button">Detener</button>
+</fieldset>
+<pre id="counters">state=…</pre>
+<pre id="result">cargando…</pre>
+<pre id="events-log"></pre>
 <script type="module">
-const res = document.getElementById('result');
+const $ = id => document.getElementById(id);
+const res = $('result'), countersEl = $('counters'), logEl = $('events-log');
+const N = v => Number(v);
 try {
   const bytes = await (await fetch('./sonda.wasm')).arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const ex = instance.exports;
-  // Sobrecarga medida con el reloj del navegador sobre la matriz.
+  // Token de instancia: si la página recargara, cambiaría. La verificación
+  // exige el MISMO token durante ambas ventanas (sin recarga ni recompila).
+  const token = Math.random().toString(36).slice(2) + Date.now();
+  const state = {
+    ex, token, ready: false, selected: -1, selectedId: 'ninguno',
+    startNow: 0, checksum: 0, delivered: [], warmupPasses: 3, warmupDiscarded: true,
+  };
+  window.__beg074 = state;
+
+  // --- Coste con/sin observación (reloj REAL, sin tiempo virtual) ---
+  // Calentamiento: 3 pasadas completas descartadas antes de medir.
   let acc = 0;
-  for (let i = 0; i < 3; i++) { acc += ex.sonda_measure_pass(0); acc += ex.sonda_measure_pass(1); }
+  for (let i = 0; i < state.warmupPasses; i++) { acc += ex.sonda_measure_pass(0); acc += ex.sonda_measure_pass(1); }
   const t0 = performance.now();
   for (let i = 0; i < 20; i++) acc += ex.sonda_measure_pass(0);
   const msWithout = (performance.now() - t0) / 20;
@@ -21,9 +52,69 @@ try {
   const msWith = (performance.now() - t1) / 20;
   const overhead = msWithout > 0 ? ((msWith - msWithout) / msWithout) * 100 : 0;
   const pass = ex.sonda_run_all(overhead, msWithout, msWith);
-  const ptr = ex.sonda_summary_ptr(), len = ex.sonda_summary_len();
-  const text = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
-  res.textContent = text + `\nwasm_pass=${pass} checksum=${acc.toFixed(3)} runtime=browser`;
+  const text = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ex.sonda_summary_ptr(), ex.sonda_summary_len()));
+  res.textContent = text + `\nwasm_pass=${pass} checksum=${acc.toFixed(3)} runtime=browser warmup_passes=${state.warmupPasses} warmup_discarded=true overhead_pct=${overhead.toFixed(2)} ms_without=${msWithout.toFixed(3)} ms_with=${msWith.toFixed(3)}`;
+
+  // --- Sesión viva sobre la instancia abierta ---
+  ex.sonda_session_new();
+  const names = ['app-obj-A', 'app-obj-B'];
+  const stateName = c => c === 1 ? 'ACTIVA' : c === 2 ? 'EN PAUSA' : 'INACTIVA';
+  function counters() {
+    return {
+      state: ex.sonda_state(), emitted: N(ex.sonda_emitted()),
+      dropped: N(ex.sonda_dropped()), pausedMissed: N(ex.sonda_paused_missed()),
+      appTicks: N(ex.sonda_app_ticks()), queued: N(ex.sonda_queued()),
+      checksum: state.checksum,
+      memory: performance.memory ? performance.memory.usedJSHeapSize : null,
+    };
+  }
+  state.counters = counters;
+  function render() {
+    const c = counters();
+    countersEl.textContent =
+      `state=${stateName(c.state)} selected=${state.selectedId} ` +
+      `app_ticks=${c.appTicks} emitted=${c.emitted} dropped=${c.dropped} ` +
+      `paused_missed=${c.pausedMissed} queued=${c.queued} checksum=${c.checksum.toFixed(3)}` +
+      (c.memory !== null ? ` js_heap_bytes=${c.memory}` : '');
+    return c;
+  }
+  function drain() {
+    const n = ex.sonda_drain_json();
+    if (n > 0) {
+      const raw = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ex.sonda_drain_ptr(), ex.sonda_drain_len()));
+      const evs = JSON.parse(raw);
+      for (const e of evs) state.delivered.push(e);
+      if (state.delivered.length > 5000) state.delivered.splice(0, state.delivered.length - 5000);
+      const last = evs[evs.length - 1];
+      logEl.textContent = logEl.textContent.split('\n').slice(-4).join('\n') + '\n' +
+        `último evento: ${JSON.stringify(last)} (entregados=${state.delivered.length})`;
+    }
+  }
+  // La aplicación observada: mide ambos objetos cada 50 ms, haya sonda o no.
+  setInterval(() => {
+    state.checksum = ex.sonda_app_tick(performance.now());
+    drain();
+    render();
+  }, 50);
+
+  names.forEach((name, idx) => {
+    $('obj-' + (idx === 0 ? 'a' : 'b')).addEventListener('click', () => {
+      state.selected = idx; state.selectedId = name;
+      $('sel').textContent = name; render();
+    });
+  });
+  $('btn-start').addEventListener('click', () => {
+    if (state.selected < 0) { res.textContent += '\nAVISO: elige primero un objeto'; return; }
+    state.startNow = performance.now();
+    const ok = ex.sonda_activate(state.selected, state.startNow, 10000);
+    res.textContent += `\nactivate object=${state.selectedId} ok=${ok} startNow=${state.startNow.toFixed(1)} ttl_ms=10000`;
+    render();
+  });
+  $('btn-pause').addEventListener('click', () => { ex.sonda_pause(); render(); });
+  $('btn-resume').addEventListener('click', () => { ex.sonda_resume(performance.now()); render(); });
+  $('btn-stop').addEventListener('click', () => { ex.sonda_deactivate(); render(); });
+  state.ready = true;
+  render();
 } catch (e) {
   res.textContent = 'ERROR ' + (e && e.stack || e);
 }

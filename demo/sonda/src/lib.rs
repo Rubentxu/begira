@@ -81,11 +81,22 @@ pub struct Probe {
     next_seq: u64,
     pub emitted: u64,
     pub dropped: u64,
+    /// Intentos de emisión del objeto seleccionado mientras la sonda
+    /// estaba en pausa: la pérdida se cuenta y se declara, no se oculta,
+    /// y nunca bloquea el cálculo que la provoca.
+    pub paused_missed: u64,
 }
 
 impl Probe {
     pub fn new() -> Self {
-        Probe { state: ProbeState::Idle, queue: VecDeque::new(), next_seq: 1, emitted: 0, dropped: 0 }
+        Probe {
+            state: ProbeState::Idle,
+            queue: VecDeque::new(),
+            next_seq: 1,
+            emitted: 0,
+            dropped: 0,
+            paused_missed: 0,
+        }
     }
 
     /// Activa (o re-apunta) la sonda a UN objeto hasta `now + ttl`.
@@ -117,6 +128,29 @@ impl Probe {
 
     pub fn deactivate(&mut self) {
         self.state = ProbeState::Idle;
+    }
+
+    /// Transición perezosa a `Idle` si el plazo venció en `now_tick`.
+    pub fn expire_if_needed(&mut self, now_tick: u64) {
+        let expired = matches!(&self.state,
+            ProbeState::Active { expires_at, .. } if now_tick >= *expires_at);
+        if expired {
+            self.state = ProbeState::Idle;
+        }
+    }
+
+    /// ¿Está en pausa apuntando a este objeto?
+    pub fn is_paused_for(&self, object_id: &str) -> bool {
+        matches!(&self.state, ProbeState::Paused { object_id: sel, .. } if sel == object_id)
+    }
+
+    /// Código de estado: 0 inactivo, 1 activo, 2 en pausa.
+    pub fn state_code(&self) -> i32 {
+        match &self.state {
+            ProbeState::Idle => 0,
+            ProbeState::Active { .. } => 1,
+            ProbeState::Paused { .. } => 2,
+        }
     }
 
     /// ¿Emite para este objeto en este tick? (activo, mismo objeto, no vencido)
@@ -192,6 +226,12 @@ impl Engine {
         // La observación ocurre DESPUÉS de calcular y no toca `geom`:
         // misma geometría con y sin sonda, por construcción.
         if let Some(p) = probe {
+            p.expire_if_needed(now_tick);
+            if p.is_paused_for(object_id) {
+                // Pérdida visible y contada; el cálculo ya terminó y
+                // no espera a nadie (BEG-074 AC#2).
+                p.paused_missed += 1;
+            }
             if p.is_active_for(object_id, now_tick) {
                 let seq = p.next_seq;
                 p.next_seq += 1;
@@ -293,6 +333,7 @@ pub struct ScenarioReport {
     pub activated_hot: bool,     // AC#1: selección en caliente, sin recargar
     pub exclusion_ok: bool,      // sonda en A => cero eventos de B
     pub paused_silent: bool,     // AC#2: pausar => cesan los eventos
+    pub paused_missed: u64,      // AC#2 (BEG-074): pérdida en pausa contada
     pub expired_silent: bool,    // AC#2: vencer (10 s) => cesan
     pub resumed_emits: bool,     // reanudar dentro de plazo => vuelve a emitir
     pub queue_drops: u64,        // AC#2: cola llena => pérdidas contadas
@@ -322,10 +363,14 @@ pub fn run_scenarios(engine: &Engine) -> ScenarioReport {
         e.box_x, e.box_y, e.box_w, e.box_h, e.container_width, e.clipped, e.tick)).unwrap_or_default();
 
     // AC#2 pausa: en pausa no emite; al reanudar (dentro de plazo) sí.
+    // BEG-074: la pérdida durante la pausa se cuenta (paused_missed).
     probe.pause();
     let before = probe.emitted;
     let _ = engine.measure(Some(&mut probe), "obj-A", 0, secret, 16.0, 100.0, 2_000);
-    let paused_silent = probe.emitted == before && probe.queued() == 0;
+    let _ = engine.measure(Some(&mut probe), "obj-A", 0, secret, 16.0, 100.0, 2_001);
+    let paused_silent =
+        probe.emitted == before && probe.queued() == 0 && probe.paused_missed == 2;
+    let paused_missed = probe.paused_missed;
     probe.resume(2_001);
     let _ = engine.measure(Some(&mut probe), "obj-A", 0, secret, 16.0, 100.0, 2_002);
     let resumed_emits = probe.emitted == before + 1;
@@ -350,6 +395,7 @@ pub fn run_scenarios(engine: &Engine) -> ScenarioReport {
         activated_hot: hot,
         exclusion_ok,
         paused_silent,
+        paused_missed,
         expired_silent,
         resumed_emits,
         queue_drops: p3.dropped,
@@ -374,13 +420,13 @@ pub fn full_summary(overhead_pct: f64, elapsed_ms_with: f64, elapsed_ms_without:
          matrix_pairs={} identical={} events_emitted={} events_dropped={} foreign_events={}\n\
          overhead_pct={:.2} elapsed_ms_without={:.3} elapsed_ms_with={:.3}\n\
          activated_hot={} exclusion_ok={} paused_silent={} expired_silent={} resumed_emits={}\n\
-         queue_capacity={} queue_emitted={} queue_drops={} text_leaked={}\n\
+         queue_capacity={} queue_emitted={} queue_drops={} paused_missed={} text_leaked={}\n\
          sample_event={}",
         CONTRACT, if ok { "PASS" } else { "FAIL" },
         m.pairs, m.identical, m.events_emitted, m.events_dropped, m.foreign_events,
         overhead_pct, elapsed_ms_without, elapsed_ms_with,
         s.activated_hot, s.exclusion_ok, s.paused_silent, s.expired_silent, s.resumed_emits,
-        QUEUE_CAPACITY, s.queue_emitted, s.queue_drops, s.text_leaked,
+        QUEUE_CAPACITY, s.queue_emitted, s.queue_drops, s.paused_missed, s.text_leaked,
         s.sample_event)
 }
 
@@ -409,6 +455,108 @@ pub fn measure_pass(with_probe: bool) -> f64 {
         }
     }
     acc + probe.emitted as f64 * 0.0 // la sonda no entra en la geometría
+}
+
+/// Serializa un evento del contrato (sin texto jamás).
+pub fn event_json(e: &GeometryEvent) -> String {
+    format!(
+        "{{\"contract\":\"{}\",\"seq\":{},\"object_id\":\"{}\",\"measured_width\":{},\
+\"measured_height\":{},\"box\":[{},{},{},{}],\"container_width\":{},\"clipped\":{},\"tick\":{}}}",
+        e.contract, e.seq, e.object_id, e.measured_width, e.measured_height,
+        e.box_x, e.box_y, e.box_w, e.box_h, e.container_width, e.clipped, e.tick)
+}
+
+/// Los DOS objetos de la instancia abierta (BEG-074 AC#1): el anfitrión
+/// elige uno por índice y la sesión lo observa sin recargar la instancia.
+pub const DEMO_OBJECTS: [&str; 2] = ["app-obj-A", "app-obj-B"];
+pub const DEMO_TEXTS: [&str; 2] = [
+    "medida sintetica del primer objeto de la instancia abierta",
+    "Wm7 segundo objeto, mas breve",
+];
+pub const DEMO_FONT: f64 = 16.0;
+pub const DEMO_CONTAINER: f64 = 120.0;
+
+/// Sesión viva sobre la instancia YA abierta (BEG-074): el motor mide
+/// ambos objetos en cada `app_tick` haya sonda o no (la aplicación no
+/// se detiene nunca); la sonda solo entrega eventos del objeto
+/// seleccionado mientras está activa y dentro de plazo.
+pub struct Session {
+    probe: Probe,
+    pub app_ticks: u64,
+    checksum: f64,
+    last_now: u64,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Session { probe: Probe::new(), app_ticks: 0, checksum: 0.0, last_now: 0 }
+    }
+
+    pub fn activate_idx(&mut self, idx: usize, now_tick: u64, ttl_ticks: u64) -> bool {
+        match DEMO_OBJECTS.get(idx) {
+            Some(obj) => {
+                self.last_now = now_tick;
+                self.probe.activate(obj, now_tick, ttl_ticks);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn pause(&mut self) -> bool {
+        let was = self.probe.state_code() == 1;
+        self.probe.pause();
+        was
+    }
+
+    pub fn resume(&mut self, now_tick: u64) -> bool {
+        self.last_now = now_tick;
+        self.probe.resume(now_tick);
+        self.probe.state_code() == 1
+    }
+
+    pub fn deactivate(&mut self) {
+        self.probe.deactivate();
+    }
+
+    /// Un tick de la aplicación observada: mide AMBOS objetos siempre.
+    /// Devuelve la suma de control acumulada (avanza con y sin sonda,
+    /// en pausa y tras vencer: la app sigue calculando).
+    pub fn app_tick(&mut self, now_tick: u64) -> f64 {
+        self.last_now = now_tick;
+        let engine = Engine;
+        for (idx, obj) in DEMO_OBJECTS.iter().enumerate() {
+            let g = engine.measure(
+                Some(&mut self.probe), obj, idx, DEMO_TEXTS[idx], DEMO_FONT,
+                DEMO_CONTAINER, now_tick);
+            self.checksum += g.measured_width + g.box_.x + g.box_.y;
+        }
+        self.app_ticks += 1;
+        self.checksum
+    }
+
+    pub fn state_code(&mut self) -> i32 {
+        self.probe.expire_if_needed(self.last_now);
+        self.probe.state_code()
+    }
+
+    pub fn emitted(&self) -> u64 { self.probe.emitted }
+    pub fn dropped(&self) -> u64 { self.probe.dropped }
+    pub fn paused_missed(&self) -> u64 { self.probe.paused_missed }
+    pub fn queued(&self) -> usize { self.probe.queued() }
+
+    /// Drena la cola y la serializa como array JSON de eventos.
+    pub fn drain_json(&mut self) -> String {
+        let evs = self.probe.drain();
+        let parts: Vec<String> = evs.iter().map(event_json).collect();
+        format!("[{}]", parts.join(","))
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -450,6 +598,136 @@ pub extern "C" fn sonda_measure_pass(with_probe: i32) -> f64 {
     measure_pass(with_probe != 0)
 }
 
+// ---------------------------------------------------------------------
+// Sesión viva BEG-074: el anfitrión instancia UNA vez y desde JS elige
+// objeto (0/1), activa con plazo, pausa/reanuda y lee contadores y
+// eventos drenados, sin recargar ni recompilar la instancia.
+// ---------------------------------------------------------------------
+#[cfg(target_arch = "wasm32")]
+static mut SESSION: Option<Session> = None;
+#[cfg(target_arch = "wasm32")]
+static mut DRAIN: Vec<u8> = Vec::new();
+
+#[cfg(target_arch = "wasm32")]
+fn with_session<R>(f: impl FnOnce(&mut Session) -> R, default: R) -> R {
+    unsafe {
+        match &mut *std::ptr::addr_of_mut!(SESSION) {
+            Some(s) => f(s),
+            None => default,
+        }
+    }
+}
+
+/// Crea (o reinicia) la sesión viva. Devuelve 1.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_session_new() -> i32 {
+    unsafe { *std::ptr::addr_of_mut!(SESSION) = Some(Session::new()) };
+    1
+}
+
+/// Activa la sonda sobre el objeto `idx` (0 o 1) hasta `now_ms + ttl_ms`
+/// (reloj del anfitrión, p. ej. `performance.now()`). Devuelve 1 si el
+/// índice es válido.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_activate(idx: i32, now_ms: f64, ttl_ms: f64) -> i32 {
+    let ok = with_session(
+        |s| s.activate_idx(idx.max(0) as usize, now_ms as u64, ttl_ms as u64),
+        false);
+    if ok { 1 } else { 0 }
+}
+
+/// Pausa la entrega (la app sigue midiendo). Devuelve 1 si estaba activa.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_pause() -> i32 {
+    if with_session(|s| s.pause(), false) { 1 } else { 0 }
+}
+
+/// Reanuda en `now_ms` si el plazo sigue vivo. Devuelve 1 si reanudó.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_resume(now_ms: f64) -> i32 {
+    if with_session(|s| s.resume(now_ms as u64), false) { 1 } else { 0 }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_deactivate() {
+    with_session(|s| s.deactivate(), ());
+}
+
+/// Un tick de la aplicación observada en `now_ms`: mide ambos objetos.
+/// Devuelve la suma de control acumulada.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_app_tick(now_ms: f64) -> f64 {
+    with_session(|s| s.app_tick(now_ms as u64), 0.0)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_state() -> i32 {
+    with_session(|s| s.state_code(), 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_emitted() -> u64 {
+    with_session(|s| s.emitted(), 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_dropped() -> u64 {
+    with_session(|s| s.dropped(), 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_paused_missed() -> u64 {
+    with_session(|s| s.paused_missed(), 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_app_ticks() -> u64 {
+    with_session(|s| s.app_ticks, 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_queued() -> u32 {
+    with_session(|s| s.queued() as u32, 0)
+}
+
+/// Drena la cola a un buffer JSON leíble con `sonda_drain_ptr/len`.
+/// Devuelve el número de eventos drenados.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_drain_json() -> u32 {
+    let n = with_session(|s| {
+        let text = s.drain_json();
+        let count = text.matches("\"seq\"").count() as u32;
+        unsafe { *std::ptr::addr_of_mut!(DRAIN) = text.into_bytes() };
+        count
+    }, 0);
+    n
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_drain_ptr() -> *const u8 {
+    unsafe { (*std::ptr::addr_of!(DRAIN)).as_ptr() }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sonda_drain_len() -> usize {
+    unsafe { (*std::ptr::addr_of!(DRAIN)).len() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,11 +747,48 @@ mod tests {
     fn scenarios_all_ok() {
         let s = run_scenarios(&Engine);
         assert!(s.activated_hot && s.exclusion_ok && s.paused_silent);
+        assert_eq!(s.paused_missed, 2);
         assert!(s.expired_silent && s.resumed_emits && !s.text_leaked);
         assert_eq!(s.queue_emitted, QUEUE_CAPACITY as u64);
         assert_eq!(s.queue_drops, 200 - QUEUE_CAPACITY as u64);
         assert!(s.sample_event.contains(CONTRACT));
         assert!(s.sample_event.contains("\"object_id\":\"obj-A\""));
+    }
+
+    #[test]
+    fn session_pause_loss_visible_and_app_continues() {
+        // BEG-074: sesión viva sobre la instancia abierta.
+        let mut s = Session::new();
+        assert!(s.activate_idx(1, 1_000, DEFAULT_TTL_TICKS)); // app-obj-B
+        assert!(!s.activate_idx(9, 1_000, DEFAULT_TTL_TICKS));
+        s.app_tick(1_050);
+        s.app_tick(1_100);
+        assert_eq!(s.emitted(), 2);
+        let json = s.drain_json();
+        assert!(json.contains("app-obj-B") && !json.contains("app-obj-A"));
+        // Pausa: la app sigue midiendo, no se entrega nada y la
+        // pérdida se cuenta en vez de ocultarse.
+        assert!(s.pause());
+        let ticks_before = s.app_ticks;
+        s.app_tick(1_150);
+        s.app_tick(1_200);
+        assert_eq!(s.emitted(), 2);
+        assert_eq!(s.paused_missed(), 2);
+        assert!(s.app_ticks > ticks_before);
+        assert_eq!(s.queued(), 0);
+        // Reanudar dentro de plazo vuelve a entregar.
+        assert!(s.resume(1_250));
+        s.app_tick(1_300);
+        assert_eq!(s.emitted(), 3);
+        // Vencimiento a los 10 s: corta la entrega en la sesión abierta
+        // y el estado pasa a inactivo; la app_tick sigue sumando.
+        assert_eq!(s.state_code(), 1);
+        s.app_tick(11_000);
+        assert_eq!(s.emitted(), 3);
+        assert_eq!(s.state_code(), 0);
+        let ticks = s.app_ticks;
+        s.app_tick(11_050);
+        assert_eq!(s.app_ticks, ticks + 1);
     }
 
     #[test]
