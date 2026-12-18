@@ -1,9 +1,9 @@
 {
   "tarea": "BEG-042",
-  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 62 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
+  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 65 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
   "niveles": {
     "puro": {
-      "esperadas": 46,
+      "esperadas": 49,
       "requiere_binario": false,
       "ficheros": {
         "atspi-guide.test.mjs": [
@@ -21,6 +21,9 @@
           "roles implícitos y explícito; estados focused/disabled/checked",
           "contexto mínimo: fieldset con leyenda como contenedor",
           "tabulación observable: tabindex>0 primero; -1, disabled y oculto fuera",
+          "BEG-093 AC1: identidad anónima estable y sin depender del índice",
+          "BEG-093 AC2: reordenar anónimos altera la secuencia; sustituir informa identidad nueva",
+          "BEG-093 AC3: un documento nuevo no hereda la identidad del anterior",
           "veredicto de retorno: vuelve/no vuelve y orden conservado",
           "escape de tabulación: primer id fuera del diálogo",
           "panel por teclado: flechas/Home/End/Enter sin envoltura",
