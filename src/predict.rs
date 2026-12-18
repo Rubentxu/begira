@@ -150,6 +150,10 @@ fn fmt3(value: f64) -> String {
     format!("{value:.3}")
 }
 
+/// Cuantil normal 97,5 % para el intervalo al ~95 %: única
+/// fuente para EWMA/CUSUM y el doble JEPA (BEG-153).
+const Z_95: f64 = 1.959964;
+
 /// Serie medible: vocabulario cerrado sobre las medidas de
 /// presion (BEG-031) y latencia por etapas (BEG-125) que el
 /// libro de `pressure.rs` ya produce. La unidad viaja en
@@ -518,7 +522,7 @@ impl Predictor for EwmaCusumPredictor {
             };
         }
         let sigma_h = sigma * (request.horizon_steps as f64).sqrt();
-        let half = 1.959964 * sigma_h;
+        let half = Z_95 * sigma_h;
         ForecastDraft::Predicted(PredictionDraft {
             value: level,
             lower: level - half,
@@ -669,7 +673,7 @@ impl Predictor for JepaDoublePredictor {
         }
         let value = last + self.damping * mean_delta * request.horizon_steps as f64;
         let sigma_h = self.sigma_factor * sigma * (request.horizon_steps as f64).sqrt();
-        let half = 1.959964 * sigma_h;
+        let half = Z_95 * sigma_h;
         ForecastDraft::Predicted(PredictionDraft {
             value,
             lower: value - half,
