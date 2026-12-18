@@ -68,6 +68,7 @@ mod findings;
 mod guide;
 mod health;
 mod internal_measure;
+mod journey;
 mod jsonwire;
 mod mcp;
 mod mcpclient;
