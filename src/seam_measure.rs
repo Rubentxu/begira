@@ -79,6 +79,18 @@
 //! ya declara (BEG-130 `probe_portal`, BEG-128 estado Jev,
 //! BEG-132 `probe_adapters`, BEG-133 `probe_engines`).
 //!
+//! Presupuesto de atención (BEG-144): el informe lleva
+//! además `atencion`, la foto por clase del libro común
+//! (`attention.rs`) que los procedimientos cableados cobraron
+//! durante la medición —Reflex en la clase básica, la
+//! decisión de proveedor local en la semántica y la puerta de
+//! percepción en la neuronal—; `informe_completo` comparte un
+//! solo libro entre ellos (una sesión) y las firmas sin libro
+//! cobran contra uno fresco por llamada. Sin libro cableado
+//! el campo se declara ausente. Lo no cableado (captura,
+//! voz, actuación, la clase profunda) consume 0 en la foto:
+//! declarado, no fingido.
+//!
 //! Este módulo no abre red y no lanza procesos por sí mismo:
 //! compone las APIs públicas de los productores; los únicos
 //! procesos hijos posibles son los de esos productores reales
@@ -100,11 +112,13 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::attention::{AttentionBudget, AttentionClass, AttentionSnapshot, DENIED_REASON};
 use crate::decision::{
-    evaluate, CapsuleContextRef, DecisionAsk, DecisionBatch, DecisionQuestion, Permille,
-    QuestionKind,
+    evaluate_with_attention, CapsuleContextRef, DecisionAsk, DecisionBatch, DecisionQuestion,
+    Permille, QuestionKind,
 };
 use crate::decision_compare::{JevAdapter, JevStatus, UnconfiguredTransport};
 use crate::evidence::json_string;
@@ -112,7 +126,7 @@ use crate::guide::{Guide, JOURNEY_LOCATE_PROJECT};
 use crate::ontology::{BasisRef, ObservationLevel};
 use crate::perception::{
     probe_tesseract, recognize_with_tesseract, AdapterKind, OcrDoubleProvider, OcrToken,
-    PerceptionGate, SemanticObservation, SemanticSource,
+    PerceptionGate, SemanticObservation, SemanticSource, SharedBudget,
 };
 use crate::pipelinek::{parse_event_line, Tracker};
 use crate::pressure::LatencyHistogram;
@@ -455,6 +469,10 @@ pub struct InformeSeams {
     pub revision_begira: String,
     pub entorno: EntornoMedicion,
     pub mediciones: Vec<MedicionSeam>,
+    /// Foto del presupuesto común (BEG-144) cobrado por los
+    /// procedimientos cableados de esta medición; `None` se
+    /// renderiza ausente declarado.
+    pub atencion: Option<AttentionSnapshot>,
 }
 
 impl InformeSeams {
@@ -481,13 +499,18 @@ impl InformeSeams {
             .map(MedicionSeam::to_json)
             .collect::<Vec<_>>()
             .join(",");
+        let atencion = match &self.atencion {
+            Some(snapshot) => snapshot.to_json(),
+            None => "{\"state\":\"absent\",\"reason\":\"sin_productor\"}".to_string(),
+        };
         format!(
-            "{{\"schema\":{},\"schema_version\":{},\"revision\":{},\"entorno\":{},\"not_run_es_pass\":false,\"veredicto\":{},\"mediciones\":[{}]}}",
+            "{{\"schema\":{},\"schema_version\":{},\"revision\":{},\"entorno\":{},\"not_run_es_pass\":false,\"veredicto\":{},\"atencion\":{},\"mediciones\":[{}]}}",
             json_string(SEAM_SCHEMA),
             SEAM_SCHEMA_VERSION,
             json_string(&self.revision_begira),
             self.entorno.to_json(),
             json_string(self.veredicto()),
+            atencion,
             filas,
         )
     }
@@ -758,11 +781,30 @@ pub fn medir_decision_reflex(
     revision: &str,
     reps: u32,
 ) -> MedicionSeam {
+    medir_decision_reflex_con_atencion(
+        entorno,
+        revision,
+        reps,
+        &AttentionBudget::with_defaults(),
+    )
+}
+
+/// Como [`medir_decision_reflex`] cobrando cada llamada al
+/// motor en la clase básica del libro dado (BEG-144): las
+/// reglas deterministas jamás se deniegan — el cobro solo
+/// registra —, así que la medida no cambia con el libro.
+pub fn medir_decision_reflex_con_atencion(
+    entorno: &EntornoMedicion,
+    revision: &str,
+    reps: u32,
+    atencion: &AttentionBudget,
+) -> MedicionSeam {
     let reps = reps_efectivas(reps);
     let mut prep = LatencyHistogram::new();
     let mut ejec = LatencyHistogram::new();
     let (mut eventos, mut salidas, mut errores) = (0u64, 0u64, 0u64);
     let mut ms_logicos: u64 = 0;
+    let mut basica_cobrada: u64 = 0;
     for _ in 0..reps {
         let mut engine = cronometrar(&mut prep, || {
             let mut engine = Engine::new(builtin_rules()).expect("reglas incorporadas validas");
@@ -777,12 +819,17 @@ pub fn medir_decision_reflex(
         ];
         for evento in guion {
             eventos += 1;
+            // Clase básica (BEG-144): registra, nunca deniega.
+            let _ = atencion.try_charge(AttentionClass::BasicaContinua, 1);
+            basica_cobrada += 1;
             let emitidos = cronometrar(&mut ejec, || engine.on_event(evento));
             match emitidos {
                 Ok(candidatos) => salidas += candidatos.len() as u64,
                 Err(_) => errores += 1,
             }
         }
+        let _ = atencion.try_charge(AttentionClass::BasicaContinua, 1);
+        basica_cobrada += 1;
         let emitidos = cronometrar(&mut ejec, || engine.advance_to(4_500));
         match emitidos {
             Ok(candidatos) => salidas += candidatos.len() as u64,
@@ -805,6 +852,11 @@ pub fn medir_decision_reflex(
         ),
         unidades: vec![
             UnidadDeclarada::completa("ms_logicos_avanzados", ms_logicos, reps as u64),
+            UnidadDeclarada::completa(
+                "atencion_basica_unidades_cobradas",
+                basica_cobrada,
+                reps as u64,
+            ),
             UnidadDeclarada::ausente("inferencias", reps as u64),
             UnidadDeclarada::ausente("tokens_modelo", reps as u64),
         ],
@@ -833,12 +885,34 @@ pub fn medir_decision_proveedor_local(
     revision: &str,
     reps: u32,
 ) -> MedicionSeam {
+    medir_decision_proveedor_local_con_atencion(
+        entorno,
+        revision,
+        reps,
+        &AttentionBudget::with_defaults(),
+    )
+}
+
+/// Como [`medir_decision_proveedor_local`] cobrando cada lote
+/// en la clase semántica del libro dado (BEG-144), con el
+/// coste estimado declarado del lote (una unidad por
+/// pregunta) vía `evaluate_with_attention`: sin hueco, el
+/// lote se cuenta como error declarado y el proveedor no es
+/// llamado — la denegación viaja en unidades y en el libro.
+pub fn medir_decision_proveedor_local_con_atencion(
+    entorno: &EntornoMedicion,
+    revision: &str,
+    reps: u32,
+    atencion: &AttentionBudget,
+) -> MedicionSeam {
     let reps = reps_efectivas(reps);
     const LATENCIA_SIMULADA_MS: u64 = 5;
     let mut prep = LatencyHistogram::new();
     let mut ejec = LatencyHistogram::new();
     let (mut eventos, mut salidas, mut errores) = (0u64, 0u64, 0u64);
     let mut coste_total: u64 = 0;
+    let mut atencion_cobrada: u64 = 0;
+    let mut atencion_denegadas: u64 = 0;
     let proveedor = crate::decision::LocalDeterministicProvider::new()
         .with_latency_ms(LATENCIA_SIMULADA_MS);
     for _ in 0..reps {
@@ -877,9 +951,13 @@ pub fn medir_decision_proveedor_local(
             ],
         });
         eventos += lote.questions.len() as u64;
-        let informe = cronometrar(&mut ejec, || evaluate(&proveedor, &lote, 1_005));
+        let coste_lote = lote.questions.len() as u64;
+        let informe = cronometrar(&mut ejec, || {
+            evaluate_with_attention(&proveedor, &lote, 1_005, atencion, coste_lote)
+        });
         match informe {
             Ok(informe) => {
+                atencion_cobrada += coste_lote;
                 salidas += informe.candidates.len() as u64;
                 coste_total += informe.counters.cost_units;
                 errores += informe.counters.mismatch_batches
@@ -889,6 +967,10 @@ pub fn medir_decision_proveedor_local(
                     + informe.counters.discarded_unknown_question
                     + informe.counters.discarded_invalid
                     + informe.counters.discarded_unregistered_basis;
+            }
+            Err(error) if error == DENIED_REASON => {
+                errores += 1;
+                atencion_denegadas += 1;
             }
             Err(_) => errores += 1,
         }
@@ -908,6 +990,16 @@ pub fn medir_decision_proveedor_local(
         ),
         unidades: vec![
             UnidadDeclarada::completa("coste_unidades_proveedor", coste_total, reps as u64),
+            UnidadDeclarada::completa(
+                "atencion_semantica_unidades_cobradas",
+                atencion_cobrada,
+                reps as u64,
+            ),
+            UnidadDeclarada::completa(
+                "atencion_semantica_denegadas",
+                atencion_denegadas,
+                reps as u64,
+            ),
             UnidadDeclarada::completa("inferencias_llamadas_lote", reps as u64, reps as u64),
             UnidadDeclarada::completa(
                 "latencia_simulada_declarada_ms",
@@ -983,6 +1075,28 @@ pub fn medir_percepcion_dobles(
     revision: &str,
     reps: u32,
 ) -> MedicionSeam {
+    medir_percepcion_dobles_con_atencion(
+        entorno,
+        revision,
+        reps,
+        &Arc::new(AttentionBudget::with_defaults()),
+    )
+}
+
+/// Como [`medir_percepcion_dobles`] cableando cada puerta en
+/// la clase neuronal del libro compartido dado (BEG-144): sin
+/// hueco, la vía especializada degrada declarado, el doble no
+/// es llamado y la denegación viaja en unidades y en el
+/// libro; la vía semántica que cubre sigue sin cobrar.
+pub fn medir_percepcion_dobles_con_atencion(
+    entorno: &EntornoMedicion,
+    revision: &str,
+    reps: u32,
+    atencion: &Arc<AttentionBudget>,
+) -> MedicionSeam {
+    let neuronal_antes = atencion
+        .snapshot()
+        .usage(AttentionClass::PercepcionNeuronal);
     let reps = reps_efectivas(reps);
     let mut prep = LatencyHistogram::new();
     let mut ejec = LatencyHistogram::new();
@@ -990,7 +1104,8 @@ pub fn medir_percepcion_dobles(
     let (mut gpu_total, mut cpu_total, mut skips_total, mut llamadas_total) =
         (0u64, 0u64, 0u64, 0u64);
     for _ in 0..reps {
-        let (gate, provider) = cronometrar(&mut prep, || {
+        let atencion_puerta = Arc::clone(atencion);
+        let (gate, provider) = cronometrar(&mut prep, move || {
             let provider = OcrDoubleProvider::new().declare(
                 "canvas-aceptar",
                 vec![OcrToken {
@@ -998,7 +1113,13 @@ pub fn medir_percepcion_dobles(
                     confidence: Permille::new(920).expect("permille de fixture en rango"),
                 }],
             );
-            (PerceptionGate::with_default_budget(), provider)
+            (
+                PerceptionGate::with_attention(
+                    SharedBudget::with_defaults(),
+                    atencion_puerta,
+                ),
+                provider,
+            )
         });
         let lote = lote_ocr_medicion();
         eventos += 1;
@@ -1027,6 +1148,13 @@ pub fn medir_percepcion_dobles(
         cpu_total += presupuesto.cpu_used;
         llamadas_total += provider.calls() as u64;
     }
+    let neuronal_despues = atencion
+        .snapshot()
+        .usage(AttentionClass::PercepcionNeuronal);
+    let atencion_cobrada =
+        neuronal_despues.used_units - neuronal_antes.used_units;
+    let atencion_denegadas =
+        neuronal_despues.denied - neuronal_antes.denied;
     MedicionSeam {
         seam: SeamKind::Percepcion,
         procedimiento: "perception_gate_doble_ocr",
@@ -1042,6 +1170,16 @@ pub fn medir_percepcion_dobles(
         ),
         unidades: vec![
             UnidadDeclarada::completa("gpu_unidades_cobradas", gpu_total, reps as u64),
+            UnidadDeclarada::completa(
+                "atencion_neuronal_unidades_cobradas",
+                atencion_cobrada,
+                reps as u64,
+            ),
+            UnidadDeclarada::completa(
+                "atencion_neuronal_denegadas",
+                atencion_denegadas,
+                reps as u64,
+            ),
             UnidadDeclarada::completa("cpu_unidades_cobradas", cpu_total, reps as u64),
             UnidadDeclarada::completa("inferencias_doble_llamadas", llamadas_total, reps as u64),
             UnidadDeclarada::completa("saltos_semantica_primero", skips_total, reps as u64),
@@ -1684,13 +1822,21 @@ pub fn informe_completo(entorno: EntornoMedicion, revision: &str) -> InformeSeam
     const REPS_PROCESO: u32 = 4;
     const REPS_HIJO: u32 = 2;
     let portal = probe_portal();
+    // Un solo libro de atención para todo el informe (BEG-144):
+    // la foto final es el consumo de esta sesión de medición.
+    let atencion = Arc::new(AttentionBudget::with_defaults());
     let mut mediciones = vec![
         medir_captura_wayland(&entorno, revision, &portal, REPS_PROCESO),
         medir_captura_pipelinek(&entorno, revision, REPS_PROCESO),
-        medir_decision_reflex(&entorno, revision, REPS_PROCESO),
-        medir_decision_proveedor_local(&entorno, revision, REPS_PROCESO),
+        medir_decision_reflex_con_atencion(&entorno, revision, REPS_PROCESO, &atencion),
+        medir_decision_proveedor_local_con_atencion(
+            &entorno,
+            revision,
+            REPS_PROCESO,
+            &atencion,
+        ),
         medir_decision_jev(&entorno, revision),
-        medir_percepcion_dobles(&entorno, revision, REPS_PROCESO),
+        medir_percepcion_dobles_con_atencion(&entorno, revision, REPS_PROCESO, &atencion),
         medir_percepcion_ocr_real(&entorno, revision, REPS_HIJO),
     ];
     mediciones.extend(medir_percepcion_modelos_reales(&entorno, revision));
@@ -1703,6 +1849,7 @@ pub fn informe_completo(entorno: EntornoMedicion, revision: &str) -> InformeSeam
         revision_begira: revision.to_string(),
         entorno,
         mediciones,
+        atencion: Some(atencion.snapshot()),
     }
 }
 
@@ -1834,9 +1981,11 @@ mod tests {
             revision_begira: "test-rev".to_string(),
             entorno,
             mediciones: vec![fila],
+            atencion: None,
         };
         assert_eq!(informe.veredicto(), "informe_con_not_run");
         let json = informe.to_json();
+        assert!(json.contains("\"atencion\":{\"state\":\"absent\""), "{json}");
         assert!(json.contains("\"not_run_es_pass\":false"), "{json}");
         assert!(!json.contains("\"veredicto\":\"informe_completo\""), "{json}");
     }
@@ -2111,5 +2260,121 @@ mod tests {
         assert!(!src.contains(&red), "sin red");
         assert!(!src.contains(&procesos), "sin procesos propios");
         assert!(!src.contains(&sockets), "sin sockets");
+    }
+
+    /// BEG-144 AC3: un solo libro compartido acumula las
+    /// clases cableadas de los tres procedimientos y el
+    /// informe lo refleja con su foto por clase.
+    #[test]
+    fn atencion_compartida_acumula_clases_del_informe() {
+        let entorno = entorno_test();
+        let atencion = Arc::new(AttentionBudget::with_defaults());
+        let reflex = medir_decision_reflex_con_atencion(&entorno, "test-rev", 2, &atencion);
+        let local = medir_decision_proveedor_local_con_atencion(
+            &entorno,
+            "test-rev",
+            2,
+            &atencion,
+        );
+        let dobles = medir_percepcion_dobles_con_atencion(&entorno, "test-rev", 2, &atencion);
+        // Recuentos declarados por procedimiento (reps = 2):
+        // Reflex cobra 5 llamadas basicas por repeticion, el
+        // lote local 3 unidades semanticas y el OCR 1 neuronal.
+        assert_eq!(
+            unidad(&reflex, "atencion_basica_unidades_cobradas").valor_total,
+            Some(10)
+        );
+        assert_eq!(
+            unidad(&local, "atencion_semantica_unidades_cobradas").valor_total,
+            Some(6)
+        );
+        assert_eq!(
+            unidad(&local, "atencion_semantica_denegadas").valor_total,
+            Some(0)
+        );
+        assert_eq!(
+            unidad(&dobles, "atencion_neuronal_unidades_cobradas").valor_total,
+            Some(2)
+        );
+        assert_eq!(
+            unidad(&dobles, "atencion_neuronal_denegadas").valor_total,
+            Some(0)
+        );
+        let snap = atencion.snapshot();
+        assert_eq!(snap.basica.used_units, 10);
+        assert_eq!(snap.semantica.used_units, 6);
+        assert_eq!(snap.neuronal.used_units, 2);
+        assert_eq!(snap.profunda.used_units, 0);
+        assert_eq!(snap.profunda.limit_units, 4);
+        let informe = InformeSeams {
+            revision_begira: "test-rev".to_string(),
+            entorno,
+            mediciones: vec![reflex, local, dobles],
+            atencion: Some(snap),
+        };
+        let json = informe.to_json();
+        assert!(json.contains("\"atencion\":{\"schema\":\"begira-attention-budget\""), "{json}");
+        assert!(json.contains("\"clase\":\"percepcion_neuronal\""), "{json}");
+    }
+
+    /// Prueba explícita de agotamiento en el seam (AC1+AC2):
+    /// con todo lo costoso a cero, percepción y decisión
+    /// deniegan declarado (errores contados, inferencias 0) y
+    /// el motor determinista sigue midiendo igual.
+    #[test]
+    fn atencion_a_cero_deniega_costoso_y_mide_determinista() {
+        use crate::attention::AttentionLimits;
+        let entorno = entorno_test();
+        let agotado = Arc::new(AttentionBudget::new(AttentionLimits::zero_costly()));
+        let dobles = medir_percepcion_dobles_con_atencion(&entorno, "test-rev", 2, &agotado);
+        assert_eq!(dobles.salidas, 0, "sin hueco neuronal no hay candidatos");
+        assert_eq!(dobles.errores, 2, "una denegacion declarada por repeticion");
+        assert_eq!(
+            unidad(&dobles, "inferencias_doble_llamadas").valor_total,
+            Some(0),
+            "denegado: el doble nunca fue llamado"
+        );
+        assert_eq!(
+            unidad(&dobles, "atencion_neuronal_denegadas").valor_total,
+            Some(2)
+        );
+        // La via semantica que cubre sigue contando saltos.
+        assert_eq!(
+            unidad(&dobles, "saltos_semantica_primero").valor_total,
+            Some(2)
+        );
+
+        let local = medir_decision_proveedor_local_con_atencion(
+            &entorno,
+            "test-rev",
+            2,
+            &agotado,
+        );
+        assert_eq!(local.salidas, 0);
+        assert_eq!(local.errores, 2);
+        assert_eq!(
+            unidad(&local, "atencion_semantica_denegadas").valor_total,
+            Some(2)
+        );
+        assert_eq!(
+            unidad(&local, "atencion_semantica_unidades_cobradas").valor_total,
+            Some(0)
+        );
+
+        // Lo determinista no se entera del presupuesto costoso.
+        let reflex =
+            medir_decision_reflex_con_atencion(&entorno, "test-rev", 2, &agotado);
+        assert_eq!(reflex.errores, 0);
+        assert_eq!(reflex.salidas, 4, "2 por repeticion, como sin presupuesto");
+        assert_eq!(
+            unidad(&reflex, "atencion_basica_unidades_cobradas").valor_total,
+            Some(10)
+        );
+
+        let snap = agotado.snapshot();
+        assert_eq!(snap.neuronal.denied, 2);
+        assert_eq!(snap.semantica.denied, 2);
+        assert_eq!(snap.basica.denied, 0);
+        assert_eq!(snap.basica.used_units, 10);
     }
 }

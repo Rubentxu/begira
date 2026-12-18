@@ -1781,6 +1781,7 @@ mod tests {
             errors_truncated: 0,
             identity_unverifiable: None,
             situation: situation.snapshot(),
+            attention: None,
         }
     }
 
@@ -2519,6 +2520,7 @@ mod tests {
             errors_truncated: 0,
             identity_unverifiable: None,
             situation: snapshot,
+            attention: None,
         }
     }
 

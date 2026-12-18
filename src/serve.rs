@@ -495,6 +495,12 @@ struct Inner {
     /// (pantalla + avisos). Acotada, coalescente y pausable; el
     /// lector de la PTY nunca se bloquea en ella.
     pressure: Arc<PressureQueue>,
+    /// Libro del presupuesto de atención común (BEG-144) de
+    /// esta sesión: su foto viaja en `GET /v1/health`. Ningún
+    /// seam del supervisor lo cobra hoy (percepción y decisión
+    /// lo cobran en sus propios procesos); el libro existe
+    /// con sus límites declarados y consumo 0 honesto.
+    attention: Arc<crate::attention::AttentionBudget>,
     /// Despertares del hilo bloqueante de silencio (BEG-031):
     /// evaluaciones de tick realmente hechas, para declarar el
     /// coste del temporizador propio en el resumen.
@@ -1874,12 +1880,14 @@ impl Inner {
             .filter_map(|id| store.snapshot(id))
             .collect();
         let counters = store.obi_counters();
+        let attention = self.attention.snapshot();
         let explanation = crate::health::HealthExplanation::build(crate::health::HealthInputs {
             identity: &identity,
             observation: observation.as_ref(),
             queue: Some(&queue),
             traces: Some(&snapshots),
             obi: Some((store.obi_config(), &counters, crate::obi::monotonic_now_ms())),
+            attention: Some(&attention),
         });
         drop(store);
         explanation
@@ -2737,6 +2745,7 @@ pub fn run(
             instance_id.to_string(),
         )),
         pressure: Arc::new(PressureQueue::new()),
+        attention: Arc::new(crate::attention::AttentionBudget::with_defaults()),
         tick_wakes: AtomicUsize::new(0),
         flush_timeouts: AtomicUsize::new(0),
         accept_wakes: AtomicUsize::new(0),
@@ -3480,6 +3489,7 @@ mod tests {
             process: Mutex::new(None),
             remote: Mutex::new(crate::remote::InvitationStore::new(instance.to_string())),
             pressure: Arc::new(PressureQueue::new()),
+            attention: Arc::new(crate::attention::AttentionBudget::with_defaults()),
             tick_wakes: AtomicUsize::new(0),
             flush_timeouts: AtomicUsize::new(0),
             accept_wakes: AtomicUsize::new(0),

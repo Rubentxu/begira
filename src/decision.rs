@@ -80,6 +80,15 @@
 //! inferencia en curso y el lote clonado al trabajador
 //! esta acotado por `MAX_QUESTIONS_PER_BATCH`.
 //!
+//! Presupuesto de atención (BEG-144):
+//! [`evaluate_with_attention`] y
+//! [`evaluate_bounded_with_attention`] cobran el coste
+//! declarado por el llamante en la clase `decision_semantica`
+//! del presupuesto común (`attention.rs`) antes de llamar; sin
+//! hueco devuelven `presupuesto_atencion_agotado` sin invocar
+//! al proveedor ni lanzar el trabajador. Las vías sin
+//! atención no cambian de firma ni de semántica.
+//!
 //! Payload proyectado (BEG-141): `projected_payload`
 //! construye el sobre de salida para un proveedor externo
 //! desde el lote y una cápsula (BEG-124): por pregunta,
@@ -102,6 +111,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use crate::attention::{AttentionBudget, AttentionClass};
 use crate::capsule::{Capsule, SemanticProjection, SessionExpansionAuthorization};
 use crate::evidence::json_string;
 use crate::ontology::{basis_registration, BasisKind, BasisRef, Classified, ObservationLevel};
@@ -763,6 +773,51 @@ where
         outcome,
         receipt_ms,
     ))
+}
+
+/// Vía inmediata con presupuesto de atención común (BEG-144):
+/// cobra `cost_units` —declarados por el llamante para este
+/// lote— en la clase `decision_semantica` del libro dado
+/// **antes** de llamar al proveedor; si no cabe, devuelve
+/// `presupuesto_atencion_agotado` sin invocar a nadie (la
+/// denegación queda registrada en el libro). Un lote inválido
+/// se rechaza sin cobrar. [`evaluate`] no cambia: esta vía es
+/// la forma cableada del presupuesto, no un reemplazo.
+pub fn evaluate_with_attention<P: DecisionProvider + ?Sized>(
+    provider: &P,
+    batch: &DecisionBatch,
+    now_ms: u64,
+    attention: &AttentionBudget,
+    cost_units: u64,
+) -> Result<EvaluationReport, &'static str> {
+    batch.validate()?;
+    attention
+        .try_charge(AttentionClass::DecisionSemantica, cost_units)
+        .map_err(|denied| denied.reason())?;
+    evaluate(provider, batch, now_ms)
+}
+
+/// Vía acotada (BEG-140) con presupuesto de atención común
+/// (BEG-144): misma declaración y mismo cobro previo que
+/// [`evaluate_with_attention`]; admitido el lote, la ejecución
+/// es exactamente [`evaluate_bounded`] con su `budget` de
+/// espera real. Si el presupuesto de atención deniega, no se
+/// lanza el hilo trabajador.
+pub fn evaluate_bounded_with_attention<P>(
+    provider: Arc<P>,
+    batch: &DecisionBatch,
+    budget: Duration,
+    attention: &AttentionBudget,
+    cost_units: u64,
+) -> Result<EvaluationReport, &'static str>
+where
+    P: DecisionProvider + Send + Sync + 'static,
+{
+    batch.validate()?;
+    attention
+        .try_charge(AttentionClass::DecisionSemantica, cost_units)
+        .map_err(|denied| denied.reason())?;
+    evaluate_bounded(provider, batch, budget)
 }
 
 /// Payload de salida proyectado para un proveedor externo
@@ -2273,5 +2328,67 @@ mod tests {
             payload.contains("\"expand_denied_reason\":\"sin_contexto\""),
             "{payload}"
         );
+    }
+
+    /// BEG-144 AC1: con la clase semántica a cero, la vía con
+    /// atención deniega declarado sin llamar al proveedor;
+    /// con hueco, cobra el coste declarado y llama una vez.
+    #[test]
+    fn atencion_semantica_a_cero_deniega_sin_llamar() {
+        use crate::attention::{AttentionBudget, AttentionLimits};
+        let lote = mixed_batch();
+        let agotado = AttentionBudget::new(AttentionLimits::zero_costly());
+        let provider = simulated();
+        let error = evaluate_with_attention(&provider, &lote, 2_000, &agotado, 3)
+            .expect_err("semantica a cero: denegado");
+        assert_eq!(error, "presupuesto_atencion_agotado");
+        assert_eq!(provider.calls(), 0, "denegado: nadie fue llamado");
+        let snap = agotado.snapshot();
+        assert_eq!(snap.semantica.used_units, 0);
+        assert_eq!(snap.semantica.denied, 1);
+        assert_eq!(snap.basica.denied, 0, "la basica no se deniega");
+
+        let con_hueco = AttentionBudget::new(AttentionLimits::new(64, 3, 4));
+        let provider = simulated();
+        let report = evaluate_with_attention(&provider, &lote, 2_000, &con_hueco, 3)
+            .expect("hueco exacto: admitido");
+        assert_eq!(report.candidates.len(), 3);
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(con_hueco.snapshot().semantica.used_units, 3);
+    }
+
+    /// BEG-144 sobre la vía acotada (BEG-140): denegado no se
+    /// lanza el trabajador; admitido, el presupuesto de espera
+    /// real sigue gobernando como antes.
+    #[test]
+    fn atencion_sobre_via_acotada_deniega_sin_hilo() {
+        use crate::attention::{AttentionBudget, AttentionLimits};
+        let lote = mixed_batch();
+        let agotado = AttentionBudget::new(AttentionLimits::zero_costly());
+        let provider = Arc::new(simulated());
+        let error = evaluate_bounded_with_attention(
+            Arc::clone(&provider),
+            &lote,
+            Duration::from_secs(5),
+            &agotado,
+            3,
+        )
+        .expect_err("semantica a cero: denegado sin hilo");
+        assert_eq!(error, "presupuesto_atencion_agotado");
+        assert_eq!(provider.calls(), 0);
+
+        let con_hueco = AttentionBudget::with_defaults();
+        let provider = Arc::new(simulated());
+        let report = evaluate_bounded_with_attention(
+            Arc::clone(&provider),
+            &lote,
+            Duration::from_secs(5),
+            &con_hueco,
+            3,
+        )
+        .expect("admitido corre por la via acotada");
+        assert_eq!(report.candidates.len(), 3);
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(con_hueco.snapshot().semantica.used_units, 3);
     }
 }

@@ -30,6 +30,18 @@
 //! presupuesto GPU/CPU es uno solo para los tres adaptadores
 //! y se cobra aunque el adaptador sea un doble.
 //!
+//! Presupuesto de atención común (BEG-144): una puerta
+//! construida con [`PerceptionGate::with_attention`] cobra
+//! además la clase `percepcion_neuronal` del libro común
+//! (`attention.rs`) con el coste declarado de la clase, en
+//! este orden: semántica que cubre (coste cero, sin cobrar
+//! nada) → lote válido → adaptador presente → atención
+//! neuronal → presupuesto compartido GPU/CPU → `evaluate`.
+//! Sin hueco neuronal degrada a ausente declarado
+//! `presupuesto_atencion_agotado` sin llamar a nadie; sin
+//! libro cableado rige solo el presupuesto compartido, finito
+//! por defecto — nunca consumo ilimitado por omisión.
+//!
 //! Dobles y modelos reales (BEG-147): cada clase tiene un
 //! proveedor doble etiquetado (`ocr-double`,
 //! `omniparser-double`, `dexter-double`) y un proveedor real
@@ -81,7 +93,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::attention::{AttentionBudget, AttentionClass, AttentionSnapshot};
 
 use crate::atspi::NodeObservation;
 use crate::ax::ControlInspection;
@@ -1053,6 +1068,7 @@ impl PerceptionReport {
 #[derive(Debug)]
 pub struct PerceptionGate {
     budget: SharedBudget,
+    attention: Option<Arc<AttentionBudget>>,
     semantic_first_skips: Cell<u64>,
     specialized_calls: Cell<u64>,
     absent_declared: Cell<u64>,
@@ -1065,6 +1081,7 @@ impl PerceptionGate {
     pub fn new(budget: SharedBudget) -> Self {
         Self {
             budget,
+            attention: None,
             semantic_first_skips: Cell::new(0),
             specialized_calls: Cell::new(0),
             absent_declared: Cell::new(0),
@@ -1076,6 +1093,22 @@ impl PerceptionGate {
 
     pub fn with_default_budget() -> Self {
         Self::new(SharedBudget::with_defaults())
+    }
+
+    /// Puerta con presupuesto de atención común cableado
+    /// (BEG-144): además del presupuesto compartido GPU/CPU,
+    /// cada llamada especializada cobra la clase
+    /// `percepcion_neuronal` del libro dado (compartible en
+    /// `Arc` con otros seams de la sesión) antes de llamar.
+    pub fn with_attention(budget: SharedBudget, attention: Arc<AttentionBudget>) -> Self {
+        let mut gate = Self::new(budget);
+        gate.attention = Some(attention);
+        gate
+    }
+
+    /// Foto del libro de atención cableado, si lo hay.
+    pub fn attention_snapshot(&self) -> Option<AttentionSnapshot> {
+        self.attention.as_ref().map(|book| book.snapshot())
     }
 
     pub fn budget_snapshot(&self) -> BudgetSnapshot {
@@ -1121,7 +1154,8 @@ impl PerceptionGate {
     /// Evalua un lote de percepcion segun la cobertura
     /// semantica declarada. Orden declarado: semantica que
     /// cubre (sin llamar a nadie) → lote valido → adaptador
-    /// de la clase presente → presupuesto compartido →
+    /// de la clase presente → presupuesto de atención común
+    /// si está cableado (BEG-144) → presupuesto compartido →
     /// `evaluate` de BEG-127. Sin adaptador o sin presupuesto
     /// no hay error: hay ausencia declarada y el nucleo
     /// semantico sigue intacto. Acepta el doble etiquetado y
@@ -1205,6 +1239,19 @@ impl PerceptionGate {
         if !accepted {
             self.adapter_mismatch.set(self.adapter_mismatch.get() + 1);
             return self.absent("adapter_mismatch");
+        }
+        // Presupuesto común de atención (BEG-144): se cobra
+        // antes que el compartido GPU/CPU; sin hueco neuronal
+        // no se llama a nadie y la ausencia queda declarada.
+        // La vía semántica que cubre ya salió arriba sin
+        // cobrar nada: lo básico nunca paga lo neuronal.
+        if let Some(book) = &self.attention {
+            if book
+                .try_charge(AttentionClass::PercepcionNeuronal, adapter.cost_units())
+                .is_err()
+            {
+                return self.absent("presupuesto_atencion_agotado");
+            }
         }
         if !self
             .budget
@@ -2573,6 +2620,83 @@ mod tests {
         assert_eq!(provider.calls(), 1, "la rechazada no llama al doble");
         assert_eq!(second.counters.rejected_over_budget, 1);
         assert_eq!(second.budget.gpu_used, 8, "el rechazo no cobra");
+    }
+
+    /// BEG-144 AC1+AC2: con la clase neuronal a cero, la vía
+    /// especializada degrada declarado sin llamar al doble ni
+    /// cobrar el compartido; la vía semántica que cubre sigue
+    /// resolviendo sin tocar el libro neuronal.
+    #[test]
+    fn atencion_neuronal_a_cero_deniega_y_semantica_sigue() {
+        use crate::attention::{AttentionBudget, AttentionLimits};
+        let book = Arc::new(AttentionBudget::new(AttentionLimits::zero_costly()));
+        let gate = PerceptionGate::with_attention(
+            SharedBudget::with_defaults(),
+            Arc::clone(&book),
+        );
+        let provider = ocr_provider();
+        let denied = gate.evaluate_perception(
+            &canvas(),
+            AdapterKind::Ocr,
+            Some(&provider),
+            &ocr_batch("canvas-aceptar", &["ACEPTAR", "CANCELAR"]),
+            1_500,
+        );
+        assert_eq!(
+            denied.route.absent_reason(),
+            Some("presupuesto_atencion_agotado")
+        );
+        assert_eq!(provider.calls(), 0, "denegado: el doble no fue llamado");
+        assert_eq!(denied.budget.cpu_used, 0, "tampoco se cobro el compartido");
+        assert!(denied.candidates().is_empty());
+        let snap = gate.attention_snapshot().expect("libro cableado");
+        assert_eq!(snap.neuronal.used_units, 0);
+        assert_eq!(snap.neuronal.denied, 1);
+
+        // La básica/semántica no paga lo neuronal: cubrir es
+        // resolver sin adaptador, con el libro a cero intacto.
+        let covering = SemanticObservation {
+            source: SemanticSource::DomAx,
+            covers_target: true,
+        };
+        let free = gate.evaluate_perception(
+            &covering,
+            AdapterKind::Ocr,
+            Some(&provider),
+            &ocr_batch("canvas-aceptar", &["ACEPTAR", "CANCELAR"]),
+            1_500,
+        );
+        assert_eq!(free.route, PerceptionRoute::SemanticFirst);
+        let snap = gate.attention_snapshot().expect("libro cableado");
+        assert_eq!(snap.neuronal.denied, 1, "cubrir no vuelve a denegar");
+        assert_eq!(snap.neuronal.used_units, 0);
+    }
+
+    /// BEG-144: con hueco, la puerta cobra la clase neuronal
+    /// con el coste declarado del adaptador, además del
+    /// compartido (doble igual que real: aquí el doble OCR).
+    #[test]
+    fn atencion_neuronal_cobra_el_coste_de_la_clase() {
+        use crate::attention::{AttentionBudget, AttentionLimits};
+        let book = Arc::new(AttentionBudget::new(AttentionLimits::new(64, 64, 4)));
+        let gate = PerceptionGate::with_attention(
+            SharedBudget::with_defaults(),
+            Arc::clone(&book),
+        );
+        let provider = ocr_provider();
+        let report = gate.evaluate_perception(
+            &canvas(),
+            AdapterKind::Ocr,
+            Some(&provider),
+            &ocr_batch("canvas-aceptar", &["ACEPTAR", "CANCELAR"]),
+            1_500,
+        );
+        assert_eq!(report.candidates().len(), 1);
+        assert_eq!(provider.calls(), 1);
+        let snap = gate.attention_snapshot().expect("libro cableado");
+        assert_eq!(snap.neuronal.used_units, AdapterKind::Ocr.cost_units());
+        assert_eq!(snap.neuronal.admitted, 1);
+        assert_eq!(snap.neuronal.denied, 0);
     }
 
     #[test]

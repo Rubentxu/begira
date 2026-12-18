@@ -63,9 +63,18 @@
 //! valores nunca llegan aquí; solo viajan los conteos
 //! `dropped_*` por traza. Este módulo no captura tráfico, no
 //! abre red y no lee nada: consume instantáneas ya tomadas.
+//!
+//! Presupuesto de atención (BEG-144): la explicación lleva
+//! además `attention`, la foto por clase del libro común
+//! (`attention.rs`) que quien llama aporta ya tomada; sin
+//! libro aportado se declara ausente (`sin_productor`). No es
+//! un quinto factor de la situación: es el consumo de la
+//! propia Begira junto a la salud que explica, visible sin
+//! mezclarlo con la presión del grupo ni con errores ajenos.
 
 #![allow(dead_code)]
 
+use crate::attention::AttentionSnapshot;
 use crate::evidence::json_string;
 use crate::obi::{availability_of, last_sample_age_ms, producer_source_of, ObiConfig, ObiCounters};
 use crate::ontology::{BasisRef, ObservationLevel};
@@ -129,6 +138,10 @@ pub struct HealthInputs<'a> {
     /// Configuración, contadores y ahora monotónico de OBI
     /// (BEG-030/BEG-100); `None` = contexto OBI no aportado.
     pub obi: Option<(&'a ObiConfig, &'a ObiCounters, u64)>,
+    /// Foto del presupuesto de atención común (BEG-144) de la
+    /// sesión, si el llamante la aporta; `None` = libro no
+    /// aportado y la explicación lo declara ausente.
+    pub attention: Option<&'a AttentionSnapshot>,
 }
 
 /// Un error atribuido a la aplicación activa: identidad y
@@ -236,6 +249,9 @@ pub struct HealthExplanation {
     /// hubo. Declarado, jamás rellenado.
     pub identity_unverifiable: Option<&'static str>,
     pub situation: SituationSnapshot,
+    /// Foto del presupuesto común (BEG-144) aportada por quien
+    /// llama; `None` se renderiza ausente declarado.
+    pub attention: Option<AttentionSnapshot>,
 }
 
 fn psi_resource_json(outcome: &Result<crate::process::ResourcePressure, &'static str>) -> String {
@@ -635,6 +651,7 @@ impl HealthExplanation {
             errors_truncated,
             identity_unverifiable,
             situation,
+            attention: inputs.attention.copied(),
         }
     }
 
@@ -656,8 +673,12 @@ impl HealthExplanation {
             ),
             None => self.situation.to_json(),
         };
+        let attention = match &self.attention {
+            Some(snapshot) => snapshot.to_json(),
+            None => "{\"state\":\"absent\",\"reason\":\"sin_productor\"}".to_string(),
+        };
         format!(
-            "{{\"schema\":{},\"schema_version\":{},\"identity\":{},\"facets\":{{\"process\":{},\"pressure\":{},\"traces\":{},\"obi\":{}}},\"attributed_errors\":[{}],\"unattributed_errors\":[{}],\"errors_truncated\":{},\"limits\":{{\"error_signal\":\"nombre_de_operacion_deducido\",\"otlp_status_retained\":false,\"network_content_captured\":false,\"secrets_captured\":false,\"obi_probed\":false}},\"situation\":{}}}",
+            "{{\"schema\":{},\"schema_version\":{},\"identity\":{},\"facets\":{{\"process\":{},\"pressure\":{},\"traces\":{},\"obi\":{}}},\"attention\":{},\"attributed_errors\":[{}],\"unattributed_errors\":[{}],\"errors_truncated\":{},\"limits\":{{\"error_signal\":\"nombre_de_operacion_deducido\",\"otlp_status_retained\":false,\"network_content_captured\":false,\"secrets_captured\":false,\"obi_probed\":false}},\"situation\":{}}}",
             json_string(HEALTH_SCHEMA),
             HEALTH_SCHEMA_VERSION,
             self.identity.to_json(),
@@ -665,6 +686,7 @@ impl HealthExplanation {
             self.facet_queue.to_json(),
             self.facet_traces.to_json(),
             self.facet_obi.to_json(),
+            attention,
             errors(&self.attributed_errors),
             errors(&self.unattributed_errors),
             self.errors_truncated,
@@ -787,6 +809,7 @@ mod tests {
             queue: Some(&q),
             traces: Some(std::slice::from_ref(&snap)),
             obi: None,
+            attention: None,
         });
         assert_eq!(out.attributed_errors.len(), 1);
         let err = &out.attributed_errors[0];
@@ -826,6 +849,7 @@ mod tests {
             queue: None,
             traces: Some(std::slice::from_ref(&snap)),
             obi: None,
+            attention: None,
         });
         assert!(out.attributed_errors.is_empty());
         assert_eq!(out.unattributed_errors.len(), 1);
@@ -852,6 +876,7 @@ mod tests {
             queue: None,
             traces: Some(std::slice::from_ref(&snap)),
             obi: None,
+            attention: None,
         });
         assert_eq!(out.attributed_errors.len(), 1);
         let err = &out.attributed_errors[0];
@@ -873,6 +898,7 @@ mod tests {
             queue: None,
             traces: None,
             obi: None,
+            attention: None,
         });
         assert_eq!(out.facet_process.absent_reason, Some("sin_observacion"));
         assert_eq!(out.facet_queue.absent_reason, Some("sin_productor"));
@@ -889,6 +915,9 @@ mod tests {
         let json = out.to_json();
         assert!(json.contains("\"state\":\"absent\""));
         assert!(!json.contains("\"state\":\"present\""));
+        // BEG-144: sin libro aportado, la atención se declara
+        // ausente junto a los factores, nunca inventada.
+        assert!(json.contains("\"attention\":{\"state\":\"absent\",\"reason\":\"sin_productor\"}"));
     }
 
     /// AC3 (OBI): configurado sin muestra = ausente declarado
@@ -906,6 +935,7 @@ mod tests {
             queue: None,
             traces: None,
             obi: Some((&config, &empty, 10_000)),
+            attention: None,
         });
         assert_eq!(out.facet_obi.absent_reason, Some("unknown_no_sample"));
         assert!(out.facet_obi.fields.contains("\"accepted\":0"));
@@ -922,6 +952,7 @@ mod tests {
             queue: None,
             traces: None,
             obi: Some((&config, &recent, 10_000)),
+            attention: None,
         });
         assert!(out.facet_obi.present());
         assert!(out
@@ -950,6 +981,7 @@ mod tests {
             queue: None,
             traces: Some(std::slice::from_ref(&snap)),
             obi: None,
+            attention: None,
         });
         assert_eq!(out.identity_unverifiable, Some("window_id"));
         assert!(out.situation.entities.is_empty());
@@ -971,6 +1003,7 @@ mod tests {
             queue: None,
             traces: None,
             obi: None,
+            attention: None,
         });
         assert!(out.facet_process.present());
         assert!(out.facet_process.fields.contains("\"liveness\":\"alive\""));
@@ -994,5 +1027,46 @@ mod tests {
         assert!(!is_error_span("terror-nocturno"));
         assert!(!is_error_span("sin-errores"));
         assert!(!is_error_span("operacion-normal"));
+    }
+
+    /// BEG-144 AC3: la foto del presupuesto común aportada por
+    /// quien llama viaja en la explicación junto a los
+    /// factores, con consumo y denegaciones por clase; la
+    /// proyección de la situación no cambia (sigue 4 fuentes).
+    #[test]
+    fn atencion_aportada_viaja_junto_a_la_salud() {
+        use crate::attention::{AttentionBudget, AttentionClass, AttentionLimits};
+        let budget = AttentionBudget::new(AttentionLimits::new(64, 64, 4));
+        budget
+            .try_charge(AttentionClass::PercepcionNeuronal, 9)
+            .expect("hueco neuronal");
+        budget
+            .try_charge(AttentionClass::DecisionSemantica, 3)
+            .expect("hueco semantico");
+        // Denegación registrada: el profundo (techo 4) no
+        // admite un coste de 5 ni en fresco.
+        assert!(budget
+            .try_charge(AttentionClass::RazonamientoProfundo, 5)
+            .is_err());
+        let snap = budget.snapshot();
+        let id = identity(Some("mi-app"), Some("ventana-1"));
+        let out = HealthExplanation::build(HealthInputs {
+            identity: &id,
+            observation: None,
+            queue: None,
+            traces: None,
+            obi: None,
+            attention: Some(&snap),
+        });
+        assert_eq!(out.attention, Some(snap));
+        assert_eq!(out.situation.coverage.len(), 4, "la proyección no gana un factor");
+        let json = out.to_json();
+        assert!(json.contains("\"attention\":{\"schema\":\"begira-attention-budget\""), "{json}");
+        assert!(json.contains("\"clase\":\"percepcion_neuronal\""), "{json}");
+        assert!(json.contains("\"usado\":9"), "{json}");
+        assert!(json.contains("\"clase\":\"decision_semantica\""), "{json}");
+        assert!(json.contains("\"clase\":\"razonamiento_profundo\""), "{json}");
+        assert!(json.contains("\"denegadas\":1"), "{json}");
+        assert!(json.contains("\"productor\"") || json.contains("\"producer\""), "{json}");
     }
 }
