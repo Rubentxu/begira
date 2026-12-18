@@ -33,8 +33,20 @@
 //! del segmento nuevo fija la base con incremento cero: jamás
 //! se restan contadores de dos grupos o de dos procesos
 //! distintos, que se leería como un pico falso de la operación
-//! (BEG-052). Si un mismo grupo se recrea y sus contadores
-//! retroceden, la base también se reinicia.
+//! (BEG-052). La base se invalida **antes** de leer el PSI del
+//! grupo nuevo, aunque esa lectura no traiga datos (BEG-099):
+//! si el grupo intermedio no se pudo leer y luego se vuelve
+//! al anterior, no se resta el contador acumulado durante la
+//! ausencia. Si un mismo grupo se recrea y sus contadores
+//! retroceden, la base de ese recurso también se reinicia.
+//! Cada recurso PSI es una fuente independiente: que falte
+//! una (`psi_missing`/`psi_unreadable`/`psi_parse_error`)
+//! declara ese recurso ausente sin descartar los demás ni la
+//! identidad observada (BEG-099); solo si faltan las tres se
+//! declara la presión no disponible. Tras una sustitución del
+//! proceso solo se lee el grupo capturado; si se desconoce,
+//! se declara `scope_unavailable` en vez de leer el grupo del
+//! ocupante nuevo.
 //!
 //! Degradación (AC#3): sin permisos para leer `/proc` o sin PSI
 //! legible se conserva el estado básico de la sesión
@@ -112,19 +124,42 @@ pub struct ResourcePressure {
     pub full: PsiLine,
 }
 
-/// Instantánea PSI completa del ámbito elegido.
+/// Instantánea PSI del ámbito elegido. Cada recurso es una
+/// fuente independiente (BEG-099): `Ok` si su fichero se leyó
+/// y se interpretó; `Err(motivo cerrado)` si faltaba, no era
+/// legible o no interpretaba, sin descartar a los demás.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PressureSnapshot {
     /// Ámbito cgroup v2 del que se leyó (p. ej. `/user.slice/...`).
     pub scope: String,
-    pub cpu: ResourcePressure,
-    pub memory: ResourcePressure,
-    pub io: ResourcePressure,
+    pub cpu: Result<ResourcePressure, &'static str>,
+    pub memory: Result<ResourcePressure, &'static str>,
+    pub io: Result<ResourcePressure, &'static str>,
+}
+
+impl PressureSnapshot {
+    /// Si al menos una fuente PSI trajo datos en esta lectura.
+    fn any_available(&self) -> bool {
+        self.cpu.is_ok() || self.memory.is_ok() || self.io.is_ok()
+    }
+
+    /// Primer motivo de ausencia en orden cpu→memory→io.
+    /// Solo se invoca cuando ninguna fuente trajo datos.
+    fn first_reason(&self) -> &'static str {
+        match (&self.cpu, &self.memory, &self.io) {
+            (Err(r), _, _) => r,
+            (_, Err(r), _) => r,
+            (_, _, Err(r)) => r,
+            _ => "psi_missing",
+        }
+    }
 }
 
 /// Resultado de intentar leer la presión del grupo.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PressureOutcome {
+    /// Al menos una fuente PSI trajo datos; las ausentes
+    /// quedan declaradas por recurso en la instantánea.
     Available(PressureSnapshot),
     /// Motivo cerrado: `psi_missing` (no existe el fichero PSI),
     /// `psi_unreadable` (sin permiso u otro error de lectura),
@@ -167,11 +202,14 @@ pub struct Observation {
 
 /// Línea base de presión de un segmento continuo: el grupo
 /// leído y si la instancia ya fue sustituida. Cambiar de grupo
-/// o entrar en `replaced` abre un segmento nuevo (BEG-052).
+/// o entrar en `replaced` abre un segmento nuevo (BEG-052), y
+/// la base se invalida antes de leer el PSI del segmento nuevo
+/// aunque esa lectura falle (BEG-099). Cada contador es
+/// `Some` solo si su fuente ya aportó datos en este segmento.
 struct PressureBaseline {
-    scope: String,
+    scope: Option<String>,
     replaced: bool,
-    totals: [u64; 6],
+    totals: [Option<u64>; 6],
 }
 
 /// Vigía de la instancia de un hijo de esta sesión: conserva la
@@ -240,17 +278,30 @@ impl ProcessWatch {
         );
         // Del grupo de la instancia observada, nunca del ocupante
         // nuevo tras una reutilización: si sigue viva se lee su
-        // ámbito actual; si terminó o fue sustituida, el capturado.
-        let pressure_scope = if liveness == InstanceLiveness::Alive {
-            current_scope
+        // ámbito actual; si fue sustituida, solo el capturado
+        // (desconocido explícito si no se capturó, BEG-099);
+        // en el resto manda el capturado y el actual suple su
+        // ausencia. Cada fuente (stat, cgroup, cada PSI) se lee
+        // siempre: que falte una no descarta a las demás.
+        let replaced = liveness == InstanceLiveness::Replaced;
+        let pressure_scope = match liveness {
+            InstanceLiveness::Alive => current_scope
                 .clone()
-                .or_else(|| self.identity.scope.clone())
-        } else {
-            self.identity
+                .or_else(|| self.identity.scope.clone()),
+            InstanceLiveness::Replaced => self.identity.scope.clone(),
+            _ => self
+                .identity
                 .scope
                 .clone()
-                .or_else(|| current_scope.clone())
+                .or_else(|| current_scope.clone()),
         };
+        // BEG-099 AC1: ante un segmento nuevo (otro grupo —o
+        // desconocido— o entrada en `replaced`) la base se
+        // invalida **antes** de leer el PSI, aunque luego
+        // falten datos: así, un grupo intermedio sin lectura
+        // no deja una base vieja contra la que restar al
+        // volver al grupo anterior (AC2).
+        self.invalidate_if_segment_changed(&pressure_scope, replaced);
         let (pressure, deltas) = match pressure_scope {
             None => (
                 PressureOutcome::Unavailable {
@@ -259,20 +310,21 @@ impl ProcessWatch {
                 },
                 None,
             ),
-            Some(scope) => match read_pressure(&self.cgroup_root, &scope) {
-                Ok(snapshot) => {
-                    let deltas =
-                        self.update_deltas(&snapshot, liveness == InstanceLiveness::Replaced);
+            Some(scope) => {
+                let snapshot = read_pressure(&self.cgroup_root, &scope);
+                if snapshot.any_available() {
+                    let deltas = self.update_deltas(&snapshot, replaced);
                     (PressureOutcome::Available(snapshot), Some(deltas))
+                } else {
+                    (
+                        PressureOutcome::Unavailable {
+                            reason: snapshot.first_reason(),
+                            scope: Some(scope),
+                        },
+                        None,
+                    )
                 }
-                Err(reason) => (
-                    PressureOutcome::Unavailable {
-                        reason,
-                        scope: Some(scope),
-                    },
-                    None,
-                ),
-            },
+            }
         };
         Observation {
             identity: self.identity.clone(),
@@ -286,51 +338,76 @@ impl ProcessWatch {
         }
     }
 
-    fn update_deltas(&self, snapshot: &PressureSnapshot, replaced: bool) -> PressureDeltas {
-        let totals = [
-            snapshot.cpu.some.total_us,
-            snapshot.cpu.full.total_us,
-            snapshot.memory.some.total_us,
-            snapshot.memory.full.total_us,
-            snapshot.io.some.total_us,
-            snapshot.io.full.total_us,
-        ];
+    /// Descarta la base si el segmento que se va a leer (grupo
+    /// y marca de sustitución) no es el de la base vigente.
+    /// Se llama antes de leer el PSI (BEG-099 AC1), para que
+    /// la invalidación ocurra aunque la lectura no traiga
+    /// datos de ninguna fuente.
+    fn invalidate_if_segment_changed(&self, scope: &Option<String>, replaced: bool) {
         let mut baseline = self.baseline.lock().unwrap();
-        // Segmento nuevo si no hay base, si cambia el grupo leído
-        // (traslado A→B o B→A), si la instancia fue sustituida
-        // respecto a la base, o si un mismo grupo se recreó y sus
-        // contadores retroceden. En todos los casos esta muestra
-        // fija la base y el incremento es cero: nunca se resta
-        // entre grupos ni entre procesos distintos (BEG-052).
+        let stale = match baseline.as_ref() {
+            Some(b) => b.replaced != replaced || &b.scope != scope,
+            None => false,
+        };
+        if stale {
+            *baseline = None;
+        }
+    }
+
+    fn update_deltas(&self, snapshot: &PressureSnapshot, replaced: bool) -> PressureDeltas {
+        let two = |r: &Result<ResourcePressure, &'static str>| {
+            (
+                r.as_ref().ok().map(|p| p.some.total_us),
+                r.as_ref().ok().map(|p| p.full.total_us),
+            )
+        };
+        let (cpu_s, cpu_f) = two(&snapshot.cpu);
+        let (mem_s, mem_f) = two(&snapshot.memory);
+        let (io_s, io_f) = two(&snapshot.io);
+        let totals: [Option<u64>; 6] = [cpu_s, cpu_f, mem_s, mem_f, io_s, io_f];
+        let mut baseline = self.baseline.lock().unwrap();
+        // Segmento nuevo si no hay base o si esta no es del
+        // grupo/estado leído (la invalidación previa de
+        // `observe` ya lo cubre; esto es la red defensiva).
+        // En cada recurso: sin base previa en este segmento o
+        // con el contador retrocedido (grupo recreado), la
+        // muestra fija la base con incremento cero; un recurso
+        // ausente ahora conserva su base del segmento y su
+        // incremento se declara cero en esta lectura. Nunca
+        // se resta entre grupos ni procesos distintos (BEG-052).
         let restart = match baseline.as_ref() {
             None => true,
             Some(b) => {
-                b.scope != snapshot.scope
-                    || b.replaced != replaced
-                    || totals.iter().zip(b.totals.iter()).any(|(c, b)| c < b)
+                b.scope.as_deref() != Some(snapshot.scope.as_str()) || b.replaced != replaced
             }
         };
-        let base = if restart {
+        if restart {
             *baseline = Some(PressureBaseline {
-                scope: snapshot.scope.clone(),
+                scope: Some(snapshot.scope.clone()),
                 replaced,
                 totals,
             });
-            totals
-        } else {
-            baseline
-                .as_ref()
-                .expect("base vigente tras no reiniciar")
-                .totals
-        };
-        let sub = |i: usize| totals[i].saturating_sub(base[i]);
+        }
+        let mut deltas = [0u64; 6];
+        {
+            let base = baseline
+                .as_mut()
+                .expect("base vigente tras reiniciar si hacía falta");
+            for i in 0..6 {
+                match (totals[i], base.totals[i]) {
+                    (Some(cur), Some(prev)) if cur >= prev => deltas[i] = cur - prev,
+                    (Some(cur), _) => base.totals[i] = Some(cur),
+                    (None, _) => {}
+                }
+            }
+        }
         PressureDeltas {
-            cpu_some_us: sub(0),
-            cpu_full_us: sub(1),
-            memory_some_us: sub(2),
-            memory_full_us: sub(3),
-            io_some_us: sub(4),
-            io_full_us: sub(5),
+            cpu_some_us: deltas[0],
+            cpu_full_us: deltas[1],
+            memory_some_us: deltas[2],
+            memory_full_us: deltas[3],
+            io_some_us: deltas[4],
+            io_full_us: deltas[5],
         }
     }
 }
@@ -373,19 +450,17 @@ fn parse_cgroup_scope(content: &str) -> Option<String> {
     None
 }
 
-/// Lee el PSI completo del ámbito: `cpu`/`memory`/`io`. Devuelve
-/// el motivo cerrado ante el primer problema (en ese orden).
-fn read_pressure(cgroup_root: &Path, scope: &str) -> Result<PressureSnapshot, &'static str> {
+/// Lee el PSI del ámbito por fuentes independientes
+/// (`cpu`/`memory`/`io`): el motivo cerrado de una fuente
+/// ausente no descarta a las demás (BEG-099 AC3).
+fn read_pressure(cgroup_root: &Path, scope: &str) -> PressureSnapshot {
     let dir = cgroup_root.join(scope.trim_start_matches('/'));
-    let cpu = read_psi_file(&dir.join("cpu.pressure"))?;
-    let memory = read_psi_file(&dir.join("memory.pressure"))?;
-    let io = read_psi_file(&dir.join("io.pressure"))?;
-    Ok(PressureSnapshot {
+    PressureSnapshot {
         scope: scope.to_string(),
-        cpu,
-        memory,
-        io,
-    })
+        cpu: read_psi_file(&dir.join("cpu.pressure")),
+        memory: read_psi_file(&dir.join("memory.pressure")),
+        io: read_psi_file(&dir.join("io.pressure")),
+    }
 }
 
 fn read_psi_file(path: &Path) -> Result<ResourcePressure, &'static str> {
@@ -476,14 +551,31 @@ impl Observation {
         match &self.pressure {
             PressureOutcome::Available(s) => {
                 let d = self.deltas.unwrap_or_default();
+                let mut missing: Vec<String> = Vec::new();
+                let cpu =
+                    resource_or_null(&s.cpu, "cpu", d.cpu_some_us, d.cpu_full_us, &mut missing);
+                let memory = resource_or_null(
+                    &s.memory,
+                    "memory",
+                    d.memory_some_us,
+                    d.memory_full_us,
+                    &mut missing,
+                );
+                let io = resource_or_null(&s.io, "io", d.io_some_us, d.io_full_us, &mut missing);
+                let missing_field = if missing.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"missing\":{{{}}}", missing.join(","))
+                };
                 format!(
                     "{{\"available\":true,\"origin\":\"cgroup_v2:{}\",\
                      \"attribution\":\"group_pressure_not_attributed_to_command\",\
-                     \"cpu\":{},\"memory\":{},\"io\":{}}}",
+                     \"cpu\":{},\"memory\":{},\"io\":{}{}}}",
                     escape_json(&s.scope),
-                    resource_json(&s.cpu, d.cpu_some_us, d.cpu_full_us),
-                    resource_json(&s.memory, d.memory_some_us, d.memory_full_us),
-                    resource_json(&s.io, d.io_some_us, d.io_full_us),
+                    cpu,
+                    memory,
+                    io,
+                    missing_field,
                 )
             }
             PressureOutcome::Unavailable { reason, scope } => {
@@ -546,6 +638,25 @@ fn line_json(line: &PsiLine) -> String {
         "{{\"avg10\":{},\"avg60\":{},\"avg300\":{},\"total_us\":{}}}",
         line.avg10, line.avg60, line.avg300, line.total_us
     )
+}
+
+/// JSON de un recurso presente, o `null` anotando su motivo
+/// cerrado en `missing` (BEG-099: la fuente ausente se declara
+/// sin descartar a las demás).
+fn resource_or_null(
+    r: &Result<ResourcePressure, &'static str>,
+    name: &str,
+    delta_some: u64,
+    delta_full: u64,
+    missing: &mut Vec<String>,
+) -> String {
+    match r {
+        Ok(p) => resource_json(p, delta_some, delta_full),
+        Err(reason) => {
+            missing.push(format!("\"{name}\":\"{reason}\""));
+            "null".to_string()
+        }
+    }
 }
 
 fn resource_json(r: &ResourcePressure, delta_some: u64, delta_full: u64) -> String {
@@ -621,6 +732,7 @@ mod tests {
 
     const SCOPE_A: &str = "/user.slice/begira-a.scope";
     const SCOPE_B: &str = "/user.slice/begira-b.scope";
+    const SCOPE_C: &str = "/user.slice/begira-c.scope";
 
     #[test]
     fn alive_same_instance_with_group_pressure() {
@@ -638,8 +750,9 @@ mod tests {
         match &obs.pressure {
             PressureOutcome::Available(s) => {
                 assert_eq!(s.scope, SCOPE_A);
-                assert_eq!(s.cpu.some.total_us, 1_000_000);
-                assert_eq!(s.cpu.some.avg10, 1.5);
+                let cpu = s.cpu.as_ref().expect("cpu presente");
+                assert_eq!(cpu.some.total_us, 1_000_000);
+                assert_eq!(cpu.some.avg10, 1.5);
             }
             other => panic!("presión disponible esperada: {other:?}"),
         }
@@ -716,7 +829,10 @@ mod tests {
         match &obs.pressure {
             PressureOutcome::Available(s) => {
                 assert_eq!(s.scope, SCOPE_A);
-                assert_eq!(s.cpu.some.total_us, 1_000_000);
+                assert_eq!(
+                    s.cpu.as_ref().expect("cpu presente").some.total_us,
+                    1_000_000
+                );
             }
             other => panic!("presión del grupo capturado esperada: {other:?}"),
         }
@@ -815,6 +931,18 @@ mod tests {
             let _ = fs::set_permissions(&cpu_file, fs::Permissions::from_mode(0o644));
         }
         assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        // BEG-099 AC3: la fuente ilegible se declara por
+        // recurso sin descartar a las demás de la lectura.
+        #[cfg(unix)]
+        match &obs.pressure {
+            PressureOutcome::Available(s) => {
+                assert_eq!(s.cpu, Err("psi_unreadable"));
+                assert!(s.memory.is_ok(), "memory conservada: {s:?}");
+                assert!(s.io.is_ok(), "io conservada: {s:?}");
+            }
+            other => panic!("disponible parcial esperado: {other:?}"),
+        }
+        #[cfg(not(unix))]
         match &obs.pressure {
             PressureOutcome::Unavailable { reason, .. } => {
                 assert_eq!(*reason, "psi_unreadable");
@@ -860,7 +988,10 @@ mod tests {
         match &obs.pressure {
             PressureOutcome::Available(s) => {
                 assert_eq!(s.scope, SCOPE_B);
-                assert_eq!(s.cpu.some.total_us, 7_000_000);
+                assert_eq!(
+                    s.cpu.as_ref().expect("cpu presente").some.total_us,
+                    7_000_000
+                );
             }
             other => panic!("presión del grupo actual esperada: {other:?}"),
         }
@@ -1040,6 +1171,201 @@ mod tests {
         assert_eq!(parsed.some.avg10, 0.03);
         assert_eq!(parsed.full.total_us, 0);
         assert_eq!(parse_pressure("some avg10=x total=1\n"), None);
+    }
+
+    #[test]
+    fn grupo_intermedio_sin_lectura_reinicia_base_al_volver() {
+        // BEG-099 AC2: A=100, la instancia viva pasa a C sin
+        // lectura PSI posible allí, y vuelve a A con 500. La
+        // base debe ser nueva: ningún incremento de 400
+        // atribuible al segmento anterior. Contraste: dentro
+        // del segmento nuevo el delta sí se conserva (600−500).
+        let (proc_root, cg_root) = fake_roots("grupo-intermedio");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (100, 100, 100));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let obs = watch.observe();
+        assert_eq!(obs.deltas, Some(PressureDeltas::default()));
+        // A sigue acumulando presión ajena mientras el grupo
+        // observado es C, donde no hay PSI legible.
+        write_pressure(&cg_root, SCOPE_A, (500, 500, 500));
+        write_scope(&proc_root, 4242, SCOPE_C);
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        assert!(obs.scope_changed);
+        match &obs.pressure {
+            PressureOutcome::Unavailable { reason, scope } => {
+                assert_eq!(*reason, "psi_missing");
+                assert_eq!(scope.as_deref(), Some(SCOPE_C));
+            }
+            other => panic!("psi_missing de C esperado: {other:?}"),
+        }
+        assert_eq!(obs.deltas, None);
+        // Regreso a A: base nueva, incremento cero.
+        write_scope(&proc_root, 4242, SCOPE_A);
+        let obs = watch.observe();
+        match &obs.pressure {
+            PressureOutcome::Available(s) => assert_eq!(s.scope, SCOPE_A),
+            other => panic!("presión de A esperada: {other:?}"),
+        }
+        assert_eq!(
+            obs.deltas,
+            Some(PressureDeltas::default()),
+            "el grupo intermedio sin lectura invalida la base de A"
+        );
+        // Contraste: sin cambio de grupo intermedio, el delta
+        // dentro del segmento nuevo se calcula con normalidad.
+        write_pressure(&cg_root, SCOPE_A, (600, 500, 500));
+        let obs = watch.observe();
+        assert_eq!(
+            obs.deltas.expect("delta en el segmento nuevo").cpu_some_us,
+            100
+        );
+    }
+
+    #[test]
+    fn sustituido_sin_grupo_capturado_declara_desconocido() {
+        // BEG-099 AC3: tras la sustitución se preserva el grupo
+        // original o se indica desconocido; jamás se lee la
+        // presión del grupo del ocupante nuevo.
+        let (proc_root, cg_root) = fake_roots("sustituido-sin-grupo");
+        write_stat(&proc_root, 4242, 777);
+        // Sin fichero cgroup al capturar: grupo desconocido.
+        write_pressure(&cg_root, SCOPE_B, (9_000_000, 9_000_000, 9_000_000));
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        assert_eq!(watch.identity().scope, None);
+        write_stat(&proc_root, 4242, 888);
+        write_scope(&proc_root, 4242, SCOPE_B);
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Replaced);
+        assert!(obs.pid_reused);
+        match &obs.pressure {
+            PressureOutcome::Unavailable { reason, scope } => {
+                assert_eq!(*reason, "scope_unavailable");
+                assert_eq!(*scope, None);
+            }
+            other => panic!("desconocido explícito esperado: {other:?}"),
+        }
+        assert_eq!(obs.deltas, None);
+        let json = obs.to_json(SessionState::Finished(Outcome::Success));
+        assert!(json.contains("\"origin\":null"), "{json}");
+        assert!(!json.contains("9000000"), "{json}");
+    }
+
+    #[test]
+    fn fuente_ausente_no_descarta_las_demas() {
+        // BEG-099 AC3: sin `memory.pressure`, cpu e io de la
+        // misma lectura se conservan (con su delta) y memory
+        // se declara ausente; identidad y grupo tampoco se
+        // descartan. Al volver memory en el mismo segmento,
+        // fija su base nueva sin restar la ausencia.
+        let (proc_root, cg_root) = fake_roots("fuente-ausente");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_pressure(&cg_root, SCOPE_A, (1_000, 2_000, 3_000));
+        let mem_file = cg_root
+            .join(SCOPE_A.trim_start_matches('/'))
+            .join("memory.pressure");
+        fs::remove_file(&mem_file).unwrap();
+        let watch = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let obs = watch.observe();
+        assert_eq!(obs.liveness, InstanceLiveness::Alive);
+        match &obs.pressure {
+            PressureOutcome::Available(s) => {
+                assert_eq!(s.cpu.as_ref().expect("cpu conservada").some.total_us, 1_000);
+                assert_eq!(s.memory, Err("psi_missing"));
+                assert_eq!(s.io.as_ref().expect("io conservada").some.total_us, 3_000);
+            }
+            other => panic!("disponible parcial esperado: {other:?}"),
+        }
+        assert_eq!(obs.deltas, Some(PressureDeltas::default()));
+        let json = obs.to_json(SessionState::Running);
+        assert!(json.contains("\"available\":true"), "{json}");
+        assert!(json.contains("\"memory\":null"), "{json}");
+        assert!(
+            json.contains("\"missing\":{\"memory\":\"psi_missing\"}"),
+            "{json}"
+        );
+        assert!(json.contains("\"total_us\":1000"), "{json}");
+        // Vuelve memory ya crecida en el mismo segmento:
+        // cpu/io suman desde su base; memory estrena base.
+        write_pressure(&cg_root, SCOPE_A, (1_500, 2_600, 3_300));
+        let obs = watch.observe();
+        let d = obs.deltas.expect("deltas tras volver memory");
+        assert_eq!(d.cpu_some_us, 500);
+        assert_eq!(d.memory_some_us, 0);
+        assert_eq!(d.io_some_us, 300);
+    }
+
+    #[test]
+    fn dos_procesos_registran_fuentes_por_lectura() {
+        // DoD BEG-099: dos procesos en grupos separados,
+        // registrando las fuentes disponibles en cada lectura
+        // (stat→veredicto, ámbito actual, cpu/memory/io). La
+        // ausencia de una fuente en un proceso no descarta las
+        // demás fuentes de su lectura ni contamina al otro.
+        fn fuentes(obs: &Observation) -> (InstanceLiveness, bool, [bool; 3]) {
+            let psi = match &obs.pressure {
+                PressureOutcome::Available(s) => [s.cpu.is_ok(), s.memory.is_ok(), s.io.is_ok()],
+                PressureOutcome::Unavailable { .. } => [false, false, false],
+            };
+            (obs.liveness, obs.current_scope.is_some(), psi)
+        }
+        let (proc_root, cg_root) = fake_roots("dos-procesos-fuentes");
+        write_stat(&proc_root, 4242, 777);
+        write_scope(&proc_root, 4242, SCOPE_A);
+        write_stat(&proc_root, 5151, 888);
+        write_scope(&proc_root, 5151, SCOPE_B);
+        write_pressure(&cg_root, SCOPE_A, (1_000_000, 2_000_000, 3_000_000));
+        write_pressure(&cg_root, SCOPE_B, (7_000_000, 8_000_000, 9_000_000));
+        let watch_a = ProcessWatch::with_roots(&proc_root, &cg_root, 4242);
+        let watch_b = ProcessWatch::with_roots(&proc_root, &cg_root, 5151);
+        let mut lecturas_a = Vec::new();
+        let mut lecturas_b = Vec::new();
+        let obs = watch_a.observe();
+        lecturas_a.push(fuentes(&obs));
+        assert_eq!(obs.deltas, Some(PressureDeltas::default()));
+        let obs = watch_b.observe();
+        lecturas_b.push(fuentes(&obs));
+        assert_eq!(obs.deltas, Some(PressureDeltas::default()));
+        // Segunda lectura: A pierde su entrada en /proc (el
+        // grupo capturado y su PSI siguen leyéndose) y a B le
+        // falta `memory.pressure`; ambos grupos evolucionan.
+        write_pressure(&cg_root, SCOPE_A, (1_010_000, 2_000_000, 3_500_000));
+        write_pressure(&cg_root, SCOPE_B, (7_005_000, 8_000_000, 9_500_000));
+        fs::remove_file(
+            cg_root
+                .join(SCOPE_B.trim_start_matches('/'))
+                .join("memory.pressure"),
+        )
+        .unwrap();
+        fs::remove_dir_all(proc_root.join("4242")).unwrap();
+        let obs = watch_a.observe();
+        lecturas_a.push(fuentes(&obs));
+        let d = obs.deltas.expect("deltas de A sin stat");
+        assert_eq!(d.cpu_some_us, 10_000);
+        assert_eq!(d.io_some_us, 500_000);
+        let obs = watch_b.observe();
+        lecturas_b.push(fuentes(&obs));
+        let d = obs.deltas.expect("deltas de B sin memory");
+        assert_eq!(d.cpu_some_us, 5_000);
+        assert_eq!(d.memory_some_us, 0);
+        assert_eq!(d.io_some_us, 500_000);
+        assert_eq!(
+            lecturas_a,
+            [
+                (InstanceLiveness::Alive, true, [true, true, true]),
+                (InstanceLiveness::Finished, false, [true, true, true]),
+            ]
+        );
+        assert_eq!(
+            lecturas_b,
+            [
+                (InstanceLiveness::Alive, true, [true, true, true]),
+                (InstanceLiveness::Alive, true, [true, false, true]),
+            ]
+        );
     }
 
     #[test]
