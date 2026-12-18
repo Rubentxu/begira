@@ -110,6 +110,65 @@ divergente lleva su `nivel`. La verificación muta temporalmente
 `DIVERGENCIA` semántica en seq 3 con el artefacto intacto; la
 regla se restaura siempre (trap + sha256) y se reverifica en PASS.
 
+## Reducción a regresión mínima (BEG-136)
+
+`reducir_sesion.py` convierte un fixture de sesión en una
+regresión mínima conservando el veredicto reproducido:
+
+```bash
+python3 lab/105-sesion-fixture/reducir_sesion.py \
+  --salida /tmp/reducida.json --informe /tmp/informe.json
+# veredicto=REDUCIDO eventos_antes=4 eventos_despues=2
+# objetivo=regresion-beg058 intentos=7 descartes=4 minimo_1=true
+```
+
+- **Minimización voraz y determinista**: elimina eventos de uno
+  en uno en el orden original y repite pasadas hasta que una
+  completa no acepta ninguna eliminación (mínimo-1 alcanzado,
+  declarado; no es mínimo global). El núcleo puro vive también en
+  Rust (`findings::minimize_sequence`, con predicado a cargo de
+  quien llama); este adaptador es su espejo para el formato de
+  fixture y comparte contabilidad: `intentos == 1 + aceptadas +
+  descartes`, con la verificación inicial contada.
+- **Cada candidato, con el replay semántico de producción**:
+  importa `reproducir_sesion.py` y usa sus `validar_fixture`,
+  `reproducir_evento` y `semantico_evento` (BEG-114) tal cual, sin
+  copiar `validar_vinculo()` ni `gesto_observado()`. El objetivo
+  (por defecto, la primera `regresion-resultado`) debe alcanzar
+  `replay_semantico` coincidente con su veredicto registrado:
+  minimizar solo por validación de artefacto se rechaza (salida
+  2), p. ej. con `--objetivo puerta-pura-capturada`. Si el
+  original ya no reproduce (regla mutada), `OBJETIVO_NO_REPRODUCE`
+  (salida 3) y no se emite fixture alguno.
+- **Datos no aprobados, fuera antes de evaluar**: reutiliza el
+  catálogo cerrado de fragmentos (BEG-119) y el
+  `authorized_fragments` ya exportado en el hallazgo (BEG-108;
+  espejo Rust: `findings::fragmentos_no_aprobados`). Un evento
+  `hallazgo-exportado` con contenido en un fragmento no
+  autorizado se descarta antes de la primera evaluación —como
+  BEG-123 comprueba `Fragment::Marcas` antes que la
+  existencia— y jamás entra en candidato ni en el reducido; el
+  informe lista id y fragmentos. Sin canal de aprobación nuevo.
+- **Coste acotado y contado**: `--presupuesto-intentos`
+  (defecto 512, techo 10 000) acota las evaluaciones; agotado el
+  presupuesto se devuelve lo reducido hasta ahí con
+  `presupuesto_agotado=true` y `minimo_1_alcanzado=false`.
+  El informe (`begira.sesion-reduccion/1`) declara intentos,
+  aceptadas, descartes, descartados no aprobados, eliminados,
+  bytes antes/después y duración.
+- **Fixture resultante**: formato BEG-105 intacto —mismo
+  origen/versión/canal/payload/huella por evento conservado—
+  con `seq` renumeradas y `fixture_id` sufijado
+  `-reducida-beg136`; se verifica con el propio
+  `reproducir_sesion.py`. Ejemplo medido sobre el fixture real:
+  4 → 2 eventos (`hallazgo-exportado-beg058`,
+  `regresion-beg058`), 7 intentos, 2 eliminaciones aceptadas,
+  4 descartes, bytes 25 023 → 17 801 (ver
+  `BEG-136-VERIFICACION.md`); el reducido reproduce PASS con
+  2/2 en `replay_semantico` y mutar `validar_vinculo()` lo hace
+  divergir en semántico con el artefacto intacto (pasos 8-11 de
+  `verificar_beg105.sh`).
+
 ## Límites declarados
 
 - No hay exportación de sesión completa en el producto: el fixture
