@@ -66,14 +66,31 @@
 //! aprendido: el baseline es una regla determinista
 //! declarada (EWMA + CUSUM), y su error se mide como el de
 //! cualquier otro proveedor.
+//!
+//! BEG-135: el doble JEPA de este modulo
+//! ([`JepaDoublePredictor`], `predict.jepa-double@v1`) ocupa
+//! el mismo contrato para ejercitar la comparativa con el
+//! baseline bajo el mismo arnes de error. Es un **doble
+//! etiquetado**: ninguna salida lo presenta como JEPA real,
+//! y el modelo real queda `NOT_RUN` por componente (sin
+//! runtime ni modelo se descarga o se requiere ninguno).
+//! JEPA es capacidad predictiva complementaria y opcional:
+//! el nucleo funciona sin el stub, y un modelo real solo
+//! sustituiria o acompanaria al baseline si cumpliera el
+//! criterio de adopcion falsable de este modulo
+//! ([`evaluate_adoption`]). Jev/System One sigue siendo la
+//! referencia de decision; un predictor solo predice
+//! estados, nunca decide ni concede permiso.
 
 #![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
 
 use crate::evidence::json_string;
 use crate::ontology::{basis_registration, BasisKind, BasisRef, Classified, ObservationLevel};
 use crate::pressure::PressureSnapshot;
+use crate::wayland::{DeltaReport, FrameSample, Seal, WaylandWatch};
 
 /// Series retenidas a la vez en el motor.
 pub const MAX_SERIES: usize = 64;
@@ -486,6 +503,157 @@ impl Predictor for EwmaCusumPredictor {
             samples_used: history.len(),
             ewma_level: level,
             cusum_max,
+        })
+    }
+}
+
+/// Doble etiquetado de modelo del mundo (BEG-135): ocupa
+/// el mismo contrato [`Predictor`] que el baseline con un
+/// pronostico de tendencia amortiguada —extrapola la media
+/// de los deltas recientes desde el ultimo valor— y una
+/// incertidumbre mas ancha que la del baseline
+/// (`sigma_factor` sobre la volatilidad de deltas), porque
+/// aun no ha demostrado nada. Es un doble de arnes, no un
+/// JEPA: su identidad `jepa-double` y su base registrada
+/// lo declaran siempre, y ninguna salida lo presenta como
+/// modelo real. Sin el, `begira predict` sigue igual: el
+/// nucleo no lo necesita.
+///
+/// Guardia de salto: si el ultimo delta supera `jump_k`
+/// veces la volatilidad de los deltas previos, hay un
+/// cambio de regimen recien observado y el doble se
+/// abstiene declarado (`DriftDetected`) en vez de
+/// extrapolar el salto. Es una senal de anomalia, no una
+/// afirmacion: la abstencion se cuenta como la del
+/// baseline. El campo `cusum_max` del borrador lleva aqui
+/// la razon de salto declarada, y `ewma_level` el nivel
+/// EWMA de referencia, para que el sobre no cambie.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JepaDoublePredictor {
+    /// Deltas recientes que alimentan la tendencia.
+    pub window_deltas: usize,
+    /// Amortiguacion de la extrapolacion, en (0, 1].
+    pub damping: f64,
+    /// Historia minima para pronosticar.
+    pub min_samples: usize,
+    /// Veces la volatilidad previa que el ultimo delta
+    /// debe superar para declarar salto y abstenerse.
+    pub jump_k: f64,
+    /// Factor sobre la volatilidad de deltas aplicado a
+    /// la incertidumbre por paso.
+    pub sigma_factor: f64,
+}
+
+impl Default for JepaDoublePredictor {
+    fn default() -> Self {
+        JepaDoublePredictor {
+            window_deltas: 8,
+            damping: 0.85,
+            min_samples: 8,
+            jump_k: 6.0,
+            sigma_factor: 1.5,
+        }
+    }
+}
+
+impl JepaDoublePredictor {
+    pub fn new(
+        window_deltas: usize,
+        damping: f64,
+        min_samples: usize,
+        jump_k: f64,
+        sigma_factor: f64,
+    ) -> Option<Self> {
+        if window_deltas < 2
+            || !damping.is_finite()
+            || !(0.0..=1.0).contains(&damping)
+            || damping == 0.0
+            || min_samples < 2
+            || !jump_k.is_finite()
+            || jump_k <= 0.0
+            || !sigma_factor.is_finite()
+            || sigma_factor <= 0.0
+        {
+            return None;
+        }
+        Some(JepaDoublePredictor {
+            window_deltas,
+            damping,
+            min_samples,
+            jump_k,
+            sigma_factor,
+        })
+    }
+}
+
+fn delta_stats(deltas: &[f64]) -> (f64, f64) {
+    if deltas.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mean = deltas.iter().sum::<f64>() / deltas.len() as f64;
+    let var = deltas.iter().map(|d| (d - mean) * (d - mean)).sum::<f64>() / deltas.len() as f64;
+    (mean, var.sqrt())
+}
+
+impl Predictor for JepaDoublePredictor {
+    fn predictor_id(&self) -> &str {
+        "jepa-double"
+    }
+
+    fn predictor_version(&self) -> u32 {
+        1
+    }
+
+    fn forecast(&self, request: &PredictionRequest, history: &[f64]) -> ForecastDraft {
+        if request.horizon_steps > MAX_HORIZON_STEPS {
+            return ForecastDraft::Abstained {
+                reason: PredictAbstainReason::HorizonTooFar,
+            };
+        }
+        if history.len() < self.min_samples {
+            return ForecastDraft::Abstained {
+                reason: PredictAbstainReason::InsufficientHistory,
+            };
+        }
+        let deltas: Vec<f64> = history.windows(2).map(|w| w[1] - w[0]).collect();
+        let last_delta = *deltas.last().unwrap_or(&0.0);
+        let (prev_mean, prev_sigma) = delta_stats(&deltas[..deltas.len().saturating_sub(1)]);
+        let _ = prev_mean;
+        let last = *history.last().unwrap_or(&0.0);
+        let sigma_ref = if prev_sigma > 0.0 {
+            prev_sigma
+        } else {
+            (last.abs() * 0.1).max(1.0)
+        };
+        let jump_ratio = last_delta.abs() / sigma_ref;
+        if jump_ratio > self.jump_k {
+            return ForecastDraft::Abstained {
+                reason: PredictAbstainReason::DriftDetected,
+            };
+        }
+        let recent = &deltas[deltas.len().saturating_sub(self.window_deltas)..];
+        let (mean_delta, sigma_recent) = delta_stats(recent);
+        let sigma = if sigma_recent > 0.0 {
+            sigma_recent
+        } else {
+            sigma_ref
+        };
+        let mut ewma_level = history[0];
+        for &x in &history[1..] {
+            ewma_level = 0.2 * x + 0.8 * ewma_level;
+        }
+        let value = last + self.damping * mean_delta * request.horizon_steps as f64;
+        let sigma_h = self.sigma_factor * sigma * (request.horizon_steps as f64).sqrt();
+        let half = 1.959964 * sigma_h;
+        ForecastDraft::Predicted(PredictionDraft {
+            value,
+            lower: value - half,
+            upper: value + half,
+            sigma: sigma_h,
+            computed_revision: request.data_revision,
+            samples_used: history.len(),
+            ewma_level,
+            cusum_max: jump_ratio,
         })
     }
 }
@@ -1109,6 +1277,542 @@ pub fn render_probe_json(report: &ProbeReport) -> String {
     )
 }
 
+/// Pares minimos archivados que un candidato debe reunir
+/// antes de que su error sea afirmable para adopcion.
+pub const ADOPTION_MIN_PAIRS: u64 = 200;
+/// Razon maxima MAE candidato/baseline: al menos un 20 %
+/// de mejora sobre el baseline, no un empate.
+pub const ADOPTION_MAX_MAE_RATIO: f64 = 0.80;
+/// Cobertura nominal declarada de los intervalos (~95 %).
+pub const ADOPTION_COVERAGE_PERMILLE: u32 = 950;
+/// Tolerancia de cobertura en permille: banda [900, 1000].
+pub const ADOPTION_COVERAGE_TOLERANCE_PERMILLE: u32 = 50;
+/// Latencia p95 maxima del pronostico en nanosegundos
+/// (50 ms): un modelo que no responde a tiempo no sirve
+/// ni como complemento en este proceso local.
+pub const ADOPTION_MAX_P95_NS: u64 = 50_000_000;
+/// VRAM maxima declarada para un modelo real (4 GiB):
+/// el proceso local convive con el resto de Begira.
+pub const ADOPTION_MAX_VRAM_BYTES: u64 = 4 << 30;
+/// Tasa maxima de abstenciones en regimen estacionario
+/// (5 %): abstenerse de todo no es predecir mejor.
+pub const ADOPTION_MAX_FALSE_ABSTAIN_PERMILLE: u32 = 50;
+
+/// Criterio de adopcion falsable (BEG-135): lo que un
+/// modelo del mundo real tendria que demostrar, con
+/// numeros archivados por el mismo arnes de BEG-134, para
+/// sustituir o acompanar al baseline EWMA/CUSUM. Cada
+/// chequeo es independiente y su fallo se nombra; `NOT_RUN`
+/// (sin VRAM medida) nunca cuenta como aprobado.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdoptionCriterion {
+    pub min_scored_pairs: u64,
+    pub max_mae_ratio: f64,
+    pub coverage_permille: u32,
+    pub coverage_tolerance_permille: u32,
+    pub max_p95_ns: u64,
+    pub max_vram_bytes: u64,
+    pub max_false_abstain_permille: u32,
+}
+
+impl Default for AdoptionCriterion {
+    fn default() -> Self {
+        AdoptionCriterion {
+            min_scored_pairs: ADOPTION_MIN_PAIRS,
+            max_mae_ratio: ADOPTION_MAX_MAE_RATIO,
+            coverage_permille: ADOPTION_COVERAGE_PERMILLE,
+            coverage_tolerance_permille: ADOPTION_COVERAGE_TOLERANCE_PERMILLE,
+            max_p95_ns: ADOPTION_MAX_P95_NS,
+            max_vram_bytes: ADOPTION_MAX_VRAM_BYTES,
+            max_false_abstain_permille: ADOPTION_MAX_FALSE_ABSTAIN_PERMILLE,
+        }
+    }
+}
+
+/// Veredicto de adopcion: adoptable solo si ningun chequeo
+/// falla; si falla alguno, la lista los nombra.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptionEvaluation {
+    pub adoptable: bool,
+    pub failed_checks: Vec<&'static str>,
+}
+
+/// Evalua un candidato contra el baseline con metricas ya
+/// archivadas (mismo arnes para ambos). `candidate_vram_bytes`
+/// es `None` cuando no hay modelo real medido: eso es
+/// `NOT_RUN` y falla cerrado como `vram_not_run`.
+pub fn evaluate_adoption(
+    baseline: &ScoreMetrics,
+    candidate: &ScoreMetrics,
+    candidate_p95_ns: u64,
+    candidate_vram_bytes: Option<u64>,
+    candidate_false_abstain_permille: u32,
+    criterion: &AdoptionCriterion,
+) -> AdoptionEvaluation {
+    let mut failed: Vec<&'static str> = Vec::new();
+    if baseline.n == 0 {
+        failed.push("baseline_sin_pares");
+    }
+    if candidate.n < criterion.min_scored_pairs {
+        failed.push("pares_insuficientes");
+    }
+    if baseline.n > 0 && candidate.mae > baseline.mae * criterion.max_mae_ratio {
+        failed.push("mae_sin_mejora_suficiente");
+    }
+    let lo = criterion
+        .coverage_permille
+        .saturating_sub(criterion.coverage_tolerance_permille);
+    let hi = criterion
+        .coverage_permille
+        .saturating_add(criterion.coverage_tolerance_permille)
+        .min(1000);
+    if candidate.coverage_permille < lo || candidate.coverage_permille > hi {
+        failed.push("cobertura_fuera_de_banda");
+    }
+    if candidate_p95_ns > criterion.max_p95_ns {
+        failed.push("p95_excesivo");
+    }
+    match candidate_vram_bytes {
+        None => failed.push("vram_not_run"),
+        Some(vram) if vram > criterion.max_vram_bytes => failed.push("vram_excesiva"),
+        Some(_) => {}
+    }
+    if candidate_false_abstain_permille > criterion.max_false_abstain_permille {
+        failed.push("falsos_positivos_excesivos");
+    }
+    AdoptionEvaluation {
+        adoptable: failed.is_empty(),
+        failed_checks: failed,
+    }
+}
+
+/// Sesion del corpus comparativo: fixture declarado y
+/// autorizado, separado por sesion (ninguna metrica mezcla
+/// sesiones; cada sesion corre en su propio motor). El
+/// corpus no es captura de campo: son series deterministas
+/// del arnes, como las de la sonda de BEG-134.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionFixture {
+    pub name: &'static str,
+    pub values: Vec<f64>,
+}
+
+/// Pasos iniciales que se observan antes de empezar a
+/// pronosticar en rodaje (uno por paso, horizonte 1).
+pub const COMPARISON_HISTORY_STEPS: usize = 24;
+
+/// Corpus separado por sesion: estacionaria (sin tendencia),
+/// tendencia lineal con ruido patron, y deriva (salto +80
+/// en el paso 30, ya en el tramo pronosticado).
+pub fn comparison_corpus() -> Vec<SessionFixture> {
+    let n = 36u64;
+    let estacionaria: Vec<f64> = (0..n).map(|i| probe_value(i, 100.0, None)).collect();
+    let tendencia: Vec<f64> = (0..n)
+        .map(|i| 100.0 + 1.5 * i as f64 + (probe_value(i, 0.0, None)))
+        .collect();
+    let deriva: Vec<f64> = (0..n).map(|i| probe_value(i, 100.0, Some(30))).collect();
+    vec![
+        SessionFixture {
+            name: "estacionaria",
+            values: estacionaria,
+        },
+        SessionFixture {
+            name: "tendencia",
+            values: tendencia,
+        },
+        SessionFixture {
+            name: "deriva",
+            values: deriva,
+        },
+    ]
+}
+
+/// Resultado de un proveedor sobre una sesion: metricas del
+/// arnes (solo pares archivados) y conteos de abstencion
+/// del rodaje. Los pares quedan para el agregado conjunto.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderSessionResult {
+    pub provider_id: String,
+    pub session: String,
+    pub metrics: ScoreMetrics,
+    pub scored: Vec<ScoredPrediction>,
+    pub forecasts_requested: u64,
+    pub issued: u64,
+    pub abstained: u64,
+}
+
+/// Corre una sesion en un motor fresco: observa la historia
+/// inicial y luego pronostica un paso por delante y observa
+/// el valor real, puntuando cada par con el arnes de
+/// BEG-134. Mismo procedimiento para baseline y doble.
+pub fn run_session<P: Predictor + ?Sized>(
+    provider: &P,
+    fixture: &SessionFixture,
+) -> ProviderSessionResult {
+    let series_id = format!("{}:origin_wait_ms", fixture.name);
+    let mut engine = PredictorEngine::new();
+    let mut head_revision = 1u64;
+    for (step, value) in fixture
+        .values
+        .iter()
+        .take(COMPARISON_HISTORY_STEPS)
+        .enumerate()
+    {
+        let _ = engine.observe(
+            &series_id,
+            SeriesKind::OriginWaitMs,
+            fixture.name,
+            step as u64,
+            *value,
+            head_revision,
+        );
+    }
+    for target in COMPARISON_HISTORY_STEPS..fixture.values.len() {
+        let request = PredictionRequest {
+            series_id: series_id.clone(),
+            kind: SeriesKind::OriginWaitMs,
+            entity_id: fixture.name.to_string(),
+            data_revision: head_revision,
+            horizon_steps: 1,
+            issued_at_ms: 1_000 + target as u64,
+        };
+        let _ = engine.forecast(provider, &request, request.issued_at_ms);
+        let _ = engine.observe(
+            &series_id,
+            SeriesKind::OriginWaitMs,
+            fixture.name,
+            target as u64,
+            fixture.values[target],
+            head_revision + 1,
+        );
+        head_revision += 1;
+    }
+    let counters = engine.counters();
+    ProviderSessionResult {
+        provider_id: provider.predictor_id().to_string(),
+        session: fixture.name.to_string(),
+        metrics: engine.metrics(Some(&series_id)),
+        scored: engine.scored(),
+        forecasts_requested: counters.forecasts_requested,
+        issued: counters.forecasts_issued,
+        abstained: counters.abstained_insufficient
+            + counters.abstained_drift
+            + counters.abstained_horizon,
+    }
+}
+
+/// Agrega metricas de varias sesiones desde los pares
+/// archivados (exacto, sin mezclar motores ni inventar).
+pub fn pool_metrics(sessions: &[ProviderSessionResult]) -> ScoreMetrics {
+    let mut n = 0u64;
+    let mut sum_abs = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut sum_err = 0.0f64;
+    let mut inside = 0u64;
+    for session in sessions {
+        for scored in &session.scored {
+            n += 1;
+            sum_abs += scored.abs_error;
+            sum_sq += scored.error * scored.error;
+            sum_err += scored.error;
+            if scored.inside_interval {
+                inside += 1;
+            }
+        }
+    }
+    if n == 0 {
+        return ScoreMetrics::default();
+    }
+    ScoreMetrics {
+        n,
+        mae: sum_abs / n as f64,
+        rmse: (sum_sq / n as f64).sqrt(),
+        bias: sum_err / n as f64,
+        coverage_permille: ((inside * 1000) / n) as u32,
+    }
+}
+
+/// Latencia medida del calculo de pronostico de un
+/// proveedor (llamadas directas, sin motor): media, p95 y
+/// maximo en nanosegundos. Es coste en este proceso, no
+/// una afirmacion de campo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatencyReport {
+    pub iterations: u64,
+    pub mean_ns: u64,
+    pub p95_ns: u64,
+    pub max_ns: u64,
+}
+
+/// Mide la latencia de `provider.forecast` sobre una
+/// historia fija repitiendo `iterations` veces.
+pub fn measure_forecast_latency<P: Predictor + ?Sized>(
+    provider: &P,
+    request: &PredictionRequest,
+    history: &[f64],
+    iterations: usize,
+) -> LatencyReport {
+    if iterations == 0 {
+        return LatencyReport::default();
+    }
+    let mut durations: Vec<u64> = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let start = Instant::now();
+        let _ = provider.forecast(request, history);
+        durations.push(start.elapsed().as_nanos() as u64);
+    }
+    durations.sort_unstable();
+    let n = durations.len();
+    let p95_index = (((n as f64 * 0.95).ceil() as usize).saturating_sub(1)).min(n - 1);
+    LatencyReport {
+        iterations: n as u64,
+        mean_ns: durations.iter().sum::<u64>() / n as u64,
+        p95_ns: durations[p95_index],
+        max_ns: *durations.last().unwrap_or(&0),
+    }
+}
+
+/// Delta vigente solo con consentimiento (BEG-130):
+/// sin grant vigente no hay frame y el llamante recibe la
+/// ausencia declarada (`None`), nunca un delta inventado.
+/// Tras revocar, el aro se limpia y tambien es `None`.
+pub fn wayland_delta_or_absent<'a>(watch: &'a WaylandWatch) -> Option<&'a DeltaReport> {
+    if watch.coverage_absent_reason().is_some() {
+        return None;
+    }
+    watch.last_delta()
+}
+
+/// Alimenta el motor con el delta consentido como muestra
+/// de bytes (`bytes_delta_est`) de la serie
+/// `<entity>:wayland_bytes_delta`. Es una entrada de
+/// estado posible para cualquier predictor del mismo
+/// contrato; sin consentimiento el llamante ni siquiera
+/// tiene un delta que pasar aqui (ver
+/// [`wayland_delta_or_absent`]).
+pub fn observe_wayland_delta(
+    engine: &mut PredictorEngine,
+    entity_id: &str,
+    step: u64,
+    revision: u64,
+    delta: &DeltaReport,
+) -> Result<(), &'static str> {
+    engine.observe(
+        &format!("{entity_id}:wayland_bytes_delta"),
+        SeriesKind::BufferedBytes,
+        entity_id,
+        step,
+        delta.bytes_delta_est as f64,
+        revision,
+    )?;
+    Ok(())
+}
+
+/// Declaracion del gate Wayland en la sonda: sin
+/// consentimiento el frame se rechaza y se cuenta, y no
+/// entra muestra alguna; con grant, el delta alimenta.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaylandGateReport {
+    pub no_consent_declared: bool,
+    pub rejected_no_consent: u64,
+    pub samples_fed_with_consent: u64,
+    pub absent_reason: Option<String>,
+}
+
+fn probe_wayland_gate() -> WaylandGateReport {
+    let seal = Seal::new("sess-1", "win-1");
+    let frame = FrameSample {
+        seal: seal.clone(),
+        seq: 1,
+        width_px: 128,
+        height_px: 128,
+        tile_hashes: vec![1, 2, 3, 4],
+        mono_ns: 0,
+    };
+    let mut watch = WaylandWatch::new();
+    let _ = watch.ingest(&frame);
+    let no_consent_declared =
+        watch.coverage_absent_reason().is_some() && wayland_delta_or_absent(&watch).is_none();
+    let rejected = watch.frames_rejected_no_consent;
+    let absent_reason = watch.coverage_absent_reason();
+    let mut engine = PredictorEngine::new();
+    let mut fed = 0u64;
+    if watch.grant(seal) {
+        if watch.ingest(&frame).is_ok() {
+            if let Some(delta) = wayland_delta_or_absent(&watch) {
+                if observe_wayland_delta(&mut engine, "wayland", 0, 1, delta).is_ok() {
+                    fed += 1;
+                }
+            }
+        }
+    }
+    WaylandGateReport {
+        no_consent_declared,
+        rejected_no_consent: rejected,
+        samples_fed_with_consent: fed,
+        absent_reason,
+    }
+}
+
+/// Informe completo de la comparativa BEG-135: baseline y
+/// doble sobre el mismo corpus por sesiones, latencias
+/// medidas, evaluacion de adopcion del doble (con el
+/// modelo real en `NOT_RUN`: sin VRAM que medir) y el gate
+/// Wayland. Nada aqui es un modelo real.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JepaComparisonReport {
+    pub baseline_sessions: Vec<ProviderSessionResult>,
+    pub stub_sessions: Vec<ProviderSessionResult>,
+    pub baseline_pooled: ScoreMetrics,
+    pub stub_pooled: ScoreMetrics,
+    pub baseline_latency: LatencyReport,
+    pub stub_latency: LatencyReport,
+    pub stub_false_abstain_permille: u32,
+    pub adoption: AdoptionEvaluation,
+    pub criterion: AdoptionCriterion,
+    pub wayland: WaylandGateReport,
+}
+
+fn false_abstain_permille(sessions: &[ProviderSessionResult], session: &str) -> u32 {
+    sessions
+        .iter()
+        .find(|s| s.session == session)
+        .map(|s| {
+            if s.forecasts_requested == 0 {
+                0
+            } else {
+                ((s.abstained * 1000) / s.forecasts_requested) as u32
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Ejecuta la comparativa completa sobre un corpus fresco:
+/// ambos proveedores por el mismo arnes, latencia medida
+/// por proveedor y criterio de adopcion evaluado con el
+/// lado real en `NOT_RUN` (VRAM `None`).
+pub fn probe_jepa_comparison() -> JepaComparisonReport {
+    let baseline = EwmaCusumPredictor::default();
+    let stub = JepaDoublePredictor::default();
+    let corpus = comparison_corpus();
+    let baseline_sessions: Vec<ProviderSessionResult> =
+        corpus.iter().map(|f| run_session(&baseline, f)).collect();
+    let stub_sessions: Vec<ProviderSessionResult> =
+        corpus.iter().map(|f| run_session(&stub, f)).collect();
+    let baseline_pooled = pool_metrics(&baseline_sessions);
+    let stub_pooled = pool_metrics(&stub_sessions);
+    let history: Vec<f64> = corpus
+        .iter()
+        .find(|f| f.name == "tendencia")
+        .map(|f| f.values[..COMPARISON_HISTORY_STEPS].to_vec())
+        .unwrap_or_default();
+    let request = PredictionRequest {
+        series_id: "tendencia:origin_wait_ms".to_string(),
+        kind: SeriesKind::OriginWaitMs,
+        entity_id: "tendencia".to_string(),
+        data_revision: 1,
+        horizon_steps: 1,
+        issued_at_ms: 1_000,
+    };
+    let baseline_latency = measure_forecast_latency(&baseline, &request, &history, 200);
+    let stub_latency = measure_forecast_latency(&stub, &request, &history, 200);
+    let stub_false = false_abstain_permille(&stub_sessions, "estacionaria");
+    let criterion = AdoptionCriterion::default();
+    let adoption = evaluate_adoption(
+        &baseline_pooled,
+        &stub_pooled,
+        stub_latency.p95_ns,
+        None,
+        stub_false,
+        &criterion,
+    );
+    JepaComparisonReport {
+        baseline_sessions,
+        stub_sessions,
+        baseline_pooled,
+        stub_pooled,
+        baseline_latency,
+        stub_latency,
+        stub_false_abstain_permille: stub_false,
+        adoption,
+        criterion,
+        wayland: probe_wayland_gate(),
+    }
+}
+
+fn session_result_json(result: &ProviderSessionResult) -> String {
+    format!(
+        "{{\"provider\":{},\"session\":{},\"metrics\":{},\"forecasts_requested\":{},\"issued\":{},\"abstained\":{}}}",
+        json_string(&result.provider_id),
+        json_string(&result.session),
+        result.metrics.to_json(),
+        result.forecasts_requested,
+        result.issued,
+        result.abstained,
+    )
+}
+
+fn latency_json(latency: &LatencyReport) -> String {
+    format!(
+        "{{\"iterations\":{},\"mean_ns\":{},\"p95_ns\":{},\"max_ns\":{}}}",
+        latency.iterations, latency.mean_ns, latency.p95_ns, latency.max_ns
+    )
+}
+
+/// JSON de la comparativa: el doble va etiquetado
+/// `double:true` y el JEPA real queda `NOT_RUN` declarado
+/// por componente (VRAM incluida), junto al criterio de
+/// adopcion y su veredicto. Los numeros son del arnes
+/// declarado; la sonda nunca afirma calidad de campo.
+pub fn render_jepa_comparison_json(report: &JepaComparisonReport) -> String {
+    let baseline_sessions: Vec<String> = report
+        .baseline_sessions
+        .iter()
+        .map(session_result_json)
+        .collect();
+    let stub_sessions: Vec<String> = report
+        .stub_sessions
+        .iter()
+        .map(session_result_json)
+        .collect();
+    let failed: Vec<String> = report
+        .adoption
+        .failed_checks
+        .iter()
+        .map(|c| json_string(c))
+        .collect();
+    let criterion = &report.criterion;
+    format!(
+        "{{\"schema\":{},\"schema_version\":1,\"baseline\":{{\"predictor\":\"ewma-cusum@v1\",\"sessions\":[{}],\"pooled\":{},\"latency\":{}}},\"double\":{{\"predictor\":\"jepa-double@v1\",\"double\":true,\"real\":false,\"real_jepa\":\"NOT_RUN\",\"vram\":\"NOT_RUN\",\"vram_bytes\":null,\"sessions\":[{}],\"pooled\":{},\"latency\":{},\"false_abstain_permille\":{}}},\"criterion\":{{\"min_scored_pairs\":{},\"max_mae_ratio\":{},\"coverage_permille\":{},\"coverage_tolerance_permille\":{},\"max_p95_ns\":{},\"max_vram_bytes\":{},\"max_false_abstain_permille\":{}}},\"adoption\":{{\"adoptable\":{},\"failed_checks\":[{}]}},\"wayland_gate\":{{\"no_consent_declared\":{},\"rejected_no_consent\":{},\"samples_fed_with_consent\":{},\"absent_reason\":{}}}}}",
+        json_string("begira-jepa-comparison"),
+        baseline_sessions.join(","),
+        report.baseline_pooled.to_json(),
+        latency_json(&report.baseline_latency),
+        stub_sessions.join(","),
+        report.stub_pooled.to_json(),
+        latency_json(&report.stub_latency),
+        report.stub_false_abstain_permille,
+        criterion.min_scored_pairs,
+        fmt3(criterion.max_mae_ratio),
+        criterion.coverage_permille,
+        criterion.coverage_tolerance_permille,
+        criterion.max_p95_ns,
+        criterion.max_vram_bytes,
+        criterion.max_false_abstain_permille,
+        report.adoption.adoptable,
+        failed.join(","),
+        report.wayland.no_consent_declared,
+        report.wayland.rejected_no_consent,
+        report.wayland.samples_fed_with_consent,
+        report
+            .wayland
+            .absent_reason
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1509,5 +2213,245 @@ mod tests {
         assert!(engine.history("ent-1:origin_wait_ms").is_none());
         let (pending, _, _) = engine.history("ent-1:queue_pending").unwrap();
         assert_eq!(pending, vec![0.0]);
+    }
+
+    #[test]
+    fn doble_deducido_etiquetado_jamas_presentado_como_real() {
+        let provider = JepaDoublePredictor::default();
+        assert_eq!(provider.predictor_id(), "jepa-double");
+        assert_eq!(
+            basis_registration(BK::Rule, "predict.jepa-double@v1").is_some(),
+            true
+        );
+        let mut engine = PredictorEngine::new();
+        feed(&mut engine, "s1", &stationary(24), 5);
+        let Ok(ForecastOutcome::Predicted(prediction)) =
+            engine.forecast(&provider, &request("s1", 5, 1), 1_000)
+        else {
+            panic!("el doble debe predecir por el mismo sobre");
+        };
+        assert_eq!(prediction.level, ObservationLevel::Deduced);
+        assert_eq!(prediction.basis, predict_basis("jepa-double", 1));
+        assert!(prediction.validate().is_ok());
+        let json = prediction.to_json();
+        assert!(json.contains("predict.jepa-double@v1"), "json={json}");
+        assert!(json.contains("\"verified\":false"), "json={json}");
+        assert!(json.contains("\"evidence\":false"), "json={json}");
+        assert!(!json.contains("\"predictor\":\"jepa\""), "json={json}");
+    }
+
+    #[test]
+    fn doble_abstiene_ante_salto_y_es_determinista() {
+        let provider = JepaDoublePredictor::default();
+        let mut history = stationary(24);
+        history.push(180.0);
+        assert_eq!(
+            provider.forecast(&request("s1", 1, 1), &history),
+            ForecastDraft::Abstained {
+                reason: PredictAbstainReason::DriftDetected
+            }
+        );
+        let clean = stationary(24);
+        let a = provider.forecast(&request("s1", 1, 2), &clean);
+        let b = provider.forecast(&request("s1", 1, 2), &clean);
+        assert_eq!(a, b);
+        assert!(matches!(a, ForecastDraft::Predicted(_)));
+        // Historia insuficiente y horizonte lejano abstienen igual que el baseline.
+        assert_eq!(
+            provider.forecast(&request("s1", 1, 1), &stationary(4)),
+            ForecastDraft::Abstained {
+                reason: PredictAbstainReason::InsufficientHistory
+            }
+        );
+        assert_eq!(
+            provider.forecast(&request("s1", 1, MAX_HORIZON_STEPS + 1), &clean),
+            ForecastDraft::Abstained {
+                reason: PredictAbstainReason::HorizonTooFar
+            }
+        );
+    }
+
+    #[test]
+    fn corpus_separado_por_sesion_y_doble_gana_en_tendencia() {
+        let corpus = comparison_corpus();
+        assert_eq!(corpus.len(), 3);
+        let baseline = EwmaCusumPredictor::default();
+        let stub = JepaDoublePredictor::default();
+        let fixture = corpus.iter().find(|f| f.name == "tendencia").unwrap();
+        let base_run = run_session(&baseline, fixture);
+        let stub_run = run_session(&stub, fixture);
+        // En tendencia el CUSUM del baseline lee la rampa como salida de
+        // regimen y se abstiene declarado en todo el rodaje; el doble
+        // extrapola la tendencia y puntua. Es el comportamiento medido,
+        // no un fallo: abstenerse no es predecir mal, es no predecir.
+        assert_eq!(base_run.metrics.n, 0);
+        assert_eq!(base_run.abstained, base_run.forecasts_requested);
+        assert!(stub_run.metrics.n > 0);
+        // Sin falsos positivos en la sesion estacionaria, para ambos; y
+        // donde ambos predicen, el baseline es mas preciso ahi.
+        let stat = corpus.iter().find(|f| f.name == "estacionaria").unwrap();
+        let base_stat = run_session(&baseline, stat);
+        let stub_stat = run_session(&stub, stat);
+        assert_eq!(base_stat.abstained, 0);
+        assert_eq!(stub_stat.abstained, 0);
+        assert!(
+            base_stat.metrics.mae < stub_stat.metrics.mae,
+            "estacionaria: baseline mae={} doble mae={}",
+            base_stat.metrics.mae,
+            stub_stat.metrics.mae
+        );
+        // La deriva se declara: el baseline se abstiene en el tramo.
+        let drift = corpus.iter().find(|f| f.name == "deriva").unwrap();
+        assert!(run_session(&baseline, drift).abstained > 0);
+    }
+
+    #[test]
+    fn criterio_de_adopcion_falla_con_el_doble_y_pasa_con_un_candidato_medido() {
+        let report = probe_jepa_comparison();
+        assert!(!report.adoption.adoptable);
+        assert!(
+            report.adoption.failed_checks.contains(&"vram_not_run"),
+            "fallos={:?}",
+            report.adoption.failed_checks
+        );
+        assert!(
+            report
+                .adoption
+                .failed_checks
+                .contains(&"pares_insuficientes"),
+            "fallos={:?}",
+            report.adoption.failed_checks
+        );
+        // Un candidato hipotetico que cumpliera cada numero seria adoptable:
+        // el criterio es falsable en ambos sentidos, no un no permanente.
+        let baseline = ScoreMetrics {
+            n: 300,
+            mae: 10.0,
+            rmse: 12.0,
+            bias: 0.0,
+            coverage_permille: 950,
+        };
+        let candidate = ScoreMetrics {
+            n: 300,
+            mae: 7.0,
+            rmse: 8.0,
+            bias: 0.0,
+            coverage_permille: 940,
+        };
+        let ok = evaluate_adoption(
+            &baseline,
+            &candidate,
+            1_000_000,
+            Some(1 << 30),
+            10,
+            &AdoptionCriterion::default(),
+        );
+        assert!(ok.adoptable, "fallos={:?}", ok.failed_checks);
+        let sin_vram = evaluate_adoption(
+            &baseline,
+            &candidate,
+            1_000_000,
+            None,
+            10,
+            &AdoptionCriterion::default(),
+        );
+        assert!(!sin_vram.adoptable);
+        assert_eq!(sin_vram.failed_checks, vec!["vram_not_run"]);
+    }
+
+    #[test]
+    fn latencia_p95_medida_de_ambos_proveedores() {
+        let corpus = comparison_corpus();
+        let history = &corpus
+            .iter()
+            .find(|f| f.name == "tendencia")
+            .unwrap()
+            .values[..COMPARISON_HISTORY_STEPS];
+        let req = request("tendencia:origin_wait_ms", 1, 1);
+        let base = measure_forecast_latency(&EwmaCusumPredictor::default(), &req, history, 200);
+        let stub = measure_forecast_latency(&JepaDoublePredictor::default(), &req, history, 200);
+        assert_eq!(base.iterations, 200);
+        assert_eq!(stub.iterations, 200);
+        assert!(base.p95_ns > 0 && stub.p95_ns > 0);
+        assert!(base.p95_ns <= base.max_ns && stub.p95_ns <= stub.max_ns);
+        println!(
+            "BEG135-LATENCIA baseline_p95_ns={} doble_p95_ns={}",
+            base.p95_ns, stub.p95_ns
+        );
+    }
+
+    #[test]
+    fn wayland_sin_consentimiento_no_hay_frame_ni_muestra() {
+        use crate::wayland::{FrameSample, RejectReason, Seal};
+        let seal = Seal::new("sess-1", "win-1");
+        let frame = FrameSample {
+            seal: seal.clone(),
+            seq: 1,
+            width_px: 128,
+            height_px: 128,
+            tile_hashes: vec![1, 2, 3, 4],
+            mono_ns: 0,
+        };
+        let mut watch = crate::wayland::WaylandWatch::new();
+        let mut engine = PredictorEngine::new();
+        assert_eq!(watch.ingest(&frame), Err(RejectReason::NoConsent));
+        assert!(wayland_delta_or_absent(&watch).is_none());
+        assert!(engine.history("wayland:wayland_bytes_delta").is_none());
+        // Con grant, el delta alimenta la serie de bytes.
+        assert!(watch.grant(seal));
+        watch.ingest(&frame).unwrap();
+        let delta = wayland_delta_or_absent(&watch).expect("delta consentido");
+        let expected = delta.bytes_delta_est as f64;
+        observe_wayland_delta(&mut engine, "wayland", 0, 1, delta).unwrap();
+        let (fed, _, _) = engine.history("wayland:wayland_bytes_delta").unwrap();
+        assert_eq!(fed, vec![expected]);
+    }
+
+    #[test]
+    fn sonda_jepa_declara_doble_not_run_y_adopcion() {
+        let report = probe_jepa_comparison();
+        assert_eq!(report.wayland.rejected_no_consent, 1);
+        assert!(report.wayland.no_consent_declared);
+        assert_eq!(report.wayland.samples_fed_with_consent, 1);
+        let json = render_jepa_comparison_json(&report);
+        assert!(json.contains("\"double\":true"), "json={json}");
+        assert!(json.contains("\"real\":false"), "json={json}");
+        assert!(json.contains("\"real_jepa\":\"NOT_RUN\""), "json={json}");
+        assert!(json.contains("\"vram\":\"NOT_RUN\""), "json={json}");
+        assert!(json.contains("jepa-double@v1"), "json={json}");
+        assert!(json.contains("\"adoptable\":false"), "json={json}");
+        assert!(json.contains("estacionaria"), "json={json}");
+        assert!(json.contains("tendencia"), "json={json}");
+        assert!(json.contains("deriva"), "json={json}");
+        for s in &report.stub_sessions {
+            println!(
+                "BEG135-DOBLE {} n={} mae={:.3} rmse={:.3} cobertura={} abstenciones={}",
+                s.session,
+                s.metrics.n,
+                s.metrics.mae,
+                s.metrics.rmse,
+                s.metrics.coverage_permille,
+                s.abstained
+            );
+        }
+        for s in &report.baseline_sessions {
+            println!(
+                "BEG135-BASE {} n={} mae={:.3} rmse={:.3} cobertura={} abstenciones={}",
+                s.session,
+                s.metrics.n,
+                s.metrics.mae,
+                s.metrics.rmse,
+                s.metrics.coverage_permille,
+                s.abstained
+            );
+        }
+        println!(
+            "BEG135-POOL baseline_mae={:.3} doble_mae={:.3} baseline_p95_ns={} doble_p95_ns={} fallos_adopcion={:?}",
+            report.baseline_pooled.mae,
+            report.stub_pooled.mae,
+            report.baseline_latency.p95_ns,
+            report.stub_latency.p95_ns,
+            report.adoption.failed_checks
+        );
     }
 }
