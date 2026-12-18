@@ -66,9 +66,9 @@
 //! sesión, sin arrastrar jamás el motivo ajeno; un fallo de
 //! transporte no deja rastro en la sesión, como hasta ahora.
 //!
-//! Sin dependencias externas: reutiliza el parser JSON de `tabhost`
-//! y el vocabulario de correlación de BEG-015 (`InstanceId`,
-//! `OperationId`, `DomainKind`) en vez de duplicarlos.
+//! Sin dependencias externas: la codificación JSON única de
+//! `jsonwire` (BEG-066) y el vocabulario de correlación de BEG-015
+//! (`InstanceId`, `OperationId`, `DomainKind`) en vez de duplicarlos.
 
 // Superficie ejercitada por `main` y por los tests del módulo.
 #![allow(dead_code)]
@@ -81,7 +81,9 @@ use std::time::Duration;
 
 use crate::correlation::{percent_encode, DomainKind, OperationId};
 use crate::evidence::InstanceId;
-use crate::tabhost::{json_string, parse_json, Json};
+use crate::jsonwire::{
+    obj_get, obj_get_str, parse_json, render, render_notification, render_request, Json,
+};
 
 /// Versión del protocolo MCP que este cliente declara (la misma que
 /// declara el servidor de BEG-020).
@@ -737,28 +739,24 @@ pub fn query_with_timeout(
     let rx = spawn_reader(stdout);
 
     // initialize (id 1)
-    let init_req = render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        ("id".into(), Json::Num(1.0)),
-        ("method".into(), Json::Str("initialize".into())),
-        (
-            "params".into(),
-            Json::Obj(vec![
-                ("protocolVersion".into(), Json::Str(PROTOCOL_VERSION.into())),
-                ("capabilities".into(), Json::Obj(vec![])),
-                (
-                    "clientInfo".into(),
-                    Json::Obj(vec![
-                        ("name".into(), Json::Str("begira-mcp-client".into())),
-                        (
-                            "version".into(),
-                            Json::Str(env!("CARGO_PKG_VERSION").into()),
-                        ),
-                    ]),
-                ),
-            ]),
-        ),
-    ]));
+    let init_req = render_request(
+        1,
+        "initialize",
+        Json::Obj(vec![
+            ("protocolVersion".into(), Json::Str(PROTOCOL_VERSION.into())),
+            ("capabilities".into(), Json::Obj(vec![])),
+            (
+                "clientInfo".into(),
+                Json::Obj(vec![
+                    ("name".into(), Json::Str("begira-mcp-client".into())),
+                    (
+                        "version".into(),
+                        Json::Str(env!("CARGO_PKG_VERSION").into()),
+                    ),
+                ]),
+            ),
+        ]),
+    );
     if !send_line(&mut stdin, &init_req) {
         return unavailable("write_failed");
     }
@@ -830,32 +828,21 @@ pub fn query_with_timeout(
             )),
         );
     }
-    let initialized = render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        (
-            "method".into(),
-            Json::Str("notifications/initialized".into()),
-        ),
-        ("params".into(), Json::Obj(vec![])),
-    ]));
+    let initialized = render_notification("notifications/initialized", Json::Obj(vec![]));
     if !send_line(&mut stdin, &initialized) {
         return unavailable("write_failed");
     }
 
     // resources/read (id 2) — la única lectura externa: ningún
     // catálogo (ni tools, ni resources/list) viaja ni se publica.
-    let read_req = render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        ("id".into(), Json::Num(2.0)),
-        ("method".into(), Json::Str("resources/read".into())),
-        (
-            "params".into(),
-            Json::Obj(vec![(
-                "uri".into(),
-                Json::Str(selection.resource_uri.clone()),
-            )]),
-        ),
-    ]));
+    let read_req = render_request(
+        2,
+        "resources/read",
+        Json::Obj(vec![(
+            "uri".into(),
+            Json::Str(selection.resource_uri.clone()),
+        )]),
+    );
     if !send_line(&mut stdin, &read_req) {
         return unavailable("write_failed");
     }
@@ -947,64 +934,6 @@ pub fn query_with_timeout(
 /// Consulta con el timeout por defecto ([`DEFAULT_TIMEOUT_MS`]).
 pub fn query(decls: &[ServerDecl], selection: &Selection) -> QueryOutcome {
     query_with_timeout(decls, selection, Duration::from_millis(DEFAULT_TIMEOUT_MS))
-}
-
-// ── JSON mínimo propio sobre el parser de tabhost ────────────────
-
-fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn obj_get_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
-    match obj_get(obj, key) {
-        Some(Json::Str(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-/// Serializa un valor JSON (enteros sin parte fraccionaria), como en
-/// el servidor MCP de BEG-020.
-fn render(value: &Json) -> String {
-    let mut out = String::new();
-    render_into(value, &mut out);
-    out
-}
-
-fn render_into(value: &Json, out: &mut String) {
-    match value {
-        Json::Null => out.push_str("null"),
-        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Json::Num(n) => {
-            if n.fract() == 0.0 && *n >= -9.0e15 && *n <= 9.0e15 {
-                out.push_str(&(*n as i64).to_string());
-            } else {
-                out.push_str(&format!("{n}"));
-            }
-        }
-        Json::Str(s) => out.push_str(&json_string(s)),
-        Json::Arr(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                render_into(item, out);
-            }
-            out.push(']');
-        }
-        Json::Obj(fields) => {
-            out.push('{');
-            for (i, (key, val)) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&json_string(key));
-                out.push(':');
-                render_into(val, out);
-            }
-            out.push('}');
-        }
-    }
 }
 
 #[cfg(test)]

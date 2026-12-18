@@ -56,6 +56,7 @@ mod evidence;
 mod findings;
 mod guide;
 mod internal_measure;
+mod jsonwire;
 mod mcp;
 mod mcpclient;
 mod nextdraw;
@@ -1039,7 +1040,7 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
                 Err(reason) => {
                     println!(
                         "{{\"state\":\"error\",\"kind\":\"invalid_input\",\"reason\":{}}}",
-                        crate::tabhost::json_string(&reason)
+                        crate::jsonwire::json_string(&reason)
                     );
                     1
                 }
@@ -1071,7 +1072,7 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
                 Err(reason) => {
                     println!(
                         "{{\"state\":\"error\",\"kind\":\"invalid_input\",\"reason\":{}}}",
-                        crate::tabhost::json_string(&reason)
+                        crate::jsonwire::json_string(&reason)
                     );
                     1
                 }
@@ -1088,7 +1089,7 @@ fn cmd_nextdraw(args: &[String]) -> i32 {
             Err(reason) => {
                 println!(
                     "{{\"state\":\"error\",\"kind\":\"invalid_input\",\"reason\":{}}}",
-                    crate::tabhost::json_string(&reason)
+                    crate::jsonwire::json_string(&reason)
                 );
                 1
             }
@@ -3908,9 +3909,9 @@ fn cmd_repetition(args: &[String]) -> i32 {
 fn repetition_attempt_from_line(
     line: &str,
 ) -> Result<repetition::AttemptObservation, &'static str> {
-    use tabhost::Json;
+    use jsonwire::Json;
 
-    let value = tabhost::parse_json(line).map_err(|_| "json_invalido")?;
+    let value = jsonwire::parse_json(line).map_err(|_| "json_invalido")?;
     let obj = value.as_object().ok_or("linea_no_es_objeto")?;
     let field = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
     let required_str = |key: &str| -> Result<String, &'static str> {
@@ -4073,9 +4074,9 @@ fn cmd_parity(args: &[String]) -> i32 {
 fn parity_attempt_from_line(
     line: &str,
 ) -> Result<channel_compare::ChannelAttempt, &'static str> {
-    use tabhost::Json;
+    use jsonwire::Json;
 
-    let value = tabhost::parse_json(line).map_err(|_| "json_invalido")?;
+    let value = jsonwire::parse_json(line).map_err(|_| "json_invalido")?;
     let obj = value.as_object().ok_or("linea_no_es_objeto")?;
     let allowed = [
         "operacion",

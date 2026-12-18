@@ -16,8 +16,8 @@
 //!
 //! El anfitrión es de lectura estricta: nunca pide inyectar acciones;
 //! solo responde `granted` / `accepted` / `revoked` / `status` /
-//! `rejected`. Sin dependencias externas: JSON mínimo propio y framed
-//! I/O con `std`.
+//! `rejected`. Sin dependencias externas: el JSON mínimo compartido
+//! de `jsonwire` (BEG-066) y framed I/O con `std`.
 //!
 //! BEG-010: el mismo anfitrión conserva el catálogo WebMCP por
 //! capacidades del documento concedido (ver `src/webmcp.rs`). Solo
@@ -58,6 +58,11 @@
 //! - `{"type":"delegate-status"}`
 
 use std::io::{Read, Write};
+
+use crate::jsonwire::{
+    json_string, keys_subset, obj_get, obj_get_bool, obj_get_int, obj_get_str, obj_get_str_array,
+    parse_json, Json,
+};
 
 /// Tamaño máximo de un mensaje Native Messaging aceptado (1 MiB es el
 /// límite del protocolo; aquí acotamos mucho antes).
@@ -779,273 +784,15 @@ pub fn read_frame<R: Read>(input: &mut R) -> std::io::Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-// ── JSON mínimo (objetos, arrays, strings, números, bool, null) ──
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    pub fn as_object(&self) -> Option<&[(String, Json)]> {
-        match self {
-            Json::Obj(o) => Some(o),
-            _ => None,
-        }
-    }
-}
-
-fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn obj_get_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
-    match obj_get(obj, key) {
-        Some(Json::Str(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn obj_get_bool(obj: &[(String, Json)], key: &str) -> Option<bool> {
-    match obj_get(obj, key) {
-        Some(Json::Bool(b)) => Some(*b),
-        _ => None,
-    }
-}
-
-fn obj_get_int(obj: &[(String, Json)], key: &str) -> Option<i64> {
-    match obj_get(obj, key) {
-        Some(Json::Num(n))
-            if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 =>
-        {
-            Some(*n as i64)
-        }
-        _ => None,
-    }
-}
-
-fn obj_get_str_array(obj: &[(String, Json)], key: &str) -> Option<Vec<String>> {
-    match obj_get(obj, key) {
-        Some(Json::Arr(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Json::Str(s) => out.push(s.clone()),
-                    _ => return None,
-                }
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-fn keys_subset(obj: &[(String, Json)], allowed: &[&str]) -> bool {
-    obj.iter().all(|(k, _)| allowed.contains(&k.as_str()))
-}
-
-pub fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+// ── JSON mínimo compartido (BEG-066) ─────────────────────────────
+// El tipo `Json`, el parser y el escapado viven en `crate::jsonwire`,
+// compartidos con los adaptadores JSON-RPC; aquí solo quedan los
+// usos propios del anfitrión. Nada de este módulo es ya la fuente
+// del renderizador para nadie.
 
 fn json_string_array(items: &[String]) -> String {
     let parts: Vec<String> = items.iter().map(|s| json_string(s)).collect();
     format!("[{}]", parts.join(","))
-}
-
-pub fn parse_json(text: &str) -> Result<Json, ()> {
-    let bytes = text.as_bytes();
-    let mut pos = 0usize;
-    let value = parse_value(bytes, &mut pos, 0)?;
-    skip_ws(bytes, &mut pos);
-    if pos != bytes.len() {
-        return Err(());
-    }
-    Ok(value)
-}
-
-fn skip_ws(b: &[u8], pos: &mut usize) {
-    while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\n' | b'\r') {
-        *pos += 1;
-    }
-}
-
-fn parse_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<Json, ()> {
-    if depth > 32 {
-        return Err(());
-    }
-    skip_ws(b, pos);
-    match b.get(*pos) {
-        Some(b'{') => {
-            *pos += 1;
-            let mut obj = Vec::new();
-            skip_ws(b, pos);
-            if b.get(*pos) == Some(&b'}') {
-                *pos += 1;
-                return Ok(Json::Obj(obj));
-            }
-            loop {
-                skip_ws(b, pos);
-                let key = parse_string(b, pos)?;
-                skip_ws(b, pos);
-                if b.get(*pos) != Some(&b':') {
-                    return Err(());
-                }
-                *pos += 1;
-                let value = parse_value(b, pos, depth + 1)?;
-                obj.push((key, value));
-                skip_ws(b, pos);
-                match b.get(*pos) {
-                    Some(b',') => *pos += 1,
-                    Some(b'}') => {
-                        *pos += 1;
-                        break;
-                    }
-                    _ => return Err(()),
-                }
-            }
-            Ok(Json::Obj(obj))
-        }
-        Some(b'[') => {
-            *pos += 1;
-            let mut arr = Vec::new();
-            skip_ws(b, pos);
-            if b.get(*pos) == Some(&b']') {
-                *pos += 1;
-                return Ok(Json::Arr(arr));
-            }
-            loop {
-                arr.push(parse_value(b, pos, depth + 1)?);
-                skip_ws(b, pos);
-                match b.get(*pos) {
-                    Some(b',') => *pos += 1,
-                    Some(b']') => {
-                        *pos += 1;
-                        break;
-                    }
-                    _ => return Err(()),
-                }
-            }
-            Ok(Json::Arr(arr))
-        }
-        Some(b'"') => Ok(Json::Str(parse_string(b, pos)?)),
-        Some(b't') => parse_lit(b, pos, "true", Json::Bool(true)),
-        Some(b'f') => parse_lit(b, pos, "false", Json::Bool(false)),
-        Some(b'n') => parse_lit(b, pos, "null", Json::Null),
-        Some(c) if *c == b'-' || c.is_ascii_digit() => parse_number(b, pos),
-        _ => Err(()),
-    }
-}
-
-fn parse_lit(b: &[u8], pos: &mut usize, lit: &str, value: Json) -> Result<Json, ()> {
-    if b[*pos..].starts_with(lit.as_bytes()) {
-        *pos += lit.len();
-        Ok(value)
-    } else {
-        Err(())
-    }
-}
-
-fn parse_number(b: &[u8], pos: &mut usize) -> Result<Json, ()> {
-    let start = *pos;
-    if b.get(*pos) == Some(&b'-') {
-        *pos += 1;
-    }
-    while *pos < b.len() && b[*pos].is_ascii_digit() {
-        *pos += 1;
-    }
-    if b.get(*pos) == Some(&b'.') {
-        *pos += 1;
-        while *pos < b.len() && b[*pos].is_ascii_digit() {
-            *pos += 1;
-        }
-    }
-    if matches!(b.get(*pos), Some(b'e') | Some(b'E')) {
-        *pos += 1;
-        if matches!(b.get(*pos), Some(b'+') | Some(b'-')) {
-            *pos += 1;
-        }
-        while *pos < b.len() && b[*pos].is_ascii_digit() {
-            *pos += 1;
-        }
-    }
-    let text = std::str::from_utf8(&b[start..*pos]).map_err(|_| ())?;
-    text.parse::<f64>().map(Json::Num).map_err(|_| ())
-}
-
-fn parse_string(b: &[u8], pos: &mut usize) -> Result<String, ()> {
-    if b.get(*pos) != Some(&b'"') {
-        return Err(());
-    }
-    *pos += 1;
-    let mut out = String::new();
-    loop {
-        let c = *b.get(*pos).ok_or(())?;
-        match c {
-            b'"' => {
-                *pos += 1;
-                return Ok(out);
-            }
-            b'\\' => {
-                *pos += 1;
-                let esc = *b.get(*pos).ok_or(())?;
-                *pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let mut code = 0u32;
-                        for _ in 0..4 {
-                            let h = *b.get(*pos).ok_or(())?;
-                            *pos += 1;
-                            let digit = (h as char).to_digit(16).ok_or(())?;
-                            code = code * 16 + digit;
-                        }
-                        // Los surrogates aislados no se aceptan: el
-                        // protocolo solo necesita ASCII y rutas.
-                        if (0xd800..0xe000).contains(&code) {
-                            return Err(());
-                        }
-                        out.push(char::from_u32(code).ok_or(())?);
-                    }
-                    _ => return Err(()),
-                }
-            }
-            0x00..=0x1f => return Err(()),
-            _ => {
-                // Copia un carácter UTF-8 completo.
-                let rest = std::str::from_utf8(&b[*pos..]).map_err(|_| ())?;
-                let ch = rest.chars().next().ok_or(())?;
-                out.push(ch);
-                *pos += ch.len_utf8();
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -129,8 +129,8 @@
 //! `--socket`): sigue disponible tras cancelar y ante un agente
 //! incompatible, sin afirmar capacidades ACP inexistentes.
 //!
-//! Sin dependencias externas: reutiliza el parser JSON de `tabhost`,
-//! como BEG-020/BEG-021.
+//! Sin dependencias externas: la codificación JSON única de
+//! `jsonwire` (BEG-066), como BEG-020/BEG-021.
 
 #![allow(dead_code)]
 
@@ -141,7 +141,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
-use crate::tabhost::{json_string, parse_json, Json};
+use crate::jsonwire::{
+    obj_get, obj_get_bool, obj_get_str, parse_json, render, render_error, render_notification,
+    render_request, render_result, Json,
+};
 
 /// Versión mayor del protocolo ACP que este cliente declara y exige.
 pub const PROTOCOL_VERSION: i64 = 1;
@@ -828,14 +831,10 @@ fn send_line(stdin: &mut ChildStdin, line: &str) -> bool {
 /// Notificación ACP `session/cancel` (sin `id`): la única señal de
 /// cancelación del protocolo en uso. Enviarla jamás abre un turno.
 fn send_cancel_notification(stdin: &mut ChildStdin, session_id: &str) -> bool {
-    let cancel = render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        ("method".into(), Json::Str("session/cancel".into())),
-        (
-            "params".into(),
-            Json::Obj(vec![("sessionId".into(), Json::Str(session_id.into()))]),
-        ),
-    ]));
+    let cancel = render_notification(
+        "session/cancel",
+        Json::Obj(vec![("sessionId".into(), Json::Str(session_id.into()))]),
+    );
     send_line(stdin, &cancel)
 }
 
@@ -964,41 +963,13 @@ fn parse_incoming(line: &str) -> Incoming {
     }
 }
 
-fn rpc_request(id: i64, method: &str, params: Json) -> String {
-    render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        ("id".into(), Json::Num(id as f64)),
-        ("method".into(), Json::Str(method.into())),
-        ("params".into(), params),
-    ]))
-}
-
-fn rpc_result_reply(id: &Json, result: Json) -> String {
-    render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        ("id".into(), id.clone()),
-        ("result".into(), result),
-    ]))
-}
-
 /// Error `-32601`: Begira no ofrece FS ni terminal al agente.
 fn rpc_refusal_reply(id: &Json, method: &str) -> String {
-    render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        ("id".into(), id.clone()),
-        (
-            "error".into(),
-            Json::Obj(vec![
-                ("code".into(), Json::Num(-32601.0)),
-                (
-                    "message".into(),
-                    Json::Str(format!(
-                        "client capability not offered by Begira ACP client: {method}"
-                    )),
-                ),
-            ]),
-        ),
-    ]))
+    render_error(
+        id.clone(),
+        -32601,
+        &format!("client capability not offered by Begira ACP client: {method}"),
+    )
 }
 
 // ── Presentador ──────────────────────────────────────────────────
@@ -1422,7 +1393,7 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
             ]),
         ),
     ]);
-    if !send_line(&mut stdin, &rpc_request(1, "initialize", init_params)) {
+    if !send_line(&mut stdin, &render_request(1, "initialize", init_params)) {
         let abort = Abort::Unavailable {
             reason: "agent_unavailable",
             evidence: vec![
@@ -1517,7 +1488,7 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
         ),
         ("mcpServers".into(), Json::Arr(mcp_servers)),
     ]);
-    if !send_line(&mut stdin, &rpc_request(2, "session/new", new_params)) {
+    if !send_line(&mut stdin, &render_request(2, "session/new", new_params)) {
         let abort = Abort::Unavailable {
             reason: "agent_unavailable",
             evidence: vec![
@@ -1585,7 +1556,10 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
             ])]),
         ),
     ]);
-    if !send_line(&mut stdin, &rpc_request(3, "session/prompt", prompt_params)) {
+    if !send_line(
+        &mut stdin,
+        &render_request(3, "session/prompt", prompt_params),
+    ) {
         let abort = Abort::Unavailable {
             reason: "agent_unavailable",
             evidence: vec![ev_str("detail", "write_failed"), ev_str("phase", "prompt")],
@@ -1712,8 +1686,8 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
                     }
                 }
                 present.push("notice", "late_permission_after_cancel", fields);
-                let reply = rpc_result_reply(
-                    &id,
+                let reply = render_result(
+                    id.clone(),
                     Json::Obj(vec![(
                         "outcome".into(),
                         Json::Obj(vec![("outcome".into(), Json::Str("cancelled".into()))]),
@@ -1819,7 +1793,7 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
                     Json::Str(negotiation.reading_alternative().into()),
                 ));
                 present.push("permission_request", "session/request_permission", fields);
-                let reply = rpc_result_reply(&id, Json::Obj(vec![("outcome".into(), outcome)]));
+                let reply = render_result(id.clone(), Json::Obj(vec![("outcome".into(), outcome)]));
                 if !send_line(&mut stdin, &reply) {
                     turn_error = Some((Json::Null, "permission_write_failed".into()));
                     break 'turn;
@@ -1971,69 +1945,6 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
     AcpReport {
         lines: present.lines,
         exit_code,
-    }
-}
-
-// ── JSON mínimo propio sobre el parser de tabhost ────────────────
-
-fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn obj_get_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
-    match obj_get(obj, key) {
-        Some(Json::Str(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-fn obj_get_bool(obj: &[(String, Json)], key: &str) -> Option<bool> {
-    match obj_get(obj, key) {
-        Some(Json::Bool(b)) => Some(*b),
-        _ => None,
-    }
-}
-
-fn render(value: &Json) -> String {
-    let mut out = String::new();
-    render_into(value, &mut out);
-    out
-}
-
-fn render_into(value: &Json, out: &mut String) {
-    match value {
-        Json::Null => out.push_str("null"),
-        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Json::Num(n) => {
-            if n.fract() == 0.0 && *n >= -9.0e15 && *n <= 9.0e15 {
-                out.push_str(&(*n as i64).to_string());
-            } else {
-                out.push_str(&format!("{n}"));
-            }
-        }
-        Json::Str(s) => out.push_str(&json_string(s)),
-        Json::Arr(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                render_into(item, out);
-            }
-            out.push(']');
-        }
-        Json::Obj(fields) => {
-            out.push('{');
-            for (i, (key, val)) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&json_string(key));
-                out.push(':');
-                render_into(val, out);
-            }
-            out.push('}');
-        }
     }
 }
 
@@ -2294,8 +2205,8 @@ mod tests {
         }
         assert!(matches!(parse_incoming("{esto no}"), Incoming::Malformed));
         // La respuesta de permiso lleva el outcome anidado ACP.
-        let reply = rpc_result_reply(
-            &Json::Num(9.0),
+        let reply = render_result(
+            Json::Num(9.0),
             Json::Obj(vec![(
                 "outcome".into(),
                 Json::Obj(vec![

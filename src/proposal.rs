@@ -99,7 +99,7 @@ use std::path::{Path, PathBuf};
 use crate::evidence::json_string;
 use crate::findings::{fragments_json, FindingFacts, MarkSummary, SavedFinding};
 use crate::repetition::FindingKey;
-use crate::tabhost::{parse_json, Json};
+use crate::jsonwire::{parse_json, Json};
 
 /// Esquema del borrador persistido/exportado.
 pub const SCHEMA: &str = "begira.proposal/1";

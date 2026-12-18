@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use crate::tabhost::{json_string, Json};
+use crate::jsonwire::{json_string, Json};
 
 pub const MAX_TOOLS: usize = 64;
 pub const MAX_PARAMS: usize = 32;
@@ -470,7 +470,7 @@ fn parse_tool(raw: &Json) -> Result<ToolEntry, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabhost::parse_json;
+    use crate::jsonwire::parse_json;
 
     fn tool(name: &str, kind: &str, description: &str) -> ToolEntry {
         ToolEntry {

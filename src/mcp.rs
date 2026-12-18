@@ -39,15 +39,18 @@
 //! como los declara el supervisor. Sin suscripciones: la recuperación
 //! es por cursor (`since`/`next_cursor`) en cada llamada.
 //!
-//! Sin dependencias externas: JSON mínimo reutilizado de `tabhost`
-//! (mismo parser/escapado que Native Messaging) y el cliente HTTP
-//! por socket Unix de `client.rs`.
+//! Sin dependencias externas: la codificación JSON única de
+//! `jsonwire` (BEG-066, el mismo parser/escapado que Native
+//! Messaging en `tabhost`) y el cliente HTTP por socket Unix de
+//! `client.rs`.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::client;
-use crate::tabhost::{json_string, parse_json, Json};
+use crate::jsonwire::{
+    obj_get, obj_get_str, parse_json, render, render_error, render_result, Json,
+};
 
 /// Versión del protocolo MCP que declara este servidor.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -639,86 +642,6 @@ fn adjust_changes_cursor(data: &mut Json, since: u64) {
     }
 }
 
-// ── JSON mínimo propio sobre el parser de tabhost ────────────────
-
-fn obj_get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn obj_get_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
-    match obj_get(obj, key) {
-        Some(Json::Str(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-/// Serializa un valor JSON. Los números enteros de la sesión viajan
-/// sin parte fraccionaria (`3`, nunca `3.0`).
-fn render(value: &Json) -> String {
-    let mut out = String::new();
-    render_into(value, &mut out);
-    out
-}
-
-fn render_into(value: &Json, out: &mut String) {
-    match value {
-        Json::Null => out.push_str("null"),
-        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Json::Num(n) => {
-            if n.fract() == 0.0 && *n >= -9.0e15 && *n <= 9.0e15 {
-                out.push_str(&(*n as i64).to_string());
-            } else {
-                out.push_str(&format!("{n}"));
-            }
-        }
-        Json::Str(s) => out.push_str(&json_string(s)),
-        Json::Arr(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                render_into(item, out);
-            }
-            out.push(']');
-        }
-        Json::Obj(fields) => {
-            out.push('{');
-            for (i, (key, val)) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&json_string(key));
-                out.push(':');
-                render_into(val, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn render_result(id: Json, result: Json) -> String {
-    render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        ("id".into(), id),
-        ("result".into(), result),
-    ]))
-}
-
-fn render_error(id: Json, code: i64, message: &str) -> String {
-    render(&Json::Obj(vec![
-        ("jsonrpc".into(), Json::Str("2.0".into())),
-        ("id".into(), id),
-        (
-            "error".into(),
-            Json::Obj(vec![
-                ("code".into(), Json::Num(code as f64)),
-                ("message".into(), Json::Str(message.into())),
-            ]),
-        ),
-    ]))
-}
-
 // ── Bucle stdio ───────────────────────────────────────────────────
 
 enum ReadOutcome {
@@ -1111,6 +1034,74 @@ mod tests {
             render(&Json::Obj(vec![("a".into(), Json::Str("x\"y".into()))])),
             "{\"a\":\"x\\\"y\"}"
         );
+    }
+
+    /// BEG-066 (AC#3): la lectura MCP de pantalla completa sobre el
+    /// mismo corpus Unicode antes y después del renderizador único.
+    /// Fija bytes emitidos, líneas conservadas y el presupuesto; la
+    /// tabla antes/después vive en BEG-066-VERIFICACION.md.
+    #[test]
+    fn pantalla_completa_unicode_bajo_presupuesto() {
+        let base = "ñandú € 🎉 \"comilla\" \\ barra\ttab\t café — texto de pantalla completa; ";
+        let lines: Vec<Json> = (0..200usize)
+            .map(|i| {
+                let mut s = format!("fila {i} ");
+                while s.chars().count() < 380 {
+                    s.push_str(base);
+                }
+                Json::Str(s)
+            })
+            .collect();
+        let data = Json::Obj(vec![
+            ("gen".into(), Json::Num(42.0)),
+            ("cols".into(), Json::Num(120.0)),
+            ("rows".into(), Json::Num(200.0)),
+            (
+                "cursor".into(),
+                Json::Obj(vec![
+                    ("row".into(), Json::Num(3.0)),
+                    ("col".into(), Json::Num(7.0)),
+                ]),
+            ),
+            ("alt".into(), Json::Bool(false)),
+            ("paused".into(), Json::Bool(false)),
+            ("pause_reason".into(), Json::Null),
+            ("lines".into(), Json::Arr(lines)),
+        ]);
+        let text = apply_budget("begira_get_screen", data, &["lines", "changed"], None).unwrap();
+        let parsed = parse_json(&text).unwrap();
+        let obj = parsed.as_object().unwrap();
+        let budget = obj_get(obj, "budget").unwrap().as_object().unwrap();
+        assert_eq!(obj_get(budget, "truncated"), Some(&Json::Bool(true)));
+        let omitted = match obj_get(budget, "omitted_items") {
+            Some(Json::Num(n)) => *n as usize,
+            other => panic!("omitted_items: {other:?}"),
+        };
+        let data = obj_get(obj, "data").unwrap().as_object().unwrap();
+        let kept_lines = match obj_get(data, "lines") {
+            Some(Json::Arr(items)) => items.clone(),
+            other => panic!("lines: {other:?}"),
+        };
+        let kept = kept_lines.len();
+        eprintln!(
+            "MEDICION pantalla_completa bytes={} conservadas={} omitidas={}",
+            text.len(),
+            kept,
+            omitted
+        );
+        assert!(text.len() <= MAX_TOOL_BYTES, "len={}", text.len());
+        // Dorados de la medición BEG-066: 65387 bytes y 128/72
+        // líneas, idénticos antes y después del renderizador único.
+        assert_eq!(text.len(), 65_387);
+        assert_eq!(kept, 128);
+        assert_eq!(omitted, 72);
+        assert_eq!(kept + omitted, 200);
+        assert_eq!(obj_get(data, "gen"), Some(&Json::Num(42.0)));
+        // El Unicode viaja intacto como dato, sin perderse al recortar.
+        match &kept_lines[0] {
+            Json::Str(s) => assert!(s.contains("🎉") && s.contains("ñandú")),
+            other => panic!("linea0: {other:?}"),
+        }
     }
 
     #[test]
