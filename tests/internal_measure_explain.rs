@@ -142,9 +142,11 @@ fn medida_interna_ya_corta_es_origen_medicion() {
         sample("svg", COPY, 90000, 60000),
         sample("png", COPY, 90000, 60000),
     ];
+    // La caja de exportación interna es la observada en PNG
+    // (60000, BEG-091): la medida ya corta manda sobre la caja.
     let input = doc(
         &samples,
-        Some(&internal(60000, 50000, STAMP, "copia-beg-035", "export-png")),
+        Some(&internal(60000, 60000, STAMP, "copia-beg-035", "export-png")),
         None,
     );
     let out = explain(&input);
@@ -316,7 +318,12 @@ fn sin_productor_interno_conserva_recorte_exclusivo_svg() {
 }
 
 #[test]
-fn con_medida_interna_informa_procedencia_y_conserva_el_alcance() {
+fn caja_interna_no_observada_en_png_deja_el_origen_indeterminado() {
+    // BEG-091: en la escena compartida el PNG observado está limpio
+    // (caja 120000) y la operación es export-png; una caja interna
+    // de 60000 describe otra exportación. El diagnóstico y el
+    // alcance se conservan, la procedencia se cita y el origen
+    // queda indeterminado en vez de atribuirse a la caja.
     let input = doc(
         &shared_samples(),
         Some(&internal(90000, 60000, STAMP, "copia-beg-035", "export-png")),
@@ -328,6 +335,75 @@ fn con_medida_interna_informa_procedencia_y_conserva_el_alcance() {
     assert!(text.contains(r#""representation_verdict":"recorte-compartido""#), "{text}");
     assert!(text.contains(r#""clipping_scope":"compartido""#), "{text}");
     assert!(text.contains(r#""clipped_destinations":["screen","svg"]"#), "{text}");
+    assert!(text.contains(r#""clean_destinations":["png"]"#), "{text}");
+    assert!(text.contains(r#""internal_presence":"presente""#), "{text}");
+    assert!(text.contains(r#""provenance":"doble-fiel""#), "{text}");
+    assert!(text.contains(r#""origin":null"#), "{text}");
+    assert!(text.contains(r#""origin_status":"not_assertable""#), "{text}");
+    assert!(text.contains("export_box_not_observed"), "{text}");
+    assert!(text.contains(r#""bound":false"#), "{text}");
+}
+
+#[test]
+fn caja_interna_distinta_de_la_observada_no_atribuye_caja() {
+    // PNG observado con caja 60000; la muestra interna declara
+    // 50000: no atribuye «caja» de una exportación no observada.
+    let input = doc(
+        &clipped_samples(),
+        Some(&internal(90000, 50000, STAMP, "copia-beg-035", "export-png")),
+        None,
+    );
+    let out = explain(&input);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""origin":null"#), "{text}");
+    assert!(text.contains(r#""origin_status":"not_assertable""#), "{text}");
+    assert!(text.contains("export_box_not_observed"), "{text}");
+    assert!(text.contains(r#""bound":false"#), "{text}");
+    assert!(
+        text.contains(r#""representation_verdict":"recorte-exclusivo-png""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn caja_interna_ancha_con_png_recortado_no_atribuye_sin_recorte() {
+    // PNG observado recortado (60000) y caja interna ancha
+    // (120000): atribuir «sin-recorte» contradiría lo observado.
+    let input = doc(
+        &clipped_samples(),
+        Some(&internal(90000, 120000, STAMP, "copia-beg-035", "export-png")),
+        None,
+    );
+    let out = explain(&input);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""origin":null"#), "{text}");
+    assert!(text.contains("export_box_not_observed"), "{text}");
+    assert!(text.contains(r#""bound":false"#), "{text}");
+}
+
+#[test]
+fn con_medida_interna_unida_a_la_caja_observada_se_atribuye() {
+    // Misma escena compartida, pero la operación es export-svg y
+    // la caja interna es la observada en SVG (60000): vincula y
+    // acota la caja, conservando alcance y procedencia.
+    // doc() fija la petición a export-png; la primera aparición
+    // de la operación es la de la petición.
+    let input = doc(
+        &shared_samples(),
+        Some(&internal(90000, 60000, STAMP, "copia-beg-035", "export-svg")),
+        None,
+    )
+    .replacen(
+        r#""operation":"export-png""#,
+        r#""operation":"export-svg""#,
+        1,
+    );
+    let out = explain(&input);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(r#""representation_verdict":"recorte-compartido""#), "{text}");
     assert!(text.contains(r#""internal_presence":"presente""#), "{text}");
     assert!(text.contains(r#""provenance":"doble-fiel""#), "{text}");
     assert!(text.contains(r#""origin":"caja""#), "{text}");
