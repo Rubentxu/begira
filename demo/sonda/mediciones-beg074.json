@@ -18,43 +18,76 @@
   "windows": {
     "app-obj-A": {
       "object": "app-obj-A",
-      "startNow": 1984.300000000745,
-      "wall_s": 10.86,
+      "startNow": 2022.3999999985099,
+      "wall_s": 10.82,
       "emitted_window": 164,
       "paused_missed_window": 35,
       "dropped_window": 0,
-      "app_ticks_window": 216,
+      "app_ticks_window": 217,
       "events_in_window": 164,
       "foreign_events": 0,
-      "expiry_detected_ms_after_start": 10093,
-      "last_event_ms_after_start": 9965,
+      "expiry_detected_ms_after_start": 10082,
+      "last_event_ms_after_start": 9977,
       "js_heap_bytes_start": 10000000,
       "js_heap_bytes_end": 10000000,
       "js_heap_delta_bytes": 0
     },
     "app-obj-B": {
       "object": "app-obj-B",
-      "startNow": 12916.599999997765,
-      "wall_s": 10.82,
-      "emitted_window": 165,
+      "startNow": 12904.79999999702,
+      "wall_s": 10.79,
+      "emitted_window": 164,
       "paused_missed_window": 35,
       "dropped_window": 0,
-      "app_ticks_window": 217,
-      "events_in_window": 165,
+      "app_ticks_window": 216,
+      "events_in_window": 164,
       "foreign_events": 0,
-      "expiry_detected_ms_after_start": 10094,
-      "last_event_ms_after_start": 9982,
+      "expiry_detected_ms_after_start": 10071,
+      "last_event_ms_after_start": 9994,
       "js_heap_bytes_start": 10000000,
       "js_heap_bytes_end": 10000000,
       "js_heap_delta_bytes": 0
     }
   },
   "cost": {
-    "matriz_overhead_pct_from_summary": "7.43",
-    "app_tick_ms_without_probe_median": 0.00085,
-    "app_tick_ms_with_probe_median": 0.0009,
-    "app_tick_overhead_pct": 5.88,
+    "matriz_overhead_pct_from_summary": "9.58",
+    "app_tick_ms_without_probe_median": 0.0008,
+    "app_tick_ms_with_probe_median": 0.00085,
+    "app_tick_overhead_pct": 6.25,
     "note": "coste de matriz: pasada completa 6561 con reloj real (resumen); coste tick: mediana de 5 tandas de 2000 app_tick"
+  },
+  "beg101": {
+    "pause_expiry_controlled_clock": {
+      "t0": 23699.60000000149,
+      "activated": 1,
+      "emitted_after_tick": 1,
+      "paused_at_9s": 1,
+      "paused_missed_en_pausa": 2,
+      "state_9999": 2,
+      "state_10000_sondeo_sin_ticks": 0,
+      "paused_missed_tras_caducar": 0,
+      "emitted_tras_caducar": 0,
+      "resume_tras_caducar": 0,
+      "emitted_tras_resume": 0,
+      "reactivated": 1,
+      "emitted_tras_reactivar": 1
+    },
+    "drained_10000": {
+      "attempts": 10000,
+      "delivered": 10000,
+      "emitted_delta": 10000,
+      "dropped_delta": 0,
+      "queued_end": 0
+    },
+    "saturated_10000": {
+      "attempts": 10000,
+      "emitted_delta": 64,
+      "dropped_delta": 9936,
+      "queued": 64,
+      "delivered_at_end": 64
+    },
+    "wasm_sha256": "d4f92805b8f8dac2c49e47dbb8a7d4816812f59cbffb3f4f5f15e11b66037fd4",
+    "wasm_bytes": 82879
   },
   "assertions": {
     "matriz 6561/6561 idéntica y verdict PASS en navegador": {
@@ -79,11 +112,11 @@
     },
     "app-obj-A: pausa detiene la entrega (sin muestras nuevas)": {
       "pass": true,
-      "detail": "emitted 45->45"
+      "detail": "emitted 47->47"
     },
     "app-obj-A: la aplicación sigue calculando en pausa": {
       "pass": true,
-      "detail": "app_ticks 55->87"
+      "detail": "app_ticks 58->90"
     },
     "app-obj-A: pérdida en pausa visible (paused_missed>0)": {
       "pass": true,
@@ -95,19 +128,19 @@
     },
     "app-obj-A: cero eventos del otro objeto (hasta reanudar)": {
       "pass": true,
-      "detail": "entregados=17 ajenos=0"
+      "detail": "entregados=19 ajenos=0"
     },
     "app-obj-A: vencimiento corta la observación": {
       "pass": true,
-      "detail": "detectado_a_ms=10093"
+      "detail": "detectado_a_ms=10082"
     },
     "app-obj-A: vencimiento ≈10 s (10000..12000 ms)": {
       "pass": true,
-      "detail": "10093 ms"
+      "detail": "10082 ms"
     },
     "app-obj-A: tras vencer no hay entregas y la app sigue": {
       "pass": true,
-      "detail": "emitted=194 app_ticks 239->253"
+      "detail": "emitted=194 app_ticks 240->254"
     },
     "app-obj-A: cero eventos ajenos en la ventana completa": {
       "pass": true,
@@ -119,7 +152,7 @@
     },
     "app-obj-A: último evento dentro del plazo (<= start+10100)": {
       "pass": true,
-      "detail": "ultimo_tick-start=9965 ms"
+      "detail": "ultimo_tick-start=9977 ms"
     },
     "app-obj-B: entrega tras activar en la instancia abierta": {
       "pass": true,
@@ -135,11 +168,11 @@
     },
     "app-obj-B: pausa detiene la entrega (sin muestras nuevas)": {
       "pass": true,
-      "detail": "emitted 211->211"
+      "detail": "emitted 210->210"
     },
     "app-obj-B: la aplicación sigue calculando en pausa": {
       "pass": true,
-      "detail": "app_ticks 276->308"
+      "detail": "app_ticks 275->307"
     },
     "app-obj-B: pérdida en pausa visible (paused_missed>0)": {
       "pass": true,
@@ -151,23 +184,23 @@
     },
     "app-obj-B: cero eventos del otro objeto (hasta reanudar)": {
       "pass": true,
-      "detail": "entregados=19 ajenos=0"
+      "detail": "entregados=18 ajenos=0"
     },
     "app-obj-B: vencimiento corta la observación": {
       "pass": true,
-      "detail": "detectado_a_ms=10094"
+      "detail": "detectado_a_ms=10071"
     },
     "app-obj-B: vencimiento ≈10 s (10000..12000 ms)": {
       "pass": true,
-      "detail": "10094 ms"
+      "detail": "10071 ms"
     },
     "app-obj-B: tras vencer no hay entregas y la app sigue": {
       "pass": true,
-      "detail": "emitted=359 app_ticks 458->472"
+      "detail": "emitted=358 app_ticks 457->471"
     },
     "app-obj-B: cero eventos ajenos en la ventana completa": {
       "pass": true,
-      "detail": "entregados_ventana=165 ajenos=0"
+      "detail": "entregados_ventana=164 ajenos=0"
     },
     "app-obj-B: eventos con contrato begira.sonda.geometry/1": {
       "pass": true,
@@ -175,7 +208,35 @@
     },
     "app-obj-B: último evento dentro del plazo (<= start+10100)": {
       "pass": true,
-      "detail": "ultimo_tick-start=9982 ms"
+      "detail": "ultimo_tick-start=9994 ms"
+    },
+    "BEG-101 AC1: activacion y entrega inicial": {
+      "pass": true,
+      "detail": "{'t0': 23699.60000000149, 'activated': 1, 'emitted_after_tick': 1, 'paused_at_9s': 1, 'paused_missed_en_pausa': 2, 'state_9999': 2, 'state_10000_sondeo_sin_ticks': 0, 'paused_missed_tras_caducar': 0, 'emitted_tras_caducar': 0, 'resume_tras_caducar': 0, 'emitted_tras_resume': 0, 'reactivated': 1, 'emitted_tras_reactivar': 1}"
+    },
+    "BEG-101 AC1: pausa en el segundo 9 aceptada y contada": {
+      "pass": true,
+      "detail": "{'t0': 23699.60000000149, 'activated': 1, 'emitted_after_tick': 1, 'paused_at_9s': 1, 'paused_missed_en_pausa': 2, 'state_9999': 2, 'state_10000_sondeo_sin_ticks': 0, 'paused_missed_tras_caducar': 0, 'emitted_tras_caducar': 0, 'resume_tras_caducar': 0, 'emitted_tras_resume': 0, 'reactivated': 1, 'emitted_tras_reactivar': 1}"
+    },
+    "BEG-101 AC1: el sondeo sin ticks caduca la pausa en su plazo": {
+      "pass": true,
+      "detail": "{'t0': 23699.60000000149, 'activated': 1, 'emitted_after_tick': 1, 'paused_at_9s': 1, 'paused_missed_en_pausa': 2, 'state_9999': 2, 'state_10000_sondeo_sin_ticks': 0, 'paused_missed_tras_caducar': 0, 'emitted_tras_caducar': 0, 'resume_tras_caducar': 0, 'emitted_tras_resume': 0, 'reactivated': 1, 'emitted_tras_reactivar': 1}"
+    },
+    "BEG-101 AC2: las perdidas dejan de crecer tras caducar": {
+      "pass": true,
+      "detail": "{'t0': 23699.60000000149, 'activated': 1, 'emitted_after_tick': 1, 'paused_at_9s': 1, 'paused_missed_en_pausa': 2, 'state_9999': 2, 'state_10000_sondeo_sin_ticks': 0, 'paused_missed_tras_caducar': 0, 'emitted_tras_caducar': 0, 'resume_tras_caducar': 0, 'emitted_tras_resume': 0, 'reactivated': 1, 'emitted_tras_reactivar': 1}"
+    },
+    "BEG-101 AC2: reanudar tras caducar no resucita (exige reactivar)": {
+      "pass": true,
+      "detail": "{'t0': 23699.60000000149, 'activated': 1, 'emitted_after_tick': 1, 'paused_at_9s': 1, 'paused_missed_en_pausa': 2, 'state_9999': 2, 'state_10000_sondeo_sin_ticks': 0, 'paused_missed_tras_caducar': 0, 'emitted_tras_caducar': 0, 'resume_tras_caducar': 0, 'emitted_tras_resume': 0, 'reactivated': 1, 'emitted_tras_reactivar': 1}"
+    },
+    "BEG-101 AC3: 10000 ciclos drenados cuadran (entregadas+perdidas=intentos)": {
+      "pass": true,
+      "detail": "{'attempts': 10000, 'delivered': 10000, 'emitted_delta': 10000, 'dropped_delta': 0, 'queued_end': 0}"
+    },
+    "BEG-101 AC3: 10000 ciclos saturados cuadran (64 en cola + 9936 perdidas)": {
+      "pass": true,
+      "detail": "{'attempts': 10000, 'emitted_delta': 64, 'dropped_delta': 9936, 'queued': 64, 'delivered_at_end': 64}"
     },
     "misma instancia abierta sin recargar (token y navegación únicos)": {
       "pass": true,
@@ -183,11 +244,11 @@
     },
     "coste tick con/sin observación medido": {
       "pass": true,
-      "detail": "sin=0.00085 ms con=0.00090 ms"
+      "detail": "sin=0.00080 ms con=0.00085 ms"
     }
   },
-  "summary": "contract=begira.sonda.geometry/1 verdict=PASS\nmatrix_pairs=6561 identical=6561 events_emitted=6561 events_dropped=0 foreign_events=0\noverhead_pct=7.43 elapsed_ms_without=0.875 elapsed_ms_with=0.940\nactivated_hot=true exclusion_ok=true paused_silent=true expired_silent=true resumed_emits=true\nqueue_capacity=64 queue_emitted=64 queue_drops=136 paused_missed=2 text_leaked=false\nsample_event={\"contract\":\"begira.sonda.geometry/1\",\"seq\":1,\"object_id\":\"obj-A\",\"measured_width\":268.8000000000001,\"measured_height\":20,\"box\":[0,0,268.8000000000001,20],\"container_width\":100,\"clipped\":true,\"tick\":1002}\nwasm_pass=1 checksum=160058825.280 runtime=browser warmup_passes=3 warmup_discarded=true overhead_pct=7.43 ms_without=0.875 ms_with=0.940",
+  "summary": "contract=begira.sonda.geometry/1 verdict=PASS\nmatrix_pairs=6561 identical=6561 events_emitted=6561 events_dropped=0 foreign_events=0\noverhead_pct=9.58 elapsed_ms_without=0.835 elapsed_ms_with=0.915\nactivated_hot=true exclusion_ok=true paused_silent=true paused_expired_ok=true expired_silent=true resumed_emits=true\nqueue_capacity=64 queue_emitted=64 queue_drops=136 paused_missed=2 text_leaked=false\nsample_event={\"contract\":\"begira.sonda.geometry/1\",\"seq\":1,\"object_id\":\"obj-A\",\"measured_width\":268.8000000000001,\"measured_height\":20,\"box\":[0,0,268.8000000000001,20],\"container_width\":100,\"clipped\":true,\"tick\":1002}\nwasm_pass=1 checksum=160058825.280 runtime=browser warmup_passes=3 warmup_discarded=true overhead_pct=9.58 ms_without=0.835 ms_with=0.915",
   "browser": "Chromium (Playwright, navegador local /tmp/beg026-pw-browsers)",
-  "url": "http://127.0.0.1:46517/index.html",
+  "url": "http://127.0.0.1:43423/index.html",
   "verdict": "PASS"
 }
