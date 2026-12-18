@@ -36,3 +36,6 @@ Thumbs.db
 
 # BEG-037: herramientas de laboratorio descargadas (whamm), nunca commitear
 .lab-tools/
+
+# BEG-118: TMPDIR de medición local del worktree
+.tmp/
