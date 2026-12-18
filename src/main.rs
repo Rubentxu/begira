@@ -42,6 +42,7 @@ mod ax;
 #[allow(dead_code)]
 mod atspi;
 mod acp;
+mod capsule;
 mod channel_compare;
 mod client;
 mod clipping;

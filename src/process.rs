@@ -255,7 +255,9 @@ impl ObservedIdentity {
     /// desconocida en vez de transcribirse con pérdida.
     pub fn to_json(&self) -> String {
         let mut out = String::from("{");
-        out.push_str(&opt_str_json("app_name", self.app_name.as_deref()));
+        // Los `opt_*_json` anteponen su coma separadora: el
+        // primer campo la pierde para no emitir `{,…}`.
+        out.push_str(opt_str_json("app_name", self.app_name.as_deref()).trim_start_matches(','));
         out.push_str(&opt_str_json("window_id", self.window_id.as_deref()));
         out.push_str(&format!(",\"pid\":{}", self.process.pid));
         out.push_str(&opt_u64_json("generation", self.generation()));
@@ -1813,6 +1815,7 @@ mod tests {
         assert!(json.contains("\"generation\":777"), "{json}");
         // Y la identidad completa se declara con todos sus campos.
         let json = a.to_json();
+        assert!(json.starts_with("{\"app_name\""), "JSON válido: {json}");
         assert!(json.contains("\"app_name\":\"ensayo-gtk\""), "{json}");
         assert!(json.contains("\"window_id\":\"ventana-1\""), "{json}");
         assert!(json.contains("\"pid\":4242"), "{json}");

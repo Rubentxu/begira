@@ -1810,6 +1810,28 @@ impl Inner {
     /// Sin contenido de red ni secretos: solo sale lo que los
     /// productores ya saneados exponen.
     fn health_explain(&self) -> (u16, &'static str, String) {
+        (200, "OK", self.build_health_explanation().to_json())
+    }
+
+    /// `GET /v1/capsule` (BEG-124): cápsula de situación para
+    /// agentes construida desde la misma explicación de salud
+    /// que `/v1/health`, ligada a la instancia de esta sesión.
+    /// Sin resúmenes del flight recorder aprobados en esta
+    /// superficie: la cápsula lo declara ausente
+    /// (`fragment_not_approved`), nunca lo fabrica.
+    fn capsule_explain(&self) -> (u16, &'static str, String) {
+        let explanation = self.build_health_explanation();
+        let raw_context_bytes = explanation.to_json().len();
+        let capsule = crate::capsule::build(crate::capsule::CapsuleInputs {
+            health: &explanation,
+            session_instance: &self.instance,
+            raw_context_bytes,
+            approved_evidence: None,
+        });
+        (200, "OK", capsule.to_json())
+    }
+
+    fn build_health_explanation(&self) -> crate::health::HealthExplanation {
         let (identity, observation) = {
             let guard = self.process.lock().unwrap();
             match guard.as_ref() {
@@ -1860,7 +1882,7 @@ impl Inner {
             obi: Some((store.obi_config(), &counters, crate::obi::monotonic_now_ms())),
         });
         drop(store);
-        (200, "OK", explanation.to_json())
+        explanation
     }
 
     /// `POST /remote/invite?...` (BEG-036, solo socket local):
@@ -3166,6 +3188,7 @@ fn respond(
         Some(Route::TraceExplain) => inner.otlp_explain(&req.target),
         Some(Route::ObiStatus) => inner.obi_status(),
         Some(Route::Health) => inner.health_explain(),
+        Some(Route::Capsule) => inner.capsule_explain(),
         Some(Route::Screen) => match &inner.screen {
             None => (
                 409,
