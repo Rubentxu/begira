@@ -97,7 +97,7 @@ mod turn;
 mod uat;
 mod wasmrules;
 mod web_delegate;
-#[allow(dead_code)] // motor puro consumido por tests; el borde PipeWire real es paso siguiente declarado
+#[allow(dead_code)] // motor puro + borde PipeWire BEG-146 (sonda, puerta de gesto y CaptureEdge); el stream real sin gesto humano sigue NOT_RUN declarado en wayland.rs
 mod wayland;
 mod voice;
 mod webmcp;
@@ -171,8 +171,9 @@ fn main() {
         // camino de teclas a la PTY, revalidado antes de cada efecto).
         Some("turn") => cmd_turn(&args[1..]),
         Some("screen") => cmd_screen(&args[1..]),
-        // BEG-130: sonda real del portal Wayland (sin pedir captura);
-        // sin portal queda cobertura ausente declarada en el JSON.
+        // BEG-130/BEG-146: sonda real del portal Wayland y puerta
+        // del borde PipeWire; sin portal/gesto queda NOT_RUN por vía
+        // en el JSON, jamás una captura fingida.
         Some("wayland") => cmd_wayland(&args[1..]),
         // BEG-132: sonda de percepcion especializada (sin llamar
         // a ningun modelo); lo no corrido se declara NOT_RUN.
@@ -2421,15 +2422,46 @@ fn cmd_discard(args: &[String]) -> i32 {
     }
 }
 
-/// `begira wayland` (BEG-130): sonda acotada del portal de escritorio
-/// de esta sesión. No pide captura ni consentimiento: si el portal
-/// falta o no responde, el JSON declara la cobertura ausente con su
-/// motivo (salida 1); si responde, declara presencia sin fingir frame
-/// capturado (salida 0).
+/// `begira wayland` (BEG-130/BEG-146): sonda acotada del portal de
+/// escritorio de esta sesión y puerta del borde PipeWire real. Sin
+/// pedir captura ni consentimiento en `--probe` (defecto): si el
+/// portal falta o no responde, el JSON declara la cobertura ausente
+/// con su motivo (salida 1); si responde, declara presencia sin
+/// fingir frame capturado (salida 0). Con `--capture` evalúa la vía
+/// real por puertas —portal, socket PipeWire, gesto humano— y
+/// declara `NOT_RUN` con el motivo exacto de la primera que falta
+/// (salida 1); con `--capture --abrir-sesion` (solo ejecución
+/// atendida por la persona) crea además la sesión real del portal
+/// con tokens validados y devuelve su handle, todavía sin captura:
+/// el diálogo de concesión y el consumo del nodo PipeWire quedan
+/// NOT_RUN declarados en `wayland::borde` hasta que una persona los
+/// ejecute. Detectar el portal jamás se presenta como cobertura.
 fn cmd_wayland(args: &[String]) -> i32 {
+    let uso = "uso: begira wayland [--probe|--capture [--abrir-sesion]]  \
+               (sonda del portal Wayland y puerta PipeWire; sin gesto humano la captura es NOT_RUN)";
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
-        eprintln!("uso: begira wayland [--probe]  (sonda del portal Wayland; sin captura)");
+        eprintln!("{uso}");
         return 2;
+    }
+    let capture = args.iter().any(|a| a == "--capture");
+    let open_session = args.iter().any(|a| a == "--abrir-sesion");
+    let probe_only = args.iter().any(|a| a == "--probe");
+    let known = |a: &String| matches!(a.as_str(), "--probe" | "--capture" | "--abrir-sesion");
+    if args.iter().any(|a| !known(a)) || (open_session && !capture) || (probe_only && capture) {
+        eprintln!("{uso}");
+        return 2;
+    }
+    if capture {
+        let report = wayland::borde::attempt_capture(open_session);
+        println!("{}", wayland::borde::render_capture_json(&report));
+        // Sesión real creada = contacto honesto con el portal, no
+        // captura: sale 0 solo en ese estado y el JSON lo dice con
+        // verdict NOT_RUN y capture_state awaiting_human_gesture.
+        return if report.capture_state == "session_opened_awaiting_human_gesture" {
+            0
+        } else {
+            1
+        };
     }
     let probe = wayland::probe_portal();
     println!("{}", wayland::render_probe_json(&probe));

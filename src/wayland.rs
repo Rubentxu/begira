@@ -33,13 +33,51 @@
 //!   ⇒ cobertura ausente declarada, nunca un doble presentado como
 //!   real.
 //!
-//! **Límites declarados.** El transporte PipeWire (stream `spa`,
-//! negociación de formatos, DMA-BUF) y el diálogo de consentimiento
-//! del compositor quedan fuera de este módulo: [`FrameSample`] es la
-//! costura entre ese borde y el motor de deltas; alimentarla desde un
-//! stream real exige el cliente del portal y el clic de la persona.
-//! Hasta que esa pasada exista, la captura real es `NOT_RUN` y la
-//! cobertura honesta es la de la sonda: presente ≠ frame capturado.
+//! **Borde PipeWire real (BEG-146): contrato público.** La vía real
+//! es, en orden: (1) sonda de sesión/bus/portal ([`probe_portal`])
+//! más socket PipeWire (`$XDG_RUNTIME_DIR/pipewire-0`); (2)
+//! `CreateSession` D-Bus del ScreenCast con tokens validados en
+//! local ([`build_create_session_call`]: ambos tokens obligatorios
+//! — sin `session_handle_token` el frontend del portal aborta, como
+//! se observó en el sondeo de BEG-146 — y ningún token inválido
+//! llega jamás al portal); (3) **gesto humano**:
+//! `SelectSources`/`Start` muestran el diálogo del compositor y solo
+//! la persona concede o deniega — este módulo nunca lo simula ni lo
+//! declara obtenido; (4) con la concesión, el sello nace de la
+//! sesión del portal y el nodo PipeWire
+//! ([`grant_from_start_response`]) y [`CaptureEdge::open`] da
+//! consentimiento al motor; (5) cada buffer del stream entra por
+//! [`CaptureEdge::push_buffer_rgba`] (réplica exacta de la costura
+//! `tile_hashes_rgba` → [`FrameSample`] → [`WaylandWatch::ingest_timed`]);
+//! (6) revocar —la persona, el portal (códigos de respuesta 1/2 en
+//! [`CaptureEdge::on_start_response`]) o el borde local
+//! ([`CaptureEdge::revoke`])— cierra el borde, borra baseline y aro
+//! y todo buffer posterior se rechaza **y se cuenta**: la captura
+//! se detiene de forma demostrable en los contadores, no por
+//! silencio. Sin portal, sin socket PipeWire o sin gesto, la
+//! capacidad queda `NOT_RUN` por vía con su motivo
+//! ([`CaptureReport`]: `portal_absent`, `pipewire_absent`,
+//! `awaiting_human_gesture`) y el resto del producto sigue: sondear
+//! e intentar nunca conceden cobertura.
+//!
+//! **Límites declarados (BEG-146).** Implementado y probado: sonda
+//! extendida con el socket PipeWire, puerta pura
+//! ([`capture_gate`]), constructores/validadores de la llamada al
+//! portal, parseo del texto-variant de `gdbus` (handle de sesión y
+//! nodo primario), borde [`CaptureEdge`] con su revocación
+//! demostrable y el informe `NOT_RUN` por vía con CLI
+//! (`begira wayland --capture`, y `--abrir-sesion` atendido para
+//! crear la sesión real). **NOT_RUN con bloqueo exacto:** el
+//! diálogo con gesto humano (no había persona eligiendo fuente en
+//! la sesión de verificación: `awaiting_human_gesture`), la
+//! apertura viva de sesión en esa misma sesión (tras abortar el
+//! portal una vez con token incompleto, no se repitió: su primera
+//! ejecución real debe ser atendida) y el consumo del nodo
+//! PipeWire tras `OpenPipeWireRemote` (stream `spa`/DMA-BUF: ese
+//! transporte no se ejecutó; los buffers que el borde acepta hoy
+//! llegan en las pruebas como **dobles sintéticos etiquetados**,
+//! nunca presentados como captura real). Presente ≠ frame
+//! capturado, igual que en BEG-130.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -596,6 +634,10 @@ pub struct ProbeReport {
     pub portal_ping: Option<bool>,
     /// Versión anunciada de la interfaz Screencast, si se leyó.
     pub screencast_version: Option<u64>,
+    /// BEG-146: socket PipeWire de la sesión presente en disco
+    /// (`pipewire-0` en `XDG_RUNTIME_DIR`). Presente tampoco es
+    /// captura: sin sesión del portal concedida no hay nodo.
+    pub pipewire_socket_present: bool,
     /// `"present"` o `"absent"` (con `absent_reason`).
     pub coverage: &'static str,
     pub absent_reason: Option<String>,
@@ -608,6 +650,16 @@ fn bus_socket_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(format!("/run/user/{}", libc_uid()))))?;
     Some(runtime.join("bus"))
+}
+
+/// Socket del servidor PipeWire de sesión (BEG-146: la segunda
+/// pata de la vía real, junto al portal). Mismo cálculo de runtime
+/// que el bus; solo comprueba presencia en disco.
+fn pipewire_socket_path() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(format!("/run/user/{}", libc_uid()))))?;
+    Some(runtime.join("pipewire-0"))
 }
 
 // Sin crate libc: `id -u` vía USER no es fiable; se lee de /proc.
@@ -623,17 +675,20 @@ fn libc_uid() -> u32 {
         .unwrap_or(0)
 }
 
-/// Ejecuta `gdbus` con timeout duro (mata al hijo si no sale): la
-/// sonda nunca cuelga esperando a un portal mudo.
-fn gdbus_call(args: &[&str], timeout: Duration) -> Option<String> {
+/// Ejecuta `gdbus call --session <args>` con timeout duro (mata al
+/// hijo si no sale): la sonda nunca cuelga esperando a un portal
+/// mudo. BEG-146: versión con detalle — en error devuelve el texto
+/// de `stderr` acotado (el motivo va al informe `NOT_RUN`, jamás se
+/// traga); [`gdbus_call`] conserva la envoltura `Option` de BEG-130.
+fn gdbus_call_detailed(args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut child = Command::new("gdbus")
         .args(["call", "--session"])
         .args(args.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .ok()?;
+        .map_err(|e| format!("gdbus_spawn:{e}"))?;
     let start = Instant::now();
     let mut success = false;
     loop {
@@ -646,22 +701,35 @@ fn gdbus_call(args: &[&str], timeout: Duration) -> Option<String> {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return Err(format!("gdbus_timeout:{timeout:?}"));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => return None,
+            Err(e) => return Err(format!("gdbus_wait:{e}")),
         }
     }
-    if !success {
-        return None;
-    }
+    use std::io::Read;
     let mut out = String::new();
     if let Some(mut stdout) = child.stdout.take() {
-        use std::io::Read;
-        let _ = stdout.read_to_string(&mut out);
+        let _ = stdout.take(8192).read_to_string(&mut out);
     }
-    Some(out)
+    if !success {
+        let mut err = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.take(2048).read_to_string(&mut err);
+        }
+        let err = err.trim();
+        return Err(if err.is_empty() {
+            "gdbus_exit_failure".to_string()
+        } else {
+            format!("gdbus_error:{err}")
+        });
+    }
+    Ok(out)
+}
+
+fn gdbus_call(args: &[&str], timeout: Duration) -> Option<String> {
+    gdbus_call_detailed(args, timeout).ok()
 }
 
 /// Sonda real y acotada del portal en esta sesión. Sin `gdbus` o sin
@@ -670,6 +738,9 @@ pub fn probe_portal() -> ProbeReport {
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty());
     let session_type = std::env::var("XDG_SESSION_TYPE").ok().filter(|s| !s.is_empty());
     let bus_socket_present = bus_socket_path()
+        .map(|p| p.exists())
+        .unwrap_or(false);
+    let pipewire_socket_present = pipewire_socket_path()
         .map(|p| p.exists())
         .unwrap_or(false);
     let mut ping: Option<bool> = None;
@@ -726,6 +797,7 @@ pub fn probe_portal() -> ProbeReport {
         bus_socket_present,
         portal_ping: ping,
         screencast_version: version,
+        pipewire_socket_present,
         coverage,
         absent_reason,
         note: "portal presente no es captura: sin consentimiento del portal no hay frame",
@@ -782,6 +854,10 @@ pub fn render_probe_json(probe: &ProbeReport) -> String {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "null".to_string())
     ));
+    s.push_str(&format!(
+        ",\"pipewire_socket_present\":{}",
+        probe.pipewire_socket_present
+    ));
     s.push_str(",\"note\":");
     s.push('"');
     json_escape_into(&mut s, probe.note);
@@ -819,6 +895,500 @@ pub fn render_watch_json(watch: &WaylandWatch) -> String {
         watch.fps_window()
     ));
     s
+}
+
+/// BEG-146 — Borde PipeWire real: puerta de captura, llamada
+/// `CreateSession` validada y [`CaptureEdge`] hacia el motor.
+///
+/// Todo lo de esta sección es std-only y reutiliza el ejecutor
+/// `gdbus` acotado de la sonda: sin dependencias nuevas y con
+/// `--locked` intacto. Las funciones impuras son solo la sonda y
+/// [`attempt_capture`]; el resto es puro y se prueba sin tocar el
+/// portal real (los textos `gdbus` de las pruebas son dobles
+/// etiquetados como tales).
+pub mod borde {
+    use super::{
+        gdbus_call_detailed, opt_str_json, DeltaReport, FrameSample, ProbeReport, RejectReason,
+        Seal, WaylandWatch, Duration,
+    };
+
+    /// Puerta previa a cualquier diálogo: qué vía falta, si falta
+    /// alguna. Pura sobre el informe de sonda (probable en tests sin
+    /// entorno). Portal presente y socket PipeWire presente son
+    /// necesarios, jamás suficientes: el gesto humano va después.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum CaptureGate {
+        /// El portal no respondió: vía `portal_absent`.
+        PortalAbsent(String),
+        /// Sin socket `pipewire-0`: vía `pipewire_absent`.
+        PipeWireAbsent,
+        /// Portal y PipeWire alcanzables; falta el gesto humano.
+        ReadyForHumanGesture,
+    }
+
+    impl CaptureGate {
+        pub fn state_str(&self) -> &'static str {
+            match self {
+                CaptureGate::PortalAbsent(_) => "portal_absent",
+                CaptureGate::PipeWireAbsent => "pipewire_absent",
+                CaptureGate::ReadyForHumanGesture => "awaiting_human_gesture",
+            }
+        }
+        pub fn reason(&self) -> Option<String> {
+            match self {
+                CaptureGate::PortalAbsent(r) => Some(format!("portal_absent:{r}")),
+                CaptureGate::PipeWireAbsent => {
+                    Some("pipewire_absent:pipewire_socket_absent".to_string())
+                }
+                CaptureGate::ReadyForHumanGesture => Some("human_gesture_required".to_string()),
+            }
+        }
+    }
+
+    pub fn capture_gate(probe: &ProbeReport) -> CaptureGate {
+        if probe.coverage != "present" {
+            return CaptureGate::PortalAbsent(
+                probe
+                    .absent_reason
+                    .clone()
+                    .unwrap_or_else(|| "portal_unresponsive".to_string()),
+            );
+        }
+        if !probe.pipewire_socket_present {
+            return CaptureGate::PipeWireAbsent;
+        }
+        CaptureGate::ReadyForHumanGesture
+    }
+
+    /// Token de portal válido en local: no vacío, ≤64 caracteres y
+    /// solo `[A-Za-z0-9_]`. Un token inválido se rechaza aquí y
+    /// nunca llega al portal (BEG-146: un `CreateSession` sin token
+    /// de sesión hizo abortar el frontend de xdg-desktop-portal en
+    /// el sondeo; el portal se auto-reinició por activación D-Bus).
+    pub fn valid_portal_token(token: &str) -> bool {
+        !token.is_empty()
+            && token.len() <= 64
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    /// Argumentos (tras `gdbus`) de `ScreenCast.CreateSession` con
+    /// AMBOS tokens obligatorios y validados; `None` si alguno es
+    /// inválido — sin llamada, sin efecto sobre el portal. Puro:
+    /// construir la llamada no toca la sesión.
+    pub fn build_create_session_call(
+        handle_token: &str,
+        session_token: &str,
+    ) -> Option<Vec<String>> {
+        if !valid_portal_token(handle_token) || !valid_portal_token(session_token) {
+            return None;
+        }
+        Some(vec![
+            "call".to_string(),
+            "--session".to_string(),
+            "--dest".to_string(),
+            "org.freedesktop.portal.Desktop".to_string(),
+            "--object-path".to_string(),
+            "/org/freedesktop/portal/desktop".to_string(),
+            "--method".to_string(),
+            "org.freedesktop.portal.ScreenCast.CreateSession".to_string(),
+            format!("{{'handle_token': <'{handle_token}'>, 'session_handle_token': <'{session_token}'>}}"),
+        ])
+    }
+
+    /// Extrae el primer object-path entrecomillado de la salida
+    /// textual de `gdbus` (p. ej. el handle de sesión devuelto por
+    /// `CreateSession`). Puro; texto sin path ⇒ `None`.
+    pub fn parse_object_path(gdbus_out: &str) -> Option<String> {
+        let mut rest = gdbus_out;
+        loop {
+            let start = rest.find('\'')?;
+            rest = &rest[start + 1..];
+            let end = rest.find('\'')?;
+            let candidate = &rest[..end];
+            if candidate.starts_with("/org/") {
+                return Some(candidate.to_string());
+            }
+            rest = &rest[end + 1..];
+        }
+    }
+
+    /// Nodo PipeWire primario de una respuesta `Start` textual de
+    /// `gdbus`: el primer `uint32 <n>` (el de la primera tupla de
+    /// `streams`). Limitación declarada: es parseo del texto-variant
+    /// de este borde `gdbus`, no del protocolo D-Bus por cable; si
+    /// el formato cambia, devuelve `None` y no se concede nada.
+    pub fn parse_primary_node_id(gdbus_out: &str) -> Option<u32> {
+        let bytes = gdbus_out.as_bytes();
+        let needle = b"uint32";
+        let mut i = 0usize;
+        while i + needle.len() <= bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let mut j = i + needle.len();
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    let start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    return gdbus_out[start..j].parse::<u32>().ok();
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Sello nacido de una concesión real del portal: sesión =
+    /// handle devuelto por `CreateSession`, ventana = nodo
+    /// PipeWire (`node:<id>`). Solo se construye tras un `Start`
+    /// concedido (código 0) y con nodo parseable; en cualquier otro
+    /// caso `None` — jamás un sello inventado.
+    pub fn grant_from_start_response(
+        session_handle: &str,
+        start_response_text: &str,
+    ) -> Option<(Seal, u32)> {
+        let node_id = parse_primary_node_id(start_response_text)?;
+        let seal = Seal::new(session_handle, &format!("node:{node_id}"));
+        if seal.is_valid() {
+            Some((seal, node_id))
+        } else {
+            None
+        }
+    }
+
+    /// Rechazo del borde. Todo rechazo se cuenta en el borde o en
+    /// el motor; ninguno se disfraza de frame.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum EdgeReject {
+        /// El borde no está abierto (nunca se abrió o fue revocado):
+        /// el buffer no entra al motor.
+        Closed,
+        /// Buffer inconsistente (dimensiones/stride sobre el máximo):
+        /// no se redujo a hashes.
+        BadBuffer,
+        /// El portal denegó o terminó (código de respuesta ≠ 0):
+        /// ninguna concesión se deriva de una denegación.
+        PortalDenied(u32),
+        /// El motor rechazó el frame ya reducido.
+        Processor(RejectReason),
+    }
+
+    /// Estado del borde de captura.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum EdgeState {
+        Closed,
+        AwaitingHumanGesture,
+        Open { seal: Seal, node_id: u32 },
+        Revoked(String),
+    }
+
+    impl EdgeState {
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                EdgeState::Closed => "closed",
+                EdgeState::AwaitingHumanGesture => "awaiting_human_gesture",
+                EdgeState::Open { .. } => "open",
+                EdgeState::Revoked(_) => "revoked",
+            }
+        }
+    }
+
+    /// Borde entre el stream PipeWire y [`WaylandWatch`]: posee el
+    /// motor, aplica el consentimiento como puerta y alimenta el
+    /// procesador solo con buffers posteriores a una concesión.
+    /// Revocar detiene de forma demostrable: limpia lo retenido en
+    /// el motor y cuenta cada buffer posterior rechazado por
+    /// cerrado, con `frames_accepted` congelado.
+    #[derive(Debug)]
+    pub struct CaptureEdge {
+        watch: WaylandWatch,
+        state: EdgeState,
+        seq: u64,
+        pub buffers_received: u64,
+        pub buffers_rejected_closed: u64,
+        pub buffers_rejected_bad: u64,
+    }
+
+    impl Default for CaptureEdge {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl CaptureEdge {
+        pub fn new() -> CaptureEdge {
+            CaptureEdge {
+                watch: WaylandWatch::new(),
+                state: EdgeState::Closed,
+                seq: 0,
+                buffers_received: 0,
+                buffers_rejected_closed: 0,
+                buffers_rejected_bad: 0,
+            }
+        }
+
+        pub fn state(&self) -> &EdgeState {
+            &self.state
+        }
+
+        pub fn watch(&self) -> &WaylandWatch {
+            &self.watch
+        }
+
+        /// Marca el borde en espera del gesto (sesión creada o a
+        /// punto de crearse; todavía sin consentimiento y sin
+        /// frames): ningún buffer entra en este estado.
+        pub fn mark_awaiting_human_gesture(&mut self) {
+            if !matches!(self.state, EdgeState::Open { .. }) {
+                self.state = EdgeState::AwaitingHumanGesture;
+            }
+        }
+
+        /// Apertura tras concesión: da el consentimiento al motor
+        /// con el sello del portal. Un sello inválido no abre nada.
+        pub fn open(&mut self, seal: Seal, node_id: u32) -> bool {
+            if !seal.is_valid() {
+                return false;
+            }
+            if !self.watch.grant(seal.clone()) {
+                return false;
+            }
+            self.seq = 0;
+            self.state = EdgeState::Open { seal, node_id };
+            true
+        }
+
+        /// Respuesta del portal a `Start` (código D-Bus: 0 =
+        /// concedido, 1 = usuario canceló, 2 = la sesión terminó).
+        /// Solo el 0 con streams parseables abre; 1/2 revocan con
+        /// motivo y cualquier otro código revoca como error del
+        /// portal. Una denegación jamás abre.
+        pub fn on_start_response(
+            &mut self,
+            code: u32,
+            session_handle: &str,
+            response_text: &str,
+        ) -> Result<Seal, EdgeReject> {
+            if code != 0 {
+                let reason = match code {
+                    1 => "user_cancelled".to_string(),
+                    2 => "portal_session_ended".to_string(),
+                    other => format!("portal_error:{other}"),
+                };
+                self.revoke(&reason);
+                return Err(EdgeReject::PortalDenied(code));
+            }
+            match grant_from_start_response(session_handle, response_text) {
+                Some((seal, node_id)) => {
+                    let seal = seal.clone();
+                    if self.open(seal.clone(), node_id) {
+                        Ok(seal)
+                    } else {
+                        Err(EdgeReject::PortalDenied(code))
+                    }
+                }
+                None => {
+                    self.revoke("portal_response_without_streams");
+                    Err(EdgeReject::PortalDenied(code))
+                }
+            }
+        }
+
+        /// Revocación: cierra el borde y borra baseline y aro en el
+        /// motor (retención revocable). A partir de aquí el
+        /// procesador no acepta nada hasta una concesión nueva.
+        pub fn revoke(&mut self, reason: &str) {
+            self.watch.revoke(reason);
+            self.state = EdgeState::Revoked(reason.trim().to_string());
+        }
+
+        /// Entrada de un buffer RGBA del stream: lo reduce a hashes
+        /// por tile y lo ingiere temporizado en el motor. Sin
+        /// apertura no hay frame (rechazo contado); buffer
+        /// inconsistente: rechazo contado sin tocar el motor.
+        pub fn push_buffer_rgba(
+            &mut self,
+            width_px: u32,
+            height_px: u32,
+            pixels: &[u8],
+            stride: usize,
+            mono_ns: u64,
+        ) -> Result<DeltaReport, EdgeReject> {
+            self.buffers_received += 1;
+            let seal = match &self.state {
+                EdgeState::Open { seal, .. } => seal.clone(),
+                _ => {
+                    self.buffers_rejected_closed += 1;
+                    return Err(EdgeReject::Closed);
+                }
+            };
+            let hashes = match super::tile_hashes_rgba(width_px, height_px, pixels, stride) {
+                Some(h) => h,
+                None => {
+                    self.buffers_rejected_bad += 1;
+                    return Err(EdgeReject::BadBuffer);
+                }
+            };
+            self.seq += 1;
+            let frame = FrameSample {
+                seal,
+                seq: self.seq,
+                width_px,
+                height_px,
+                tile_hashes: hashes,
+                mono_ns,
+            };
+            self.watch
+                .ingest_timed(&frame)
+                .map_err(EdgeReject::Processor)
+        }
+    }
+
+    /// Informe de un intento de captura real (`begira wayland
+    /// --capture`). `verdict` es `NOT_RUN` en este incremento
+    /// siempre: ni la sesión abierta ni el portal presente son una
+    /// captura; solo un stream concedido moviendo
+    /// `frames_accepted` dejaría de serlo, y exige el gesto humano.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CaptureReport {
+        pub verdict: &'static str,
+        pub capture_state: String,
+        pub reason: Option<String>,
+        pub portal_coverage: String,
+        pub pipewire_socket_present: bool,
+        pub session_handle: Option<String>,
+        pub node_id: Option<u32>,
+        pub frames_accepted: u64,
+        pub note: &'static str,
+    }
+
+    pub fn render_capture_json(report: &CaptureReport) -> String {
+        let mut s = String::from("{");
+        s.push_str("\"verdict\":");
+        s.push('"');
+        super::json_escape_into(&mut s, report.verdict);
+        s.push_str("\",\"capture_state\":");
+        s.push('"');
+        super::json_escape_into(&mut s, &report.capture_state);
+        s.push_str("\",\"reason\":");
+        opt_str_json(&mut s, &report.reason);
+        s.push_str(",\"portal_coverage\":");
+        s.push('"');
+        super::json_escape_into(&mut s, &report.portal_coverage);
+        s.push('"');
+        s.push_str(&format!(
+            ",\"pipewire_socket_present\":{}",
+            report.pipewire_socket_present
+        ));
+        s.push_str(",\"session_handle\":");
+        opt_str_json(&mut s, &report.session_handle);
+        s.push_str(&format!(
+            ",\"node_id\":{}",
+            report
+                .node_id
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "null".to_string())
+        ));
+        s.push_str(&format!(
+            ",\"frames_accepted\":{},\"note\":",
+            report.frames_accepted
+        ));
+        s.push('"');
+        super::json_escape_into(&mut s, report.note);
+        s.push_str("\"}");
+        s
+    }
+
+    /// Intento de captura real acotado. Sin portal o sin socket
+    /// PipeWire: `NOT_RUN` por vía, sin tocar D-Bus más allá de la
+    /// sonda. Con ambos: espera el gesto humano — NO dispara el
+    /// diálogo (`SelectSources`/`Start`) en esta pasada; solo con
+    /// `open_session` (ejecución atendida por la persona) crea la
+    /// sesión real con `CreateSession` validado y devuelve su
+    /// handle para el paso siguiente. Nunca devuelve frames: el
+    /// consumo del nodo tras la concesión es el paso NOT_RUN
+    /// declarado en la cabecera del módulo.
+    pub fn attempt_capture(open_session: bool) -> CaptureReport {
+        let probe = super::probe_portal();
+        let base = CaptureReport {
+            verdict: "NOT_RUN",
+            capture_state: String::new(),
+            reason: None,
+            portal_coverage: probe.coverage.to_string(),
+            pipewire_socket_present: probe.pipewire_socket_present,
+            session_handle: None,
+            node_id: None,
+            frames_accepted: 0,
+            note: "captura real NOT_RUN: portal presente no es frame; sin gesto humano no hay stream",
+        };
+        match capture_gate(&probe) {
+            CaptureGate::PortalAbsent(r) => CaptureReport {
+                capture_state: "portal_absent".to_string(),
+                reason: Some(format!("portal_absent:{r}")),
+                ..base
+            },
+            CaptureGate::PipeWireAbsent => CaptureReport {
+                capture_state: "pipewire_absent".to_string(),
+                reason: Some("pipewire_absent:pipewire_socket_absent".to_string()),
+                ..base
+            },
+            CaptureGate::ReadyForHumanGesture => {
+                if !open_session {
+                    CaptureReport {
+                        capture_state: "awaiting_human_gesture".to_string(),
+                        reason: Some("human_gesture_required".to_string()),
+                        ..base
+                    }
+                } else {
+                    attempt_open_session(base)
+                }
+            }
+        }
+    }
+
+    fn attempt_open_session(mut report: CaptureReport) -> CaptureReport {
+        let pid = std::process::id();
+        let handle_token = format!("begira146_{pid}");
+        let session_token = format!("begira146_{pid}_s");
+        let argv = match build_create_session_call(&handle_token, &session_token) {
+            Some(a) => a,
+            None => {
+                report.capture_state = "session_create_failed".to_string();
+                report.reason =
+                    Some("session_create_failed:local_token_validation".to_string());
+                return report;
+            }
+        };
+        let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+        // gdbus_call_detailed ya añade `call --session`: se salta el
+        // prefijo duplicado construido para lectura pública.
+        let tail = &refs[2..];
+        match gdbus_call_detailed(tail, Duration::from_secs(5)) {
+            Ok(out) => match parse_object_path(&out) {
+                Some(handle) => {
+                    report.capture_state = "session_opened_awaiting_human_gesture".to_string();
+                    report.reason = Some("human_gesture_required".to_string());
+                    report.session_handle = Some(handle);
+                    report
+                }
+                None => {
+                    report.capture_state = "session_create_failed".to_string();
+                    report.reason =
+                        Some("session_create_failed:handle_not_parseable".to_string());
+                    report
+                }
+            },
+            Err(detail) => {
+                report.capture_state = "session_create_failed".to_string();
+                report.reason = Some(format!("session_create_failed:{detail}"));
+                report
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1111,5 +1681,255 @@ mod tests {
         assert_eq!(w.frames_accepted, 120);
         assert_eq!(w.latency.count, 120);
         assert!((w.fps_window() - 60.0).abs() < 1.0);
+    }
+
+    // ── BEG-146: borde PipeWire (dobles etiquetados) ──────────────
+    // Todo lo de abajo usa DOBLES sintéticos declarados: buffers
+    // inventados y textos `gdbus` de fixture. Ningún test toca el
+    // portal real más allá de la sonda de solo lectura de BEG-130
+    // ni abre sesiones: la vía real sin gesto está NOT_RUN.
+
+    fn probe_fixture(coverage: &str, absent: Option<&str>, pw: bool) -> ProbeReport {
+        ProbeReport {
+            wayland_display: Some("wayland-1".to_string()),
+            session_type: Some("wayland".to_string()),
+            bus_socket_present: coverage == "present",
+            portal_ping: if coverage == "present" {
+                Some(true)
+            } else {
+                None
+            },
+            screencast_version: Some(6),
+            pipewire_socket_present: pw,
+            coverage: if coverage == "present" { "present" } else { "absent" },
+            absent_reason: absent.map(|s| s.to_string()),
+            note: "portal presente no es captura: sin consentimiento del portal no hay frame",
+        }
+    }
+
+    fn buffer_doble(wpx: usize, hpx: usize, valor: u8) -> Vec<u8> {
+        vec![valor; wpx * 4 * hpx]
+    }
+
+    #[test]
+    fn puerta_captura_clasifica_cada_via_sin_conceder() {
+        use super::borde::{capture_gate, CaptureGate};
+        // Sin portal: NOT_RUN portal_absent con su motivo, aunque
+        // PipeWire exista.
+        let g = capture_gate(&probe_fixture("absent", Some("portal_unresponsive"), true));
+        assert_eq!(g, CaptureGate::PortalAbsent("portal_unresponsive".to_string()));
+        assert_eq!(g.state_str(), "portal_absent");
+        assert_eq!(g.reason().as_deref(), Some("portal_absent:portal_unresponsive"));
+        // Portal sin PipeWire: NOT_RUN pipewire_absent.
+        let g = capture_gate(&probe_fixture("present", None, false));
+        assert_eq!(g, CaptureGate::PipeWireAbsent);
+        assert_eq!(g.state_str(), "pipewire_absent");
+        // Ambos presentes: solo la espera del gesto; jamás "open".
+        let g = capture_gate(&probe_fixture("present", None, true));
+        assert_eq!(g, CaptureGate::ReadyForHumanGesture);
+        assert_eq!(g.state_str(), "awaiting_human_gesture");
+        assert_eq!(g.reason().as_deref(), Some("human_gesture_required"));
+    }
+
+    #[test]
+    fn tokens_invalidos_nunca_llegan_al_portal() {
+        use super::borde::{build_create_session_call, valid_portal_token};
+        // La lección de BEG-146: token de sesión ausente/inválido se
+        // rechaza en local; construir la llamada es puro y sin
+        // efecto sobre el portal.
+        assert!(valid_portal_token("begira146_1"));
+        assert!(!valid_portal_token(""));
+        assert!(!valid_portal_token("con espacio"));
+        assert!(!valid_portal_token("con/comilla'"));
+        assert!(!valid_portal_token(&"x".repeat(65)));
+        assert_eq!(build_create_session_call("", "s1"), None);
+        assert_eq!(build_create_session_call("h1", ""), None);
+        assert_eq!(build_create_session_call("h1", "mal token"), None);
+        let argv = build_create_session_call("begira146_1", "begira146_1_s").expect("tokens ok");
+        assert!(argv.join(" ").contains("org.freedesktop.portal.ScreenCast.CreateSession"));
+        assert!(argv.join(" ").contains("'session_handle_token': <'begira146_1_s'>"));
+        assert!(argv.join(" ").contains("'handle_token': <'begira146_1'>"));
+    }
+
+    #[test]
+    fn parseo_doble_de_respuestas_gdbus_del_portal() {
+        use super::borde::{grant_from_start_response, parse_object_path, parse_primary_node_id};
+        // Fixtures DOBLES con la forma textual de `gdbus`.
+        let creacion = "objectpath '/org/freedesktop/portal/desktop/request/2_99/begira146_1'";
+        assert_eq!(
+            parse_object_path(creacion).as_deref(),
+            Some("/org/freedesktop/portal/desktop/request/2_99/begira146_1")
+        );
+        assert_eq!(parse_object_path("sin path aqui"), None);
+        let start = "{'streams': <[(uint32 42, {'size': <(1920, 1080)>})]>, 'restore_token': <'tok_doble'>}";
+        assert_eq!(parse_primary_node_id(start), Some(42));
+        assert_eq!(parse_primary_node_id("{'streams': <[]>}"), None);
+        // El sello nace solo de sesión + nodo parseables.
+        let (sello, nodo) = grant_from_start_response(
+            "/org/freedesktop/portal/desktop/request/2_99/begira146_1_s",
+            start,
+        )
+        .expect("grant doble");
+        assert_eq!(nodo, 42);
+        assert_eq!(sello.window_id, "node:42");
+        assert!(sello.is_valid());
+        assert_eq!(
+            grant_from_start_response("", start),
+            None,
+            "sesión vacía no consiente"
+        );
+        assert_eq!(
+            grant_from_start_response("/org/x", "sin streams"),
+            None,
+            "sin nodo no hay sello"
+        );
+    }
+
+    #[test]
+    fn borde_cerrado_no_inventa_frames_y_cuenta() {
+        use super::borde::{CaptureEdge, EdgeReject, EdgeState};
+        let mut e = CaptureEdge::new();
+        assert_eq!(e.state(), &EdgeState::Closed);
+        let px = buffer_doble(128, 128, 7);
+        // DOBLE etiquetado: buffer sintético contra borde cerrado.
+        assert_eq!(
+            e.push_buffer_rgba(128, 128, &px, 128 * 4, 0),
+            Err(EdgeReject::Closed)
+        );
+        e.mark_awaiting_human_gesture();
+        assert_eq!(
+            e.push_buffer_rgba(128, 128, &px, 128 * 4, 1),
+            Err(EdgeReject::Closed)
+        );
+        assert_eq!(e.buffers_received, 2);
+        assert_eq!(e.buffers_rejected_closed, 2);
+        assert_eq!(e.watch().frames_accepted, 0);
+        assert!(!e.watch().coverage_active());
+    }
+
+    #[test]
+    fn borde_abierto_alimenta_el_procesador_con_doble_buffer() {
+        use super::borde::{CaptureEdge, EdgeReject, EdgeState};
+        // Concesión DOBLE etiquetada: sello de fixture, buffer sintético.
+        let mut e = CaptureEdge::new();
+        let sello = Seal::new("/org/freedesktop/portal/desktop/request/2_99/s_doble", "node:42");
+        assert!(e.open(sello, 42));
+        assert_eq!(e.state().as_str(), "open");
+        let px = buffer_doble(128, 128, 10);
+        let r1 = e.push_buffer_rgba(128, 128, &px, 128 * 4, 0).expect("base doble");
+        assert!(r1.baseline_established);
+        // Buffer malo abierto: rechazo contado, motor intacto.
+        assert_eq!(
+            e.push_buffer_rgba(128, 128, &px[..10], 128 * 4, 1),
+            Err(EdgeReject::BadBuffer)
+        );
+        assert_eq!(e.buffers_rejected_bad, 1);
+        assert_eq!(e.watch().frames_accepted, 1);
+        // Segundo buffer idéntico: cero cambios (nada se mezcló).
+        let r2 = e.push_buffer_rgba(128, 128, &px, 128 * 4, 2).expect("identico doble");
+        assert_eq!(r2.tiles_changed, 0);
+        assert_eq!(e.watch().frames_accepted, 2);
+        // Sello inválido no abre otro borde.
+        let mut otro = CaptureEdge::new();
+        assert!(!otro.open(Seal::new("", "node:1"), 1));
+        assert_eq!(otro.state(), &EdgeState::Closed);
+    }
+
+    #[test]
+    fn revocar_el_borde_detiene_la_captura_de_forma_demonstrable() {
+        use super::borde::{CaptureEdge, EdgeReject, EdgeState};
+        let mut e = CaptureEdge::new();
+        let sello = Seal::new("/org/sesion_doble", "node:7");
+        assert!(e.open(sello, 7));
+        let px = buffer_doble(128, 128, 3);
+        e.push_buffer_rgba(128, 128, &px, 128 * 4, 0).unwrap();
+        e.push_buffer_rgba(128, 128, &px, 128 * 4, 1).unwrap();
+        assert_eq!(e.watch().frames_accepted, 2);
+        assert_eq!(e.watch().retained_deltas(), 2);
+        e.revoke("user_withdrew");
+        // Detención demostrable: estado, retención borrada y
+        // frames congelados pese a seguir llegando buffers.
+        assert_eq!(e.state(), &EdgeState::Revoked("user_withdrew".to_string()));
+        assert_eq!(e.watch().retained_deltas(), 0);
+        assert_eq!(
+            e.watch().coverage_absent_reason().as_deref(),
+            Some("revoked:user_withdrew")
+        );
+        assert_eq!(
+            e.push_buffer_rgba(128, 128, &px, 128 * 4, 2),
+            Err(EdgeReject::Closed)
+        );
+        assert_eq!(e.watch().frames_accepted, 2);
+        assert_eq!(e.buffers_rejected_closed, 1);
+        // Re-concesión con sello nuevo: baseline nueva, no herencia.
+        let nuevo = Seal::new("/org/sesion_doble_2", "node:9");
+        assert!(e.open(nuevo, 9));
+        let r = e.push_buffer_rgba(128, 128, &px, 128 * 4, 3).expect("base nueva");
+        assert!(r.baseline_established);
+    }
+
+    #[test]
+    fn respuesta_del_portal_solo_abre_con_concesion() {
+        use super::borde::{CaptureEdge, EdgeReject, EdgeState};
+        // DOBLE: texto de respuesta `Start` de fixture.
+        let start_ok = "{'streams': <[(uint32 42, {'size': <(1920, 1080)>})]>}";
+        let mut e = CaptureEdge::new();
+        let sello = e
+            .on_start_response(0, "/org/freedesktop/portal/desktop/session/2_9/doble", start_ok)
+            .expect("concesión doble");
+        assert_eq!(sello.window_id, "node:42");
+        assert_eq!(e.state().as_str(), "open");
+        // Cancelación del portal (1): jamás abre; revoca.
+        let mut e2 = CaptureEdge::new();
+        assert_eq!(
+            e2.on_start_response(1, "/org/x", start_ok),
+            Err(EdgeReject::PortalDenied(1))
+        );
+        assert_eq!(e2.state(), &EdgeState::Revoked("user_cancelled".to_string()));
+        assert!(!e2.watch().coverage_active());
+        // Fin de sesión del portal (2) tras abrir: detiene.
+        e.revoke("portal_session_ended");
+        assert_eq!(e.state().as_str(), "revoked");
+        // Código 0 sin streams parseables: tampoco abre.
+        let mut e3 = CaptureEdge::new();
+        assert_eq!(
+            e3.on_start_response(0, "/org/x", "sin streams"),
+            Err(EdgeReject::PortalDenied(0))
+        );
+        assert_eq!(
+            e3.state(),
+            &EdgeState::Revoked("portal_response_without_streams".to_string())
+        );
+        assert_eq!(e3.watch().frames_accepted, 0);
+    }
+
+    #[test]
+    fn informe_captura_declara_not_run_en_cada_via() {
+        use super::borde::{render_capture_json, CaptureReport};
+        let informe = CaptureReport {
+            verdict: "NOT_RUN",
+            capture_state: "awaiting_human_gesture".to_string(),
+            reason: Some("human_gesture_required".to_string()),
+            portal_coverage: "present".to_string(),
+            pipewire_socket_present: true,
+            session_handle: None,
+            node_id: None,
+            frames_accepted: 0,
+            note: "captura real NOT_RUN: portal presente no es frame; sin gesto humano no hay stream",
+        };
+        let json = render_capture_json(&informe);
+        assert!(json.contains("\"verdict\":\"NOT_RUN\""), "{json}");
+        assert!(json.contains("\"capture_state\":\"awaiting_human_gesture\""), "{json}");
+        assert!(json.contains("\"pipewire_socket_present\":true"), "{json}");
+        assert!(
+            json.contains("\"portal_coverage\":\"present\",\"pipewire_socket_present\":true"),
+            "{json}"
+        );
+        assert!(json.contains("\"frames_accepted\":0"), "{json}");
+        assert!(!json.contains("\"open\""), "{json}");
+        // La sonda también declara el socket sin fingir captura.
+        let sonda = render_probe_json(&probe_fixture("present", None, true));
+        assert!(sonda.contains("\"pipewire_socket_present\":true"), "{sonda}");
+        assert!(sonda.contains("sin consentimiento del portal no hay frame"), "{sonda}");
     }
 }
