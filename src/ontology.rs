@@ -54,8 +54,26 @@
 //! jamás con el nivel declarado, sin que nadie tenga que
 //! acordarse de llamar a `validate()`. La ausencia declarada
 //! conserva un motivo en texto libre: no afirma nivel alguno.
+//!
+//! BEG-113 — el sobre deja de nombrar la tarea que lo originó:
+//! [`export_json`] e [`inventory_json`] emiten
+//! `"schema":"begira-observation"` y `"schema_version":1`
+//! propios del protocolo de observación, sin literal del
+//! backlog en el payload (la referencia a BEG-107 vive en
+//! estos comentarios y en la documentación, no en la salida).
+//! Compatibilidad: dentro de una misma `schema_version` solo
+//! cambian campos aditivos, que un lector que ignora claves
+//! desconocidas sigue consumiendo igual; todo cambio que
+//! reinterprete un campo ya emitido exige subir la versión.
+//! Un consumidor que recibe un `schema` distinto o una
+//! `schema_version` no soportada —o ninguna declaración— lo
+//! declara con [`UnsupportedSchema`] (vía
+//! [`check_export_schema`]) en vez de interpretarlo en
+//! silencio: ante la duda, no se consume.
 
 #![allow(dead_code)]
+
+use std::fmt;
 
 use crate::evidence::json_string;
 
@@ -503,6 +521,115 @@ fn frontier_entry(entry: &ClassifiedEntry) -> ClassifiedEntry {
     }
 }
 
+/// Identificador del esquema del protocolo de observación
+/// (BEG-113): identidad propia del contrato, independiente de
+/// la tarea del backlog que lo originó en BEG-107.
+pub const OBSERVATION_SCHEMA: &str = "begira-observation";
+
+/// Versión del esquema de observación emitida por este
+/// módulo (BEG-113). Solo sube cuando un cambio deja de ser
+/// aditivo; un consumidor declara toda versión distinta con
+/// [`UnsupportedSchema`] en vez de interpretarla en silencio.
+pub const OBSERVATION_SCHEMA_VERSION: u32 = 1;
+
+/// Declaración explícita de un esquema no soportado
+/// (BEG-113, AC3): lo encontrado frente a lo soportado. Un
+/// consumidor nunca interpreta en silencio una versión que
+/// no conoce; recibe este rechazo nombrando ambas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedSchema {
+    /// `schema` encontrado; `None` si el payload no lo declara.
+    pub found_schema: Option<String>,
+    /// `schema_version` encontrada; `None` si no se declara
+    /// o no es un número.
+    pub found_schema_version: Option<u32>,
+}
+
+impl UnsupportedSchema {
+    /// El esquema y la versión que este consumidor soporta.
+    pub fn supported() -> (&'static str, u32) {
+        (OBSERVATION_SCHEMA, OBSERVATION_SCHEMA_VERSION)
+    }
+}
+
+impl fmt::Display for UnsupportedSchema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (schema, version) = Self::supported();
+        let found_schema = self.found_schema.as_deref().unwrap_or("<ausente>");
+        let found_version = self
+            .found_schema_version
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "<ausente>".to_string());
+        write!(
+            f,
+            "esquema de observación no soportado: encontrado \
+             schema=\"{found_schema}\" schema_version={found_version}; \
+             soportado schema=\"{schema}\" schema_version={version}"
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedSchema {}
+
+/// ¿Soporta este consumidor el esquema declarado? (BEG-113,
+/// AC3): solo el par exacto emitido por este módulo pasa; en
+/// otro caso devuelve la declaración explícita del rechazo.
+pub fn check_observation_schema(
+    schema: &str,
+    schema_version: u32,
+) -> Result<(), UnsupportedSchema> {
+    if schema == OBSERVATION_SCHEMA && schema_version == OBSERVATION_SCHEMA_VERSION {
+        Ok(())
+    } else {
+        Err(UnsupportedSchema {
+            found_schema: Some(schema.to_string()),
+            found_schema_version: Some(schema_version),
+        })
+    }
+}
+
+/// Extrae el primer `"schema":"…"` declarado en el payload.
+/// Es un contraste mínimo de sobre para el consumidor de
+/// referencia, sin dependencia de un parser JSON: los
+/// identificadores de esquema no llevan escapes.
+fn declared_schema(payload: &str) -> Option<String> {
+    let rest = payload.split("\"schema\":\"").nth(1)?;
+    let mut schema = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(schema),
+            '\\' => schema.push(chars.next()?),
+            _ => schema.push(c),
+        }
+    }
+    None
+}
+
+/// Extrae el primer `"schema_version":N` declarado en el
+/// payload, o `None` si no se declara o no es un número.
+fn declared_schema_version(payload: &str) -> Option<u32> {
+    let rest = payload.split("\"schema_version\":").nth(1)?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Contraste del sobre de un payload de exportación o de
+/// inventario (BEG-113, AC3): declara explícitamente
+/// [`UnsupportedSchema`] si el `schema` o la `schema_version`
+/// no son los soportados —incluido el caso de un payload
+/// anterior a BEG-113, que no declara esquema alguno— en vez
+/// de dejar que el consumidor lo interprete mal en silencio.
+pub fn check_export_schema(payload: &str) -> Result<(), UnsupportedSchema> {
+    match (declared_schema(payload), declared_schema_version(payload)) {
+        (Some(schema), Some(version)) => check_observation_schema(&schema, version),
+        (found_schema, found_schema_version) => Err(UnsupportedSchema {
+            found_schema,
+            found_schema_version,
+        }),
+    }
+}
+
 /// Lista `[entrada,…]` de la exportación común. Es la
 /// frontera (BEG-112): valida cada entrada y degrada la
 /// inválida a ausente con motivo, así que ningún llamante
@@ -515,13 +642,17 @@ pub fn entries_json(entries: &[ClassifiedEntry]) -> String {
     format!("[{}]", parts.join(","))
 }
 
-/// Exportación común de un adaptador: nombre del adaptador y sus
-/// entradas clasificadas, ya pasadas por la frontera BEG-112.
-/// Es el único formato que un adaptador nuevo necesita
-/// producir (BEG-107, AC3).
+/// Exportación común de un adaptador: sobre con el esquema
+/// versionado del protocolo (BEG-113: `schema` y
+/// `schema_version` propios, sin literal de tarea del
+/// backlog), nombre del adaptador y sus entradas clasificadas,
+/// ya pasadas por la frontera BEG-112. Es el único formato que
+/// un adaptador nuevo necesita producir (BEG-107, AC3).
 pub fn export_json(adapter: &str, entries: &[ClassifiedEntry]) -> String {
     format!(
-        "{{\"adapter\":{},\"task\":\"BEG-107\",\"entries\":{}}}",
+        "{{\"schema\":{},\"schema_version\":{},\"adapter\":{},\"entries\":{}}}",
+        json_string(OBSERVATION_SCHEMA),
+        OBSERVATION_SCHEMA_VERSION,
         json_string(adapter),
         entries_json(entries)
     )
@@ -623,7 +754,8 @@ pub const ADAPTER_INVENTORY: &[AdapterInventory] = &[
     AdapterInventory { adapter: "webmcp", coverage: Coverage::Classified, note: "decisión BEG-112: classified — catálogo con clave ontology en el status de tabhost (BEG-107) y referencias tipadas registradas; veredictos sin cambio" },
 ];
 
-/// Inventario renderizado: superficie visible de la cobertura.
+/// Inventario renderizado: superficie visible de la cobertura,
+/// con el mismo sobre versionado que [`export_json`] (BEG-113).
 pub fn inventory_json() -> String {
     let parts: Vec<String> = ADAPTER_INVENTORY
         .iter()
@@ -637,7 +769,9 @@ pub fn inventory_json() -> String {
         })
         .collect();
     format!(
-        "{{\"task\":\"BEG-107\",\"adapters\":[{}]}}",
+        "{{\"schema\":{},\"schema_version\":{},\"adapters\":[{}]}}",
+        json_string(OBSERVATION_SCHEMA),
+        OBSERVATION_SCHEMA_VERSION,
         parts.join(",")
     )
 }
@@ -899,5 +1033,80 @@ mod tests {
         assert!(json.contains("\"adapter\":\"obi\",\"coverage\":\"classified\""), "{json}");
         assert!(json.contains("\"adapter\":\"tabhost\",\"coverage\":\"absent_declared\""), "{json}");
     }
-}
 
+    #[test]
+    fn export_carries_own_schema_without_backlog_task() {
+        // BEG-113 AC1: el sobre nombra el esquema del protocolo
+        // de observación y su versión, nunca la tarea del
+        // backlog que originó el contrato (BEG-107); el
+        // adaptador y las entradas se siguen leyendo igual.
+        let entry = Classified::observed(7u64, BasisRef::source("ensayo.lecturas_almacenadas"))
+            .to_entry("lecturas");
+        let json = export_json("ensayo", &[entry]);
+        assert!(
+            json.contains("\"schema\":\"begira-observation\",\"schema_version\":1"),
+            "{json}"
+        );
+        assert!(!json.contains("\"task\":\"BEG-107\""), "{json}");
+        assert!(!json.contains("\"task\""), "{json}");
+        assert!(json.contains("\"adapter\":\"ensayo\""), "{json}");
+        assert!(
+            json.contains("\"name\":\"lecturas\",\"level\":\"observed\""),
+            "{json}"
+        );
+
+        let inventory = inventory_json();
+        assert!(
+            inventory.contains("\"schema\":\"begira-observation\",\"schema_version\":1"),
+            "{inventory}"
+        );
+        assert!(!inventory.contains("\"task\":\"BEG-107\""), "{inventory}");
+        assert!(!inventory.contains("\"task\""), "{inventory}");
+    }
+
+    #[test]
+    fn supported_schema_accepted_and_unknown_declared() {
+        // BEG-113 AC3: el consumidor acepta el par soportado y
+        // declara explícitamente todo lo demás —versión
+        // desconocida, esquema ajeno y payload anterior a
+        // BEG-113 sin declaración— en vez de interpretarlo.
+        assert_eq!(
+            check_observation_schema(OBSERVATION_SCHEMA, OBSERVATION_SCHEMA_VERSION),
+            Ok(())
+        );
+        let rechazo = check_observation_schema(OBSERVATION_SCHEMA, 999).unwrap_err();
+        assert_eq!(rechazo.found_schema.as_deref(), Some(OBSERVATION_SCHEMA));
+        assert_eq!(rechazo.found_schema_version, Some(999));
+        let texto = rechazo.to_string();
+        assert!(texto.contains("no soportado"), "{texto}");
+        assert!(texto.contains("schema_version=999"), "{texto}");
+        assert!(
+            texto.contains("soportado schema=\"begira-observation\" schema_version=1"),
+            "{texto}"
+        );
+
+        // Lectura compatible: lo que emite hoy pasa el contraste.
+        let ensayo = EnsayoAdapter { lecturas: 3 };
+        assert_eq!(check_export_schema(&export_adapter(&ensayo)), Ok(()));
+        assert_eq!(check_export_schema(&inventory_json()), Ok(()));
+
+        // Versión desconocida en un payload con la misma forma.
+        let futura = "{\"schema\":\"begira-observation\",\"schema_version\":999,\"adapter\":\"ensayo\",\"entries\":[]}";
+        let rechazo = check_export_schema(futura).unwrap_err();
+        assert_eq!(rechazo.found_schema_version, Some(999));
+
+        // Esquema ajeno, aunque la versión numérica coincida.
+        let ajeno = "{\"schema\":\"otro-protocolo\",\"schema_version\":1,\"adapter\":\"ensayo\",\"entries\":[]}";
+        let rechazo = check_export_schema(ajeno).unwrap_err();
+        assert_eq!(rechazo.found_schema.as_deref(), Some("otro-protocolo"));
+        assert_eq!(rechazo.found_schema_version, Some(1));
+
+        // Payload previo a BEG-113: sin declaración de esquema.
+        // No se consume en silencio: se declara lo ausente.
+        let legado = "{\"adapter\":\"obi\",\"task\":\"BEG-107\",\"entries\":[]}";
+        let rechazo = check_export_schema(legado).unwrap_err();
+        assert_eq!(rechazo.found_schema, None);
+        assert_eq!(rechazo.found_schema_version, None);
+        assert!(rechazo.to_string().contains("<ausente>"), "{rechazo}");
+    }
+}
