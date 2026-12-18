@@ -99,7 +99,7 @@ Fuente: funciones públicas `*_json`/`to_json` de los módulos que construyen lo
 
 | Símbolo | Fuente |
 |---|
-| `to_json` | `src/webmcp.rs:175` |
+| `to_json` | `src/webmcp.rs:223` |
 | `to_json` | `src/web_delegate.rs:91` |
 | `to_json` | `src/web_delegate.rs:129` |
 | `to_json` | `src/web_delegate.rs:163` |
