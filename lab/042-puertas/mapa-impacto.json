@@ -1509,6 +1509,30 @@
         "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
       ],
       "nota": "Módulo del crate: lo compila el binario `begira` (begira tab-host) que ejercitan las 19 de integración, igual que src/main.rs; un cambio aquí puede romper el arranque o el contrato del anfitrión."
+    },
+    "lab/042-puertas/huella.mjs": {
+      "pruebas": [
+        "background.test.mjs::gesto explícito comparte solo esta pestaña y su documento",
+        "background.test.mjs::otra pestaña, iframe, otro origen y otro documento no heredan",
+        "background.test.mjs::ningún valor de formulario ni cuerpo de red cruza (doble capa)",
+        "background.test.mjs::navegación invalida referencias antiguas (tabs.onUpdated loading)",
+        "background.test.mjs::cambio de origen y cierre de pestaña revocan al instante",
+        "background.test.mjs::dejar de compartir detiene al observador y al anfitrión",
+        "background.test.mjs::reconexión del anfitrión: la concesión se reenvía solo con gesto vigente",
+        "background.test.mjs::BEG-043 AC2: reconexión reenvía la instantánea vigente sin cambio de página",
+        "background.test.mjs::BEG-043 AC1: la lista inmediata pre-concesión llega al anfitrión tras confirmar",
+        "background.test.mjs::BEG-043 AC3: tras parar y navegar la instantánea no recupera vigencia y ejecuciones en cero",
+        "web-delegate.test.mjs::identidad JS == identidad Rust para la misma instantánea",
+        "web-delegate.test.mjs::anfitrión: revocación antes de ejecutar deja cero ejecuciones",
+        "web-delegate.test.mjs::anfitrión: navegación invalida la ejecución pendiente",
+        "web-delegate.test.mjs::anfitrión: incierto no se reenvía y reconcilia por observación",
+        "web-delegate.test.mjs::anfitrión: silencio bloquea la concesión y deja cero escrituras",
+        "webmcp.test.mjs::instantánea aceptada: catálogo con identidad, marco, formulario y efectos",
+        "webmcp.test.mjs::sustituir por el mismo nombre invalida la identidad anterior; retirar invalida todo",
+        "webmcp.test.mjs::efectos no declarados se rechazan (nunca «seguro» por defecto) y nada cruza",
+        "webmcp.test.mjs::revocar borra el catálogo activo (tumbas revocadas) y sin concesión no hay catálogo"
+      ],
+      "nota": "Propio mecanismo de la puerta (selección/ejecución/evaluación o el propio mapa): un cambio aquí invalida cualquier selección fina; se selecciona la suite entera de integración, declarado."
     }
   },
   "fuera_cobertura": {
@@ -1561,6 +1585,9 @@
     "lab/042-puertas/evidencia-sonda-renombre.txt": "artefacto/informe/evidencia del lab: lo escribe o consulta la corrida, no una prueba; no afecta a la selección de impacto",
     "lab/042-puertas/informe-coste.md": "artefacto/informe/evidencia del lab: lo escribe o consulta la corrida, no una prueba; no afecta a la selección de impacto",
     "lab/042-puertas/informe.md": "artefacto/informe/evidencia del lab: lo escribe o consulta la corrida, no una prueba; no afecta a la selección de impacto",
-    "lab/042-puertas/ultima-corrida.json": "artefacto/informe/evidencia del lab: lo escribe o consulta la corrida, no una prueba; no afecta a la selección de impacto"
+    "lab/042-puertas/ultima-corrida.json": "artefacto/informe/evidencia del lab: lo escribe o consulta la corrida, no una prueba; no afecta a la selección de impacto",
+    "extension/tests/produccion-intacta.mjs": "artefacto compartido importado por las pruebas puras (atspi-guide, ax-inspect, style-inspect): lo ejerce la puerta pura, que en modo impacto corre siempre completa; ninguna prueba de integración lo carga (BEG-118 G2)",
+    "lab/042-puertas/mapa-garantias.md": "documentación del mapa garantía→comprobaciones (BEG-118): ninguna prueba la carga; actualizarla es parte de cambiar una garantía, no de ejecutar la suite",
+    "src/garantias.rs": "batería de tests Rust #[cfg(test)] (BEG-119): la ejercita cargo test --bin begira, no la suite de puertas; un cambio aquí no selecciona pruebas Node"
   }
 }
