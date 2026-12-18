@@ -9,7 +9,16 @@ license = "MIT"
 name = "begira"
 path = "src/main.rs"
 
+# Perfiles de compilación (BEG-068): la distribución ordinaria incluye
+# el analizador WASM (feature por defecto). El camino ligero
+# (--no-default-features) compila y testea sin wasmtime/cranelift: el
+# analizador se degrada a un error declarado y sus pruebas se omiten
+# expresamente en ese perfil.
+[features]
+default = ["wasm-analyzer"]
+wasm-analyzer = ["dep:wasmtime"]
+
 # Dependencias: solo std, más wasmtime para el anfitrión de reglas
 # WASM acotadas (BEG-033). El resto del producto sigue sin deps.
 [dependencies]
-wasmtime = { version = "46", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "anyhow"] }
+wasmtime = { version = "46", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "anyhow"], optional = true }
