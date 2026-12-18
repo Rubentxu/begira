@@ -81,6 +81,17 @@
 //!   productor OBI real sin el atributo quedaría `unknown`: el
 //!   contrato de este adaptador exige que el productor (o su
 //!   reenviador autorizado) marque `begira.source=obi`.
+//! - **Clasificación BEG-107**: el estado y el resumen llevan una
+//!   clave aditiva `ontology` (contrato común de
+//!   `src/ontology.rs`) que clasifica campo a campo: contadores y
+//!   sellos de llegada son observados (fuente: endpoint
+//!   autorizado), edad/disponibilidad/estado/detección son
+//!   deducidos (regla monotónica y ventana declaradas, jamás
+//!   presentados como observados), `origin_verified` y la base
+//!   observada del productor son comprobados (evidencia: entrega
+//!   en ámbito aceptada), y la declaración del operador
+//!   (`target_service`/`producer_label`) queda ausente declarada:
+//!   declarar el servicio o la etiqueta no es observarlos.
 //! - **Ámbito y omisión**: una medición OBI cuyo `service.name`
 //!   no es el objetivo declarado (o si no hay objetivo) se omite
 //!   **antes de almacenarse**, se cuenta en el acuse de ingesta y
@@ -125,6 +136,7 @@
 //! arriba.
 
 use crate::evidence::json_string;
+use crate::ontology::{export_json, Classified, ClassifiedEntry};
 
 /// Longitud máxima de la identidad del servicio objetivo o de la
 /// etiqueta del productor (mismo criterio que los nombres OTLP).
@@ -531,6 +543,108 @@ fn freshness_fields(
     )
 }
 
+/// Entradas BEG-107 del estado OBI al instante monotónico
+/// `now_mono_ms` (contrato común de `src/ontology.rs`):
+/// contadores y sellos de llegada, observados; edad,
+/// disponibilidad, estado y detección, deducidos por la regla
+/// monotónica y la ventana declaradas (nunca presentados como
+/// observados: `producer_detected` es entrega reciente dentro
+/// de la ventana, no presencia comprobada); `origin_verified`
+/// y la base observada del productor, comprobados por la
+/// entrega en ámbito aceptada; la identidad declarada por el
+/// operador, ausente declarada.
+pub fn ontology_entries_at(
+    config: &ObiConfig,
+    counters: &ObiCounters,
+    now_mono_ms: u64,
+) -> Vec<ClassifiedEntry> {
+    let verified = origin_verified_of(counters);
+    let source = producer_source_of(config, counters);
+    let state = state_of(config, counters, now_mono_ms);
+    let producer_source = match source {
+        ProducerSource::Observed => Classified::verified(
+            source.as_str(),
+            "evidencia: entrega en ámbito aceptada por el endpoint autorizado",
+        ),
+        _ => Classified::deduced(
+            source.as_str(),
+            "regla producer_source_of sobre declaración y evidencia; lo declarado no se presenta observado",
+        ),
+    };
+    vec![
+        Classified::absent(
+            config.target_service().map(str::to_string),
+            "declaración del operador (--obi-service); ningún nivel observado o comprobado la acredita",
+        )
+        .to_entry("target_service"),
+        Classified::absent(
+            config.producer_label().map(str::to_string),
+            "declaración del operador (--obi-producer); declarar la etiqueta no es observarla",
+        )
+        .to_entry("producer_label"),
+        producer_source.to_entry("producer_source"),
+        Classified::verified(
+            verified,
+            "verificación en la ingesta: accepted>0 con sello de llegada por el endpoint autorizado",
+        )
+        .to_entry("origin_verified"),
+        Classified::verified(
+            if verified {
+                config.target_service().map(str::to_string)
+            } else {
+                None
+            },
+            "mismo servicio cuya entrega en ámbito verificó el origen",
+        )
+        .to_entry("verified_origin_service"),
+        Classified::observed(
+            counters.accepted,
+            "fuente: contador almacenado de entregas OBI en ámbito aceptadas",
+        )
+        .to_entry("accepted_obi_spans"),
+        Classified::observed(
+            counters.out_of_scope,
+            "fuente: contador almacenado de entregas OBI omitidas por ámbito",
+        )
+        .to_entry("omitted_out_of_scope_spans"),
+        Classified::observed(
+            counters.last_accepted_unix_ms,
+            "fuente: sello civil de llegada almacenado (solo contexto, BEG-100)",
+        )
+        .to_entry("last_sample_at_unix_ms"),
+        Classified::observed(
+            counters.last_accepted_monotonic_ms,
+            "fuente: sello monotónico de llegada almacenado",
+        )
+        .to_entry("last_sample_at_monotonic_ms"),
+        Classified::deduced(
+            last_sample_age_ms(counters, now_mono_ms),
+            "regla: now_mono_ms - último sello monotónico; sin sello, indeterminada (fail-closed)",
+        )
+        .to_entry("last_sample_age_ms"),
+        Classified::deduced(
+            availability_of(config, counters, now_mono_ms).as_str(),
+            "regla: ventana de recencia declarada sobre la edad monotónica; Begira nunca sondea al productor",
+        )
+        .to_entry("availability"),
+        Classified::deduced(
+            state.as_str(),
+            "regla state_of(configuración, contadores, reloj monotónico)",
+        )
+        .to_entry("state"),
+        Classified::deduced(
+            state == ObiState::ProducerDetected,
+            "regla: estado producer_detected = entrega reciente dentro de la ventana, no prueba de vida actual",
+        )
+        .to_entry("producer_detected"),
+    ]
+}
+
+/// Exportación BEG-107 del adaptador OBI al instante `now_mono_ms`.
+pub fn ontology_json_at(config: &ObiConfig, counters: &ObiCounters, now_mono_ms: u64) -> String {
+    export_json("obi", &ontology_entries_at(config, counters, now_mono_ms))
+}
+
 /// Resumen al instante monotónico `now_mono_ms`
 /// (BEG-073/BEG-100): la edad de la última muestra y la
 /// disponibilidad se calculan al consultar, solo con el
@@ -542,7 +656,7 @@ pub fn summary_json_at(config: &ObiConfig, counters: &ObiCounters, now_mono_ms: 
     let (ever, verified, verified_service, availability, producer_source, last) =
         freshness_fields(config, counters, now_mono_ms);
     format!(
-        "{{\"configured\":{},\"target_service\":{},\"producer_label\":{},\"producer_source\":{},\"producer_observed\":{},\"producer_detected\":{},\"producer_ever_detected\":{},\"origin_verified\":{},\"verified_origin_service\":{},\"availability\":{},\"state\":{},\"accepted_obi_spans\":{},\"omitted_out_of_scope_spans\":{},{}}}",
+        "{{\"configured\":{},\"target_service\":{},\"producer_label\":{},\"producer_source\":{},\"producer_observed\":{},\"producer_detected\":{},\"producer_ever_detected\":{},\"origin_verified\":{},\"verified_origin_service\":{},\"availability\":{},\"state\":{},\"accepted_obi_spans\":{},\"omitted_out_of_scope_spans\":{},{},\"ontology\":{}}}",
         config.is_configured(),
         target_json(config),
         label_json(config),
@@ -557,6 +671,7 @@ pub fn summary_json_at(config: &ObiConfig, counters: &ObiCounters, now_mono_ms: 
         counters.accepted,
         counters.out_of_scope,
         last,
+        ontology_json_at(config, counters, now_mono_ms),
     )
 }
 
@@ -576,7 +691,7 @@ pub fn status_json_at(config: &ObiConfig, counters: &ObiCounters, now_mono_ms: u
     let (ever, verified, verified_service, availability, producer_source, last) =
         freshness_fields(config, counters, now_mono_ms);
     format!(
-        "{{\"task\":\"BEG-030\",\"followup\":\"BEG-073/BEG-100\",\"configured\":{},\"target_service\":{},\"producer_label\":{},\"producer_source\":{},\"producer_observed\":{},\"producer_detected\":{},\"producer_ever_detected\":{},\"origin_verified\":{},\"verified_origin_service\":{},\"availability\":{},\"state\":{},\"accepted_obi_spans\":{},\"omitted_out_of_scope_spans\":{},\"privileges\":\"ordinary\",\"installs_probes\":false,\"endpoint\":\"POST /v1/traces\",{},\"explanation\":{}}}",
+        "{{\"task\":\"BEG-030\",\"followup\":\"BEG-073/BEG-100\",\"configured\":{},\"target_service\":{},\"producer_label\":{},\"producer_source\":{},\"producer_observed\":{},\"producer_detected\":{},\"producer_ever_detected\":{},\"origin_verified\":{},\"verified_origin_service\":{},\"availability\":{},\"state\":{},\"accepted_obi_spans\":{},\"omitted_out_of_scope_spans\":{},\"privileges\":\"ordinary\",\"installs_probes\":false,\"endpoint\":\"POST /v1/traces\",{},\"ontology\":{},\"explanation\":{}}}",
         config.is_configured(),
         target_json(config),
         label_json(config),
@@ -591,6 +706,7 @@ pub fn status_json_at(config: &ObiConfig, counters: &ObiCounters, now_mono_ms: u
         counters.accepted,
         counters.out_of_scope,
         last,
+        ontology_json_at(config, counters, now_mono_ms),
         json_string(explanation_of(state)),
     )
 }
@@ -907,6 +1023,68 @@ mod tests {
         assert_eq!(
             producer_source_of(&bare, &none),
             ProducerSource::Indeterminate
+        );
+    }
+
+    #[test]
+    fn ontology_classifies_fields_without_promoting_inference() {
+        // BEG-107: cada campo sale con su nivel; lo deducido
+        // nunca se presenta observado y lo declarado queda
+        // ausente declarado.
+        let mono = 5_000_000u64;
+        let cfg = ObiConfig::new(Some("svc-a".to_string()), Some("ext".to_string())).unwrap();
+        let observed = ObiCounters {
+            accepted: 2,
+            out_of_scope: 1,
+            last_accepted_unix_ms: Some(1_700_000_000_000),
+            last_accepted_monotonic_ms: Some(mono),
+        };
+        let json = ontology_json_at(&cfg, &observed, mono);
+        assert!(json.contains("\"adapter\":\"obi\""), "{json}");
+        assert!(
+            json.contains("\"name\":\"accepted_obi_spans\",\"level\":\"observed\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"name\":\"origin_verified\",\"level\":\"verified\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"name\":\"producer_source\",\"level\":\"verified\""),
+            "{json}"
+        );
+        for name in ["availability", "state", "producer_detected", "last_sample_age_ms"] {
+            let needle = format!("\"name\":\"{name}\",\"level\":\"deduced\"");
+            assert!(json.contains(&needle), "{json}");
+        }
+        for name in ["target_service", "producer_label"] {
+            let needle = format!("\"name\":\"{name}\",\"level\":\"absent\"");
+            assert!(json.contains(&needle), "{json}");
+        }
+        // La superficie existente lleva la clasificación aditiva.
+        let status = status_json_at(&cfg, &observed, mono);
+        assert!(status.contains("\"ontology\":{"), "{status}");
+        assert!(
+            status.contains("\"name\":\"producer_detected\",\"level\":\"deduced\""),
+            "{status}"
+        );
+        let summary = summary_json_at(&cfg, &observed, mono);
+        assert!(summary.contains("\"ontology\":{"), "{summary}");
+
+        // Declarado sin evidencia: la base del productor es una
+        // derivación por regla, jamás observada ni comprobada.
+        let declared = ontology_json_at(&cfg, &ObiCounters::default(), mono);
+        assert!(
+            declared.contains("\"name\":\"producer_source\",\"level\":\"deduced\""),
+            "{declared}"
+        );
+        assert!(
+            !declared.contains("\"name\":\"producer_source\",\"level\":\"observed\""),
+            "{declared}"
+        );
+        assert!(
+            declared.contains("\"name\":\"origin_verified\",\"level\":\"verified\""),
+            "{declared}"
         );
     }
 }
