@@ -35,9 +35,14 @@ path = "src/main.rs"
 [features]
 default = ["wasm-analyzer"]
 wasm-analyzer = ["dep:wasmtime"]
+jev-real = ["dep:ureq"]
 
 # Dependencias: solo std, más wasmtime para el anfitrión de reglas
-# WASM acotadas (BEG-033). El resto del producto sigue sin deps.
+# WASM acotadas (BEG-033) y, tras la feature opt-in `jev-real`,
+# ureq+rustls para el transporte HTTP/TLS real hacia Jev
+# (BEG-142; desactivada por defecto: sin ella el adaptador Jev
+# queda en NOT_RUN y nada de red se enlaza). El resto del
+# producto sigue sin deps.
 #
 # BEG-103: deliberadamente SIN la feature `component-model` de
 # wasmtime en el producto. El anfitrión identifica el tipo de
@@ -51,3 +56,4 @@ wasm-analyzer = ["dep:wasmtime"]
 # ese crate y rompería la compilación bloqueada sin red.
 [dependencies]
 wasmtime = { version = "46", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "anyhow"], optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }

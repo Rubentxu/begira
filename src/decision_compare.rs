@@ -17,22 +17,84 @@
 //! `decide` se abstiene en todas las preguntas (fallo cerrado,
 //! nunca respuestas fabricadas). Las cifras publicadas por el
 //! proveedor (70-500 ms) se tratan como hipotesis suya, no como
-//! benchmark: jamas se archivan como medicion propia. La ruta
-//! real solo se ejercita contra un doble fiel etiquetado como
-//! tal en las pruebas; el transporte real (HTTP/TLS) no se
-//! configura aqui porque el crate no lleva cliente HTTP: el
-//! adaptador queda listo tras la interfaz `JevTransport`.
+//! benchmark: jamas se archivan como medicion propia.
 //!
-//! Privacidad (BEG-119): el payload que el adaptador enviaria
-//! contiene solo identificadores ya tipados del lote
-//! (pregunta, regla, clase declarada, referencia de capsula,
-//! nivel y base, revision y plazos). No existen campos de
-//! texto libre en `DecisionQuestion`, asi que por construccion
-//! no sale contenido privado, etiquetas del corpus ni
-//! caracteristicas del modelo local: una lista cerrada de
-//! campos, verificada por prueba. La presencia de credencial
-//! se modela como booleano: el secreto nunca entra en el
-//! adaptador ni en el payload.
+//! Transporte real y contrato publico (BEG-142):
+//! `HttpJevTransport` habla HTTP/TLS de verdad (cliente
+//! sincronico `ureq` con rustls) SOLO con la feature
+//! `jev-real` activada por el operador en compilacion; sin
+//! esa feature el tipo existe pero nunca se declara
+//! configurado ni envia nada. La configuracion la aporta el
+//! operador, nunca este modulo: `JevRealConfig::from_env`
+//! lee `BEGIRA_JEV_ENDPOINT` (URL del proveedor),
+//! `BEGIRA_JEV_API_KEY` (credencial) y opcionalmente
+//! `BEGIRA_JEV_TIMEOUT_MS` (plazo por llamada, 100..=60000;
+//! defecto 10000). No hay endpoint por defecto: sin esas
+//! variables la configuracion falla con motivo cerrado
+//! (`sin_endpoint`, `endpoint_invalido`, `sin_credenciales`,
+//! `credencial_invalida`, `timeout_invalido`) y el adaptador
+//! queda en `NotRun`. La presencia en el entorno NO es el
+//! opt-in: el adaptador sigue exigiendo `with_opt_in(true)`
+//! explicito. HTTPS es obligatorio salvo `http` a loopback
+//! (`localhost`, `127.0.0.0/8`, `[::1]`, para un doble de
+//! laboratorio local); la URL no admite userinfo, query ni
+//! fragmento. La credencial vive solo en el transporte (su
+//! `Debug` la redacta, no hay getter) y viaja en la cabecera
+//! `Authorization: Bearer`, jamas en el payload. La respuesta
+//! se lee acotada a `MAX_JEV_RESPONSE_BYTES` y las
+//! redirecciones estan desactivadas; los errores del cliente
+//! se mapean al vocabulario cerrado de `JevTransport::send`
+//! (`transporte_no_configurado`, `http_error`,
+//! `plazo_agotado`, `respuesta_excedida`, `conexion_error`).
+//! Un fallo de transporte en `decide` degrada a abstencion
+//! total del lote, nunca a respuestas fabricadas. Sin
+//! endpoint/credenciales reales en el entorno, la
+//! comparativa de BEG-142 declara `NotRun` con su motivo: el
+//! bloqueo exacto es la ausencia de contrato Jev configurado
+//! por el operador, no un defecto del cableado (probado en
+//! local contra un servidor loopback real y, en las demas
+//! pruebas, contra dobles etiquetados).
+//!
+//! Privacidad (BEG-119) y proyeccion (BEG-141): el payload
+//! que el adaptador envia contiene solo identificadores ya
+//! tipados del lote (pregunta, regla, clase declarada,
+//! referencia de capsula, nivel y base, revision y plazos) o,
+//! si el operador instala una fuente semantica en el
+//! adaptador (`with_semantic_projection`), la proyeccion
+//! minima autorizada de BEG-141 via `projected_payload` de
+//! `crate::decision` (categoria/estado cerrados y descripcion
+//! redactada solo con la autorizacion de la sesion de la
+//! capsula; sin ella, solo la referencia opaca). No existen
+//! campos de texto libre en `DecisionQuestion`, asi que por
+//! construccion no sale contenido privado, etiquetas del
+//! corpus ni caracteristicas del modelo local: una lista
+//! cerrada de campos, verificada por prueba. La presencia de
+//! credencial se modela como booleano en el adaptador: el
+//! secreto nunca entra en el adaptador ni en el payload; vive
+//! solo en el transporte del operador.
+//!
+//! Comparativa ejecutable (BEG-142): `comparativa_jev`
+//! corre el corpus de 28 contra el adaptador por la via
+//! acotada de BEG-140 (`evaluate_bounded`, presupuesto real
+//! por lote) en dos agrupamientos —unitario (28 lotes de 1,
+//! replica la atribucion por item de `run_corpus`) y
+//! agrupado (lotes de hasta `MAX_QUESTIONS_PER_BATCH`)— y lo
+//! contrasta con las decisiones locales de BEG-128
+//! (`run_corpus` sobre `LocalClassifierProvider`):
+//! latencia declarada y de pared (p95), coste declarado,
+//! llamadas al transporte y acierto (Brier/ECE/precision/
+//! exactitud/MAE). El estado de cada metrica Jev es
+//! `measured_real` solo si el transporte declara
+//! `es_real()` (el `HttpJevTransport` con feature y
+//! configuracion); un doble de prueba declara
+//! `measured_double` y jamas cuenta como evaluacion real
+//! (`evaluacion_es_real`). Sin adaptador listo, ambas
+//! metricas Jev son `NotRun` con motivo cerrado y nulls.
+//! Limite declarado del arnes: el reloj del corpus es el
+//! logico monotono de BEG-128; un proveedor real debe
+//! responder sobre esa linea (`answered_at_ms` entre
+//! `issued_at_ms` y `deadline_ms`) o sus lotes cuentan como
+//! descartados por plazo, visibles en `discarded`.
 //!
 //! Corpus: situaciones derivadas de artefactos reales del
 //! repo (`tests/fixtures/pipelinek-*.jsonl`,
@@ -52,13 +114,16 @@
 
 #![allow(dead_code)]
 
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use crate::capsule::{Capsule, SessionExpansionAuthorization};
 use crate::decision::{
-    evaluate, AbstainReason, AnswerValue, BatchOutcome, Calibration, DecisionBatch,
-    DecisionProvider, DecisionQuestion, Permille, QuestionAnswer, QuestionKind, QuestionOutcome,
+    evaluate, evaluate_bounded, projected_payload, AbstainReason, AnswerValue, BatchOutcome,
+    Calibration, DecisionBatch, DecisionProvider, DecisionQuestion, Permille, QuestionAnswer,
+    QuestionKind, QuestionOutcome, MAX_QUESTIONS_PER_BATCH,
 };
 use crate::evidence::json_string;
 
@@ -561,15 +626,25 @@ impl DecisionProvider for LocalClassifierProvider {
 /// Transporte del adaptador Jev: recibe el payload JSON de la
 /// lista cerrada y devuelve el cuerpo de respuesta. El
 /// transporte real (HTTP/TLS con credenciales del operador)
-/// no forma parte de este modulo —sin cliente HTTP en el
-/// crate—; el adaptador solo se declara listo cuando un
-/// transporte, opt-in, credencial y endpoint estan presentes.
+/// es `HttpJevTransport` (BEG-142); el adaptador solo se
+/// declara listo cuando un transporte configurado, opt-in,
+/// credencial y endpoint estan presentes. Los errores de
+/// `send` son vocabulario cerrado: `transporte_no_configurado`,
+/// `http_error`, `plazo_agotado`, `respuesta_excedida`,
+/// `conexion_error`.
 pub trait JevTransport {
     fn send(&self, payload_json: &str) -> Result<String, &'static str>;
     /// Declaracion del transporte: `true` solo si hay un
     /// endpoint real configurado detras. Sin esta declaracion
     /// el adaptador nunca envia nada (sin sondas fantasma).
     fn configured(&self) -> bool {
+        false
+    }
+    /// `true` solo para un transporte real contra el
+    /// proveedor (nunca para un doble de prueba): gobierna si
+    /// una medicion puede declararse `measured_real`
+    /// (BEG-142). Los dobles conservan el defecto `false`.
+    fn es_real(&self) -> bool {
         false
     }
 }
@@ -582,6 +657,306 @@ pub struct UnconfiguredTransport;
 impl JevTransport for UnconfiguredTransport {
     fn send(&self, _payload_json: &str) -> Result<String, &'static str> {
         Err("transporte_no_configurado")
+    }
+}
+
+/// Bytes maximos del cuerpo de respuesta Jev que el
+/// transporte acepta leer (BEG-142); por encima la llamada
+/// falla con `respuesta_excedida` sin archivar nada.
+pub const MAX_JEV_RESPONSE_BYTES: u64 = 256 * 1024;
+/// Plazo por defecto de una llamada Jev si el operador no
+/// declara `BEGIRA_JEV_TIMEOUT_MS`.
+pub const DEFAULT_JEV_TIMEOUT_MS: u64 = 10_000;
+/// Cota inferior del plazo por llamada configurable.
+pub const MIN_JEV_TIMEOUT_MS: u64 = 100;
+/// Cota superior del plazo por llamada configurable.
+pub const MAX_JEV_TIMEOUT_MS: u64 = 60_000;
+
+fn es_loopback(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host == "[::1]" {
+        return true;
+    }
+    // 127.0.0.0/8: cuatro octetos decimos y el primero 127.
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets.first().copied() == Some("127")
+        && octets
+            .iter()
+            .all(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Valida la URL de endpoint del operador (BEG-142): esquema
+/// `https`, o `http` solo a loopback; sin userinfo, query ni
+/// fragmento; host DNS/IPv4/IPv6 entre corchetes con puerto
+/// opcional valido. Ningun endpoint se inventa: esto solo
+/// contrasta el que el operador configuro.
+fn endpoint_valido(endpoint: &str) -> bool {
+    if endpoint.is_empty()
+        || endpoint.len() > 512
+        || endpoint.chars().any(|c| c <= ' ' || c == '\u{7f}')
+    {
+        return false;
+    }
+    let (scheme, rest) = match endpoint.split_once("://") {
+        Some(pair) => pair,
+        None => return false,
+    };
+    let https = match scheme {
+        "https" => true,
+        "http" => false,
+        _ => return false,
+    };
+    if rest.is_empty() || rest.contains(['@', '?', '#']) {
+        return false;
+    }
+    let authority = match rest.split_once('/') {
+        Some((authority, _path)) => authority,
+        None => rest,
+    };
+    if authority.is_empty() {
+        return false;
+    }
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((inside, tail)) => {
+                if inside.is_empty()
+                    || !inside.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+                {
+                    return false;
+                }
+                if let Some(port) = tail.strip_prefix(':') {
+                    if port.parse::<u16>().is_err() || port.starts_with('0') && port.len() > 1 {
+                        return false;
+                    }
+                } else if !tail.is_empty() {
+                    return false;
+                }
+                format!("[{inside}]")
+            }
+            None => return false,
+        }
+    } else {
+        let host = match authority.split_once(':') {
+            Some((host, port)) => {
+                if port.parse::<u16>().is_err() {
+                    return false;
+                }
+                host
+            }
+            None => authority,
+        };
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            || host.starts_with('-')
+            || host.ends_with('-')
+        {
+            return false;
+        }
+        host.to_string()
+    };
+    https || es_loopback(&host)
+}
+
+fn credencial_valida(credential: &str) -> bool {
+    !credential.is_empty()
+        && credential.len() <= 512
+        && credential.chars().all(|c| c > ' ' && c != '\u{7f}')
+}
+
+/// Configuracion real de Jev aportada por el operador
+/// (BEG-142). La credencial se conserva solo para construir
+/// el transporte: no tiene getter y su `Debug` la redacta.
+/// Construir una configuracion valida NO es opt-in: el
+/// adaptador sigue exigiendo `with_opt_in(true)`.
+pub struct JevRealConfig {
+    endpoint: String,
+    credential: String,
+    timeout_ms: u64,
+}
+
+impl std::fmt::Debug for JevRealConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JevRealConfig")
+            .field("endpoint", &self.endpoint)
+            .field("credential", &"<redactada>")
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+impl JevRealConfig {
+    /// Configuracion desde las variables del operador
+    /// `BEGIRA_JEV_ENDPOINT`, `BEGIRA_JEV_API_KEY` y
+    /// `BEGIRA_JEV_TIMEOUT_MS` (opcional). Motivos cerrados
+    /// en orden: `sin_endpoint`, `endpoint_invalido`,
+    /// `sin_credenciales`, `credencial_invalida`,
+    /// `timeout_invalido`.
+    pub fn from_env() -> Result<Self, &'static str> {
+        Self::from_parts(
+            std::env::var("BEGIRA_JEV_ENDPOINT").ok().as_deref(),
+            std::env::var("BEGIRA_JEV_API_KEY").ok().as_deref(),
+            std::env::var("BEGIRA_JEV_TIMEOUT_MS").ok().as_deref(),
+        )
+    }
+
+    /// Nucleo puro de `from_env` (probable sin tocar el
+    /// entorno del proceso): mismas validaciones y motivos.
+    pub fn from_parts(
+        endpoint: Option<&str>,
+        credential: Option<&str>,
+        timeout_ms: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        let endpoint = endpoint.filter(|e| !e.is_empty()).ok_or("sin_endpoint")?;
+        if !endpoint_valido(endpoint) {
+            return Err("endpoint_invalido");
+        }
+        let credential = credential
+            .filter(|c| !c.is_empty())
+            .ok_or("sin_credenciales")?;
+        if !credencial_valida(credential) {
+            return Err("credencial_invalida");
+        }
+        let timeout_ms = match timeout_ms {
+            None => DEFAULT_JEV_TIMEOUT_MS,
+            Some(raw) => {
+                let parsed: u64 = raw.parse().map_err(|_| "timeout_invalido")?;
+                if !(MIN_JEV_TIMEOUT_MS..=MAX_JEV_TIMEOUT_MS).contains(&parsed) {
+                    return Err("timeout_invalido");
+                }
+                parsed
+            }
+        };
+        Ok(Self {
+            endpoint: endpoint.to_string(),
+            credential: credential.to_string(),
+            timeout_ms,
+        })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+
+    /// Solo presencia: el secreto no sale de la configuracion.
+    pub fn credential_present(&self) -> bool {
+        true
+    }
+}
+
+/// Transporte HTTP/TLS real hacia Jev (BEG-142). Solo habla
+/// de verdad con la feature `jev-real` (cliente `ureq` con
+/// rustls, sin cookies ni gzip): sin ella,
+/// `configured()`/`es_real()` son `false` y `send` falla
+/// cerrado con `transporte_no_configurado`, asi que el
+/// adaptador permanece en `NotRun` aunque el operador haya
+/// configurado endpoint y credencial. La credencial viaja
+/// en la cabecera `Authorization: Bearer`, nunca en el
+/// payload; las redirecciones estan desactivadas y la
+/// respuesta se lee acotada a `MAX_JEV_RESPONSE_BYTES`.
+pub struct HttpJevTransport {
+    endpoint: String,
+    credential: String,
+    timeout_ms: u64,
+    #[cfg(feature = "jev-real")]
+    agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for HttpJevTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpJevTransport")
+            .field("endpoint", &self.endpoint)
+            .field("credential", &"<redactada>")
+            .field("timeout_ms", &self.timeout_ms)
+            .field("configured", &self.configured())
+            .finish()
+    }
+}
+
+impl HttpJevTransport {
+    /// Construye el transporte desde una configuracion ya
+    /// validada por el operador (`JevRealConfig`): no existe
+    /// constructor desde cadenas sueltas.
+    pub fn new(config: JevRealConfig) -> Self {
+        #[allow(unused_variables)]
+        let timeout = Duration::from_millis(config.timeout_ms);
+        Self {
+            endpoint: config.endpoint,
+            credential: config.credential,
+            timeout_ms: config.timeout_ms,
+            #[cfg(feature = "jev-real")]
+            agent: ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .timeout_per_call(Some(timeout))
+                    .timeout_connect(Some(timeout))
+                    .max_redirects(0)
+                    .max_redirects_will_error(true)
+                    .build(),
+            ),
+        }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+
+    /// Solo presencia: el secreto no sale del transporte.
+    pub fn credential_present(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "jev-real")]
+fn mapear_error_ureq(error: &ureq::Error) -> &'static str {
+    match error {
+        ureq::Error::StatusCode(_) => "http_error",
+        ureq::Error::Timeout(_) => "plazo_agotado",
+        ureq::Error::BodyExceedsLimit(_) => "respuesta_excedida",
+        _ => "conexion_error",
+    }
+}
+
+impl JevTransport for HttpJevTransport {
+    fn configured(&self) -> bool {
+        cfg!(feature = "jev-real")
+    }
+
+    fn es_real(&self) -> bool {
+        cfg!(feature = "jev-real")
+    }
+
+    fn send(&self, payload_json: &str) -> Result<String, &'static str> {
+        #[cfg(feature = "jev-real")]
+        {
+            let authorization = format!("Bearer {}", self.credential);
+            let mut response = self
+                .agent
+                .post(&self.endpoint)
+                .header("Authorization", authorization.as_str())
+                .header("Content-Type", "application/json")
+                .send(payload_json)
+                .map_err(|e| mapear_error_ureq(&e))?;
+            response
+                .body_mut()
+                .with_config()
+                .limit(MAX_JEV_RESPONSE_BYTES)
+                .read_to_string()
+                .map_err(|e| mapear_error_ureq(&e))
+        }
+        #[cfg(not(feature = "jev-real"))]
+        {
+            let _ = payload_json;
+            Err("transporte_no_configurado")
+        }
     }
 }
 
@@ -838,6 +1213,21 @@ pub fn parse_jev_response(text: &str) -> Result<BatchOutcome, &'static str> {
     })
 }
 
+/// Fuente semantica opcional del adaptador (BEG-142): con
+/// ella el payload sale por `projected_payload` (BEG-141);
+/// sin ella, por `jev_payload` opaco de BEG-128. Vive tras
+/// un `Mutex` para que el adaptador sea `Sync` cuando el
+/// transporte lo es (la via acotada de BEG-140 exige
+/// `Send + Sync`); la capsula solo se lee para construir el
+/// payload de cada lote.
+enum FuenteProyeccion {
+    Ninguna,
+    Proyectada {
+        capsule: Capsule,
+        authorization: Option<SessionExpansionAuthorization>,
+    },
+}
+
 /// Adaptador Jev tras `DecisionProvider`. Por defecto NO esta
 /// listo: `status()` declara `NotRun` con el primer motivo que
 /// falte (sin opt-in, sin credencial presente, sin endpoint
@@ -851,7 +1241,8 @@ pub struct JevAdapter<T: JevTransport> {
     endpoint_configured: bool,
     ttl_ms: u64,
     transport: T,
-    calls: Cell<usize>,
+    calls: AtomicUsize,
+    fuente: Mutex<FuenteProyeccion>,
 }
 
 impl<T: JevTransport> JevAdapter<T> {
@@ -862,7 +1253,8 @@ impl<T: JevTransport> JevAdapter<T> {
             endpoint_configured: false,
             ttl_ms: 60_000,
             transport,
-            calls: Cell::new(0),
+            calls: AtomicUsize::new(0),
+            fuente: Mutex::new(FuenteProyeccion::Ninguna),
         }
     }
 
@@ -881,8 +1273,33 @@ impl<T: JevTransport> JevAdapter<T> {
         self
     }
 
+    /// Instala la fuente de proyeccion semantica de BEG-141:
+    /// desde entonces `decide` envia `projected_payload`
+    /// con `capsule` y `authorization` (ninguna credencial
+    /// viaja en el payload). Sin autorizacion de la sesion
+    /// de la capsula la proyeccion degrada a solo referencia
+    /// (`expanded:false`), como contrato de BEG-141.
+    pub fn with_semantic_projection(
+        self,
+        capsule: Capsule,
+        authorization: Option<SessionExpansionAuthorization>,
+    ) -> Self {
+        *self.fuente.lock().unwrap_or_else(|e| e.into_inner()) =
+            FuenteProyeccion::Proyectada {
+                capsule,
+                authorization,
+            };
+        self
+    }
+
+    /// `true` solo si el transporte es el real de BEG-142:
+    /// gobierna el estado `measured_real` de la comparativa.
+    pub fn es_real(&self) -> bool {
+        self.transport.es_real()
+    }
+
     pub fn calls(&self) -> usize {
-        self.calls.get()
+        self.calls.load(Ordering::Relaxed)
     }
 
     /// Motivo cerrado de no ejecucion, o `Ready` si opt-in,
@@ -946,8 +1363,17 @@ impl<T: JevTransport> DecisionProvider for JevAdapter<T> {
         if self.status() != JevStatus::Ready {
             return self.abstained_envelope(batch);
         }
-        self.calls.set(self.calls.get() + 1);
-        let payload = jev_payload(batch);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let payload = {
+            let fuente = self.fuente.lock().unwrap_or_else(|e| e.into_inner());
+            match &*fuente {
+                FuenteProyeccion::Ninguna => jev_payload(batch),
+                FuenteProyeccion::Proyectada {
+                    capsule,
+                    authorization,
+                } => projected_payload(batch, capsule, authorization.as_ref()),
+            }
+        };
         match self.transport.send(&payload) {
             Ok(text) => {
                 parse_jev_response(&text).unwrap_or_else(|_| self.abstained_envelope(batch))
@@ -957,25 +1383,65 @@ impl<T: JevTransport> DecisionProvider for JevAdapter<T> {
     }
 }
 
+impl JevAdapter<HttpJevTransport> {
+    /// Adaptador real desde la configuracion del operador
+    /// (BEG-142): credencial y endpoint nacen presentes de
+    /// la configuracion validada, pero el opt-in queda
+    /// `false` —exige `with_opt_in(true)` explicito— y sin
+    /// la feature `jev-real` el transporte nunca se declara
+    /// configurado (`NotRun{transporte_no_configurado}`).
+    pub fn desde_config_real(config: JevRealConfig) -> Self {
+        Self::new(HttpJevTransport::new(config))
+            .with_credential_present(true)
+            .with_endpoint_configured(true)
+    }
+}
+
+/// Delegacion del contrato `DecisionProvider` a traves de
+/// `Arc` (BEG-142): permite envolver el adaptador en un
+/// `TimingProvider` y lanzarlo por la via acotada de
+/// BEG-140 sin clonar el transporte ni su credencial.
+impl<P: DecisionProvider> DecisionProvider for Arc<P> {
+    fn provider_id(&self) -> &str {
+        (**self).provider_id()
+    }
+
+    fn provider_version(&self) -> u32 {
+        (**self).provider_version()
+    }
+
+    fn decide(&self, batch: &DecisionBatch) -> BatchOutcome {
+        (**self).decide(batch)
+    }
+}
+
 /// Envoltorio que registra, por llamada a `decide`, la
 /// latencia declarada por el sobre (`answered_at_ms -
 /// issued_at_ms`) y la latencia de pared medida con
 /// `Instant`, ademas del coste declarado. Permite medir p95
-/// sin llamar dos veces al proveedor.
+/// sin llamar dos veces al proveedor. Las muestras viven en
+/// `Mutex` y el coste en un atomico (BEG-142): asi el
+/// envoltorio es `Send + Sync` cuando `P` lo es y puede
+/// correr en el trabajador de `evaluate_bounded` (BEG-140),
+/// no solo en el hilo llamante de `evaluate`.
 pub struct TimingProvider<P: DecisionProvider> {
     inner: P,
-    declared_ms: RefCell<Vec<f64>>,
-    wall_ms: RefCell<Vec<f64>>,
-    cost_units: Cell<u64>,
+    declared_ms: Mutex<Vec<f64>>,
+    wall_ms: Mutex<Vec<f64>>,
+    cost_units: AtomicU64,
+}
+
+fn lock_samples(samples: &Mutex<Vec<f64>>) -> std::sync::MutexGuard<'_, Vec<f64>> {
+    samples.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl<P: DecisionProvider> TimingProvider<P> {
     pub fn new(inner: P) -> Self {
         Self {
             inner,
-            declared_ms: RefCell::new(Vec::new()),
-            wall_ms: RefCell::new(Vec::new()),
-            cost_units: Cell::new(0),
+            declared_ms: Mutex::new(Vec::new()),
+            wall_ms: Mutex::new(Vec::new()),
+            cost_units: AtomicU64::new(0),
         }
     }
 
@@ -984,15 +1450,15 @@ impl<P: DecisionProvider> TimingProvider<P> {
     }
 
     pub fn declared_ms(&self) -> Vec<f64> {
-        self.declared_ms.borrow().clone()
+        lock_samples(&self.declared_ms).clone()
     }
 
     pub fn wall_ms(&self) -> Vec<f64> {
-        self.wall_ms.borrow().clone()
+        lock_samples(&self.wall_ms).clone()
     }
 
     pub fn cost_units(&self) -> u64 {
-        self.cost_units.get()
+        self.cost_units.load(Ordering::Relaxed)
     }
 }
 
@@ -1009,11 +1475,11 @@ impl<P: DecisionProvider> DecisionProvider for TimingProvider<P> {
         let start = Instant::now();
         let outcome = self.inner.decide(batch);
         let wall = start.elapsed().as_secs_f64() * 1000.0;
-        self.wall_ms.borrow_mut().push(wall);
+        lock_samples(&self.wall_ms).push(wall);
         let declared = outcome.answered_at_ms.saturating_sub(batch.issued_at_ms) as f64;
-        self.declared_ms.borrow_mut().push(declared);
+        lock_samples(&self.declared_ms).push(declared);
         self.cost_units
-            .set(self.cost_units.get() + outcome.cost_units);
+            .fetch_add(outcome.cost_units, Ordering::Relaxed);
         outcome
     }
 }
@@ -1330,8 +1796,246 @@ pub fn run_corpus<P: DecisionProvider>(
     })
 }
 
+/// Ejecutor acotado del corpus (BEG-142): la misma
+/// contabilidad que `run_corpus` pero por la via con
+/// presupuesto real de BEG-140 (`evaluate_bounded`) y con
+/// lotes de `batch_size` preguntas (acotado a
+/// `MAX_QUESTIONS_PER_BATCH`; `1` replica el agrupamiento
+/// unitario de `run_corpus`). Los descartes se derivan por
+/// lote —preguntas del lote menos candidatas menos
+/// abstenciones aplicadas— de modo que un lote entero
+/// descartado por plazo, revision o identidad cuenta todas
+/// sus preguntas como `discarded` y la suma
+/// `answered + abstained + discarded` es siempre el total
+/// de items. Un proveedor que excede `budget` produce
+/// timeouts declarados por lote, no bloqueos. El `estado`
+/// devuelto es el generico `measured`; quien conozca la
+/// naturaleza del transporte lo especializa (`measured_real`
+/// o `measured_double`, ver `comparativa_jev`).
+pub fn run_corpus_bounded<P>(
+    provider: &Arc<TimingProvider<P>>,
+    items: &[CorpusItem],
+    batch_size: usize,
+    budget: Duration,
+) -> Result<ProviderMetrics, &'static str>
+where
+    P: DecisionProvider + Send + Sync + 'static,
+{
+    let size = batch_size.clamp(1, MAX_QUESTIONS_PER_BATCH);
+    let by_id: BTreeMap<&str, &CorpusItem> =
+        items.iter().map(|item| (item.id, item)).collect();
+    let mut bool_samples: Vec<(f64, bool)> = Vec::new();
+    let mut choice_correct = 0usize;
+    let mut choice_brier_sum = 0.0f64;
+    let mut choice_answered = 0usize;
+    let mut score_error_sum = 0.0f64;
+    let mut score_answered = 0usize;
+    let mut answered = 0usize;
+    let mut abstained = 0usize;
+    let mut discarded = 0usize;
+    for (batch_index, chunk) in items.chunks(size).enumerate() {
+        let issued = 1_000_000u64 + (batch_index as u64) * 10_000;
+        let batch = DecisionBatch {
+            batch_id: format!("cmp-b{batch_index}"),
+            expected_revision: 7,
+            issued_at_ms: issued,
+            deadline_ms: issued + 5_000,
+            questions: chunk.iter().map(corpus_question).collect(),
+        };
+        let report = evaluate_bounded(Arc::clone(provider), &batch, budget)?;
+        let answered_b = report.candidates.len();
+        let abstained_b = report.counters.abstained as usize;
+        discarded += chunk.len().saturating_sub(answered_b + abstained_b);
+        answered += answered_b;
+        abstained += abstained_b;
+        for candidate in &report.candidates {
+            let Some(item) = by_id.get(candidate.question_id.as_str()) else {
+                continue;
+            };
+            match (&item.label, &candidate.value) {
+                (CorpusLabel::Bool(y), AnswerValue::Bool { p_true }) => {
+                    bool_samples.push((p_true.value() as f64 / 1000.0, *y));
+                }
+                (CorpusLabel::Choice(y), AnswerValue::Choice { distribution }) => {
+                    choice_answered += 1;
+                    let mut brier = 0.0f64;
+                    let mut best: Option<(&str, u32)> = None;
+                    for (option, p) in distribution {
+                        let prob = p.value() as f64 / 1000.0;
+                        let target = if option == y { 1.0 } else { 0.0 };
+                        brier += (prob - target).powi(2);
+                        if best.is_none_or(|(_, bp)| p.value() > bp) {
+                            best = Some((option.as_str(), p.value()));
+                        }
+                    }
+                    choice_brier_sum += brier;
+                    if let Some((top, _)) = best {
+                        if top == y.as_str() {
+                            choice_correct += 1;
+                        }
+                    }
+                }
+                (CorpusLabel::Score(y), AnswerValue::Score { value, .. }) => {
+                    score_answered += 1;
+                    score_error_sum += (value - y).unsigned_abs() as f64;
+                }
+                _ => {}
+            }
+        }
+    }
+    let total = items.len() as f64;
+    let accuracy = if bool_samples.is_empty() {
+        None
+    } else {
+        let correct = bool_samples
+            .iter()
+            .filter(|(p, y)| (*p >= 0.5) == *y)
+            .count();
+        Some(correct as f64 / bool_samples.len() as f64)
+    };
+    Ok(ProviderMetrics {
+        provider_id: provider.provider_id().to_string(),
+        provider_version: provider.provider_version(),
+        estado: "measured".to_string(),
+        items: items.len(),
+        answered,
+        abstained,
+        discarded,
+        abstention_coverage: Some(abstained as f64 / total),
+        selective_coverage: Some(answered as f64 / total),
+        bool_items_answered: bool_samples.len(),
+        brier: brier_score(&bool_samples),
+        ece: expected_calibration_error(&bool_samples),
+        precision: precision_at_half(&bool_samples),
+        accuracy,
+        choice_items_answered: choice_answered,
+        choice_accuracy: if choice_answered == 0 {
+            None
+        } else {
+            Some(choice_correct as f64 / choice_answered as f64)
+        },
+        choice_brier: if choice_answered == 0 {
+            None
+        } else {
+            Some(choice_brier_sum / choice_answered as f64)
+        },
+        score_items_answered: score_answered,
+        score_mae: if score_answered == 0 {
+            None
+        } else {
+            Some(score_error_sum / score_answered as f64)
+        },
+        p95_declared_ms: percentile95(&provider.declared_ms()),
+        p95_wall_ms: percentile95(&provider.wall_ms()),
+        cost_units: provider.cost_units(),
+    })
+}
+
+/// Un estado de metricas solo cuenta como evaluacion del
+/// proveedor real con `measured_real` (BEG-142): un doble de
+/// prueba (`measured_double`), un `measured` generico de
+/// `run_corpus_bounded` y todo `NotRun` quedan fuera.
+pub fn evaluacion_es_real(estado: &str) -> bool {
+    estado == "measured_real"
+}
+
+/// Comparativa completa de BEG-142: metricas locales de
+/// BEG-128 y metricas Jev en agrupamiento unitario y
+/// agrupado, con las llamadas al transporte de cada modo.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComparativaJev {
+    pub local: ProviderMetrics,
+    pub jev_unitario: ProviderMetrics,
+    pub jev_agrupado: ProviderMetrics,
+    pub llamadas_unitario: usize,
+    pub llamadas_agrupado: usize,
+}
+
+impl ComparativaJev {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"local\":{},\"jev_unitario\":{},\"jev_agrupado\":{},\"llamadas_unitario\":{},\"llamadas_agrupado\":{}}}",
+            self.local.to_json(),
+            self.jev_unitario.to_json(),
+            self.jev_agrupado.to_json(),
+            self.llamadas_unitario,
+            self.llamadas_agrupado,
+        )
+    }
+}
+
+/// Ejecuta la comparativa del corpus contra el adaptador:
+/// primero las decisiones locales equivalentes de BEG-128
+/// (`run_corpus` inmediato), despues —solo si
+/// `adapter.status()` es `Ready`— el corpus por la via
+/// acotada en modo unitario (lotes de 1) y agrupado (un lote
+/// por cada `MAX_QUESTIONS_PER_BATCH` preguntas), cada uno
+/// con su envoltorio de medicion para no mezclar p95 ni
+/// coste entre modos. Sin `Ready`, ambas metricas Jev son
+/// `NotRun` con el motivo del adaptador y cero llamadas: la
+/// comparativa nunca inventa una medicion remota. Con
+/// `Ready`, el estado es `measured_real` si el transporte
+/// declara `es_real()` y `measured_double` en caso
+/// contrario; un error duro de la via acotada
+/// (`proveedor_sin_respuesta`, `hilo_no_disponible`) degrada
+/// ese modo a `NotRun` con ese motivo, no a metricas.
+pub fn comparativa_jev<T>(
+    adapter: Arc<JevAdapter<T>>,
+    items: &[CorpusItem],
+    budget: Duration,
+) -> ComparativaJev
+where
+    T: JevTransport + Send + Sync + 'static,
+{
+    let local_provider = TimingProvider::new(LocalClassifierProvider::from_corpus(items));
+    let local = run_corpus(&local_provider, items)
+        .unwrap_or_else(|_| ProviderMetrics::not_run("local-classifier", 1, "error_local", items.len()));
+    let status = adapter.status();
+    if status != JevStatus::Ready {
+        let reason = status.as_str();
+        return ComparativaJev {
+            local,
+            jev_unitario: ProviderMetrics::not_run("jev", 1, reason, items.len()),
+            jev_agrupado: ProviderMetrics::not_run("jev", 1, reason, items.len()),
+            llamadas_unitario: 0,
+            llamadas_agrupado: 0,
+        };
+    }
+    let estado_medido = if adapter.es_real() {
+        "measured_real"
+    } else {
+        "measured_double"
+    };
+    let correr = |batch_size: usize| {
+        let timed = Arc::new(TimingProvider::new(Arc::clone(&adapter)));
+        let antes = adapter.calls();
+        let resultado = run_corpus_bounded(&timed, items, batch_size, budget);
+        let llamadas = adapter.calls() - antes;
+        let metricas = match resultado {
+            Ok(mut metricas) => {
+                metricas.estado = estado_medido.to_string();
+                metricas
+            }
+            Err(motivo) => ProviderMetrics::not_run("jev", 1, motivo, items.len()),
+        };
+        (metricas, llamadas)
+    };
+    let (jev_unitario, llamadas_unitario) = correr(1);
+    let (jev_agrupado, llamadas_agrupado) = correr(items.len());
+    ComparativaJev {
+        local,
+        jev_unitario,
+        jev_agrupado,
+        llamadas_unitario,
+        llamadas_agrupado,
+    }
+}
+
 /// Estado Jev para el informe: sin adaptador listo no hay
-/// medicion — `NotRun` con motivo, metricas a `null`.
+/// medicion — `NotRun` con motivo, metricas a `null`. Con el
+/// adaptador listo tampoco ejecuta el corpus (para eso esta
+/// `comparativa_jev`, que necesita presupuesto y propiedad
+/// compartida): declara `ready_sin_correr`, nunca un PASS.
 pub fn jev_metrics<T: JevTransport>(
     adapter: &JevAdapter<T>,
     items: &[CorpusItem],
@@ -1543,16 +2247,20 @@ mod tests {
     /// del proveedor real: prueban la ruta payload -> transporte
     /// -> parseo -> `evaluate` sin red ni credenciales.
     struct DobleFielJev {
-        calls: Cell<usize>,
-        last_payload: RefCell<String>,
+        calls: AtomicUsize,
+        last_payload: Mutex<String>,
     }
 
     impl DobleFielJev {
         fn new() -> Self {
             Self {
-                calls: Cell::new(0),
-                last_payload: RefCell::new(String::new()),
+                calls: AtomicUsize::new(0),
+                last_payload: Mutex::new(String::new()),
             }
+        }
+
+        fn last_payload(&self) -> String {
+            self.last_payload.lock().expect("payload del doble").clone()
         }
     }
 
@@ -1562,8 +2270,9 @@ mod tests {
         }
 
         fn send(&self, payload_json: &str) -> Result<String, &'static str> {
-            self.calls.set(self.calls.get() + 1);
-            *self.last_payload.borrow_mut() = payload_json.to_string();
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            *self.last_payload.lock().expect("payload del doble") =
+                payload_json.to_string();
             Ok(
                 "{\"provider_id\":\"jev\",\"provider_version\":1,\"computed_revision\":7,\
                  \"answered_at_ms\":1750,\"expires_at_ms\":61000,\"cost_units\":9,\"answers\":[\
@@ -1614,7 +2323,7 @@ mod tests {
         }
         // Redaccion BEG-119: el payload que salio hacia el doble
         // solo contiene la lista cerrada de campos tipados.
-        let payload = adapter.transport.last_payload.borrow().clone();
+        let payload = adapter.transport.last_payload();
         assert!(payload.contains("\"batch_id\""), "{payload}");
         assert!(payload.contains("\"expected_revision\":7"), "{payload}");
         assert!(payload.contains("\"reference\":\"q-bool\""), "{payload}");
@@ -1702,5 +2411,529 @@ mod tests {
             1000
         );
         assert_eq!(pm(1).value(), 1);
+    }
+
+    // -- BEG-142: configuracion del operador, transporte real,
+    // proyeccion BEG-141 por el adaptador y comparativa
+    // acotada. Sin endpoint ni credenciales en este entorno,
+    // todo lo real se prueba contra loopback o se declara
+    // NOT_RUN; ningun doble cuenta como evaluacion real.
+
+    fn config_partes(
+        endpoint: Option<&str>,
+        credential: Option<&str>,
+        timeout: Option<&str>,
+    ) -> Result<JevRealConfig, &'static str> {
+        JevRealConfig::from_parts(endpoint, credential, timeout)
+    }
+
+    fn config_valida() -> JevRealConfig {
+        config_partes(
+            Some("https://jev.example.invalid/v1/decide"),
+            Some("SEKRET-142-NO-MOSTRAR"),
+            None,
+        )
+        .expect("configuracion de prueba valida")
+    }
+
+    #[test]
+    fn config_real_valida_motivos_cerrados_y_redacta() {
+        assert_eq!(config_partes(None, None, None).err(), Some("sin_endpoint"));
+        assert_eq!(
+            config_partes(Some(""), Some("k"), None).err(),
+            Some("sin_endpoint")
+        );
+        for malo in [
+            "jev.example.com",
+            "http://jev.example.com/v1",
+            "https://user@jev.example.com/v1",
+            "https://jev.example.com/v1?key=x",
+            "https://jev.example.com/v1#frag",
+            "https://jev.example.com:99999/v1",
+            "https://-bad.example.com/v1",
+            "ftp://jev.example.com/v1",
+            "https://jev.example.com/v1 con espacio",
+        ] {
+            assert_eq!(
+                config_partes(Some(malo), Some("k"), None).err(),
+                Some("endpoint_invalido"),
+                "{malo}"
+            );
+        }
+        for bueno in [
+            "https://jev.example.com/v1/decide",
+            "https://jev.example.com:8443",
+            "http://127.0.0.1:8080/x",
+            "http://localhost:9/x",
+            "http://[::1]:9/x",
+            "https://[2001:db8::1]/x",
+        ] {
+            assert!(
+                config_partes(Some(bueno), Some("k"), None).is_ok(),
+                "{bueno}"
+            );
+        }
+        // El endpoint se contrasta antes que la credencial.
+        assert_eq!(
+            config_partes(Some("sin-esquema"), None, None).err(),
+            Some("endpoint_invalido")
+        );
+        let ep = Some("https://jev.example.com/v1");
+        assert_eq!(config_partes(ep, None, None).err(), Some("sin_credenciales"));
+        assert_eq!(config_partes(ep, Some(""), None).err(), Some("sin_credenciales"));
+        for mala in ["con espacio", "con\tsalto", "con\nsalto"] {
+            assert_eq!(
+                config_partes(ep, Some(mala), None).err(),
+                Some("credencial_invalida"),
+                "{mala:?}"
+            );
+        }
+        for malo in ["abc", "99", "60001", "-5"] {
+            assert_eq!(
+                config_partes(ep, Some("k"), Some(malo)).err(),
+                Some("timeout_invalido"),
+                "{malo}"
+            );
+        }
+        let ok = config_partes(ep, Some("SEKRET-142-NO-MOSTRAR"), Some("250"))
+            .expect("config valida");
+        assert_eq!(ok.endpoint(), "https://jev.example.com/v1");
+        assert_eq!(ok.timeout_ms(), 250);
+        assert!(ok.credential_present());
+        let debug = format!("{ok:?}");
+        assert!(debug.contains("jev.example.com"), "{debug}");
+        assert!(!debug.contains("SEKRET-142"), "{debug}");
+        let por_defecto = config_valida();
+        assert_eq!(por_defecto.timeout_ms(), DEFAULT_JEV_TIMEOUT_MS);
+    }
+
+    #[cfg(not(feature = "jev-real"))]
+    #[test]
+    fn transporte_http_sin_feature_nunca_configurado() {
+        // Sin compilar jev-real no hay cliente HTTP/TLS: el
+        // transporte existe pero jamas se declara listo.
+        let transport = HttpJevTransport::new(config_valida());
+        assert!(!transport.configured());
+        assert!(!transport.es_real());
+        assert!(transport.credential_present());
+        assert_eq!(transport.send("{}"), Err("transporte_no_configurado"));
+        assert!(!format!("{transport:?}").contains("SEKRET-142"));
+        let adapter = JevAdapter::desde_config_real(config_valida()).with_opt_in(true);
+        assert_eq!(adapter.status().as_str(), "transporte_no_configurado");
+        assert!(adapter.status().is_not_run());
+        assert!(!adapter.es_real());
+    }
+
+    #[cfg(feature = "jev-real")]
+    #[test]
+    fn transporte_http_con_feature_configurado_sin_red() {
+        let transport = HttpJevTransport::new(config_valida());
+        assert!(transport.configured());
+        assert!(transport.es_real());
+        assert_eq!(transport.endpoint(), "https://jev.example.invalid/v1/decide");
+        assert!(!format!("{transport:?}").contains("SEKRET-142"));
+        // La configuracion real no es opt-in.
+        let adapter = JevAdapter::desde_config_real(config_valida());
+        assert_eq!(adapter.status().as_str(), "sin_opt_in");
+        let listo = JevAdapter::desde_config_real(config_valida()).with_opt_in(true);
+        assert_eq!(listo.status(), JevStatus::Ready);
+        assert!(listo.es_real());
+    }
+
+    fn ids_de_payload(payload: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut rest = payload;
+        while let Some(pos) = rest.find("\"id\":\"") {
+            let tail = &rest[pos..];
+            if let Some(id) = string_after(tail, "id") {
+                ids.push(id);
+            }
+            rest = &tail[1..];
+        }
+        ids
+    }
+
+    /// Servidor HTTP/1.1 de un solo uso sobre loopback real:
+    /// lee la peticion completa (cabeceras + cuerpo segun
+    /// Content-Length), la entrega por el canal y responde
+    /// con el cuerpo que `cuerpo` construye desde la peticion.
+    #[cfg(feature = "jev-real")]
+    fn servidor_loopback_una_vez(
+        estado: &'static str,
+        cuerpo: impl FnOnce(&str) -> String + Send + 'static,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let puerto = listener.local_addr().expect("direccion").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout de lectura");
+            let mut buf: Vec<u8> = Vec::new();
+            let mut trozo = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut trozo).expect("leer peticion");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&trozo[..n]);
+                let texto = String::from_utf8_lossy(&buf).to_lowercase();
+                if let Some(cabecera_fin) = texto.find("\r\n\r\n") {
+                    let content_length: usize = texto
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= cabecera_fin + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let peticion = String::from_utf8_lossy(&buf).to_string();
+            let _ = tx.send(peticion.clone());
+            let cuerpo_http = cuerpo(&peticion);
+            let respuesta = format!(
+                "HTTP/1.1 {estado}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo_http}",
+                cuerpo_http.len()
+            );
+            stream.write_all(respuesta.as_bytes()).expect("escribir");
+        });
+        (format!("http://127.0.0.1:{puerto}/v1/decide"), rx)
+    }
+
+    #[cfg(feature = "jev-real")]
+    fn cuerpo_jev_para(peticion: &str) -> String {
+        let issued = int_after(peticion, "issued_at_ms").unwrap_or(0);
+        let revision = int_after(peticion, "expected_revision").unwrap_or(7);
+        let ids = ids_de_payload(peticion);
+        let qid = ids.first().cloned().unwrap_or_else(|| "q".to_string());
+        format!(
+            "{{\"provider_id\":\"jev\",\"provider_version\":1,\"computed_revision\":{revision},\"answered_at_ms\":{},\"expires_at_ms\":{},\"cost_units\":3,\"answers\":[{{\"question_id\":\"{qid}\",\"outcome\":\"answered\",\"p_true_permille\":750,\"calibration_permille\":900}}]}}",
+            issued + 120,
+            issued + 60_000
+        )
+    }
+
+    #[cfg(feature = "jev-real")]
+    #[test]
+    fn transporte_real_loopback_envia_payload_y_recibe_sobre() {
+        // Cableado real de sockets: POST con
+        // Authorization Bearer (la credencial NO va en el
+        // cuerpo) y sobre Jev aplicado por `evaluate`.
+        let (endpoint, rx) = servidor_loopback_una_vez("200 OK", |p| cuerpo_jev_para(p));
+        let config = config_partes(
+            Some(endpoint.as_str()),
+            Some("SEKRET-142-NO-MOSTRAR"),
+            Some("2000"),
+        )
+        .expect("config loopback");
+        let transport = HttpJevTransport::new(config);
+        assert!(transport.configured() && transport.es_real());
+        let lote = batch_of(vec![question(
+            "q-bool",
+            "health.error_signal",
+            QuestionKind::Bool,
+        )]);
+        let texto = transport.send(&jev_payload(&lote)).expect("envio real");
+        assert!(texto.contains("\"provider_id\":\"jev\""), "{texto}");
+        let peticion = rx.recv_timeout(Duration::from_secs(5)).expect("peticion");
+        assert!(peticion.starts_with("POST "), "{peticion}");
+        let baja = peticion.to_lowercase();
+        assert!(
+            baja.contains("authorization: bearer sekret-142-no-mostrar"),
+            "{peticion}"
+        );
+        let (cabeceras, cuerpo) = peticion.split_once("\r\n\r\n").expect("separador");
+        assert!(cabeceras.to_lowercase().contains("content-type: application/json"));
+        assert!(cuerpo.contains("\"batch_id\":\"cmp-test\""), "{cuerpo}");
+        assert!(!cuerpo.contains("SEKRET-142"), "la credencial no va en el cuerpo");
+
+        // El adaptador completo sobre el transporte real.
+        let (endpoint2, _rx2) =
+            servidor_loopback_una_vez("200 OK", |p| cuerpo_jev_para(p));
+        let config2 = config_partes(Some(endpoint2.as_str()), Some("otra-clave"), None)
+            .expect("config loopback 2");
+        let adapter = JevAdapter::desde_config_real(config2).with_opt_in(true);
+        assert_eq!(adapter.status(), JevStatus::Ready);
+        let informe = evaluate(&adapter, &lote, 2_000).unwrap();
+        assert_eq!(informe.candidates.len(), 1, "{informe:?}");
+        assert_eq!(informe.counters.cost_units, 3);
+        assert_eq!(adapter.calls(), 1);
+    }
+
+    #[cfg(feature = "jev-real")]
+    #[test]
+    fn transporte_real_loopback_500_y_puerto_cerrado_fallan_cerrado() {
+        let (endpoint, _rx) = servidor_loopback_una_vez("500 Error", |_| "boom".to_string());
+        let config = config_partes(Some(endpoint.as_str()), Some("k"), Some("2000"))
+            .expect("config loopback");
+        let transport = HttpJevTransport::new(config);
+        assert_eq!(transport.send("{}"), Err("http_error"));
+
+        // HTTPS a un puerto cerrado: error de conexion o
+        // plazo, nunca un sobre inventado ni un panic.
+        let puerto = {
+            let oyente = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            oyente.local_addr().expect("dir").port()
+        };
+        let cerrado = format!("https://127.0.0.1:{puerto}/v1/decide");
+        let config = config_partes(Some(cerrado.as_str()), Some("k"), Some("300"))
+            .expect("config https cerrado");
+        let adapter =
+            JevAdapter::desde_config_real(config).with_opt_in(true);
+        let lote = batch_of(vec![question(
+            "q-bool",
+            "health.error_signal",
+            QuestionKind::Bool,
+        )]);
+        let sobre = adapter.decide(&lote);
+        assert!(matches!(
+            sobre.answers[0].outcome,
+            QuestionOutcome::Abstained { .. }
+        ));
+        assert_eq!(adapter.calls(), 1);
+    }
+
+    fn capsula_beg142() -> Capsule {
+        use crate::capsule::CapsuleItem;
+        use crate::situation::{Situation, SubjectKey};
+        let propio = SubjectKey {
+            app_name: "app-a".to_string(),
+            window_id: "win-1".to_string(),
+            pid: 4242,
+            generation: 777,
+        };
+        Capsule {
+            session_instance: "sess-a".to_string(),
+            subject: Some(propio.clone()),
+            identity_unverifiable: None,
+            revision: 7,
+            items: vec![CapsuleItem {
+                reference: "x-own".to_string(),
+                kind: "error",
+                level: Some(ObservationLevel::Observed),
+                basis: crate::ontology::BasisRef::source("health.trace_spans"),
+                absent_reason: None,
+                subject: Some(propio),
+                summary: format!(
+                    "\"name\":{},\"attribution_level\":\"deduced\"",
+                    crate::evidence::json_string("pago.error.timeout")
+                ),
+                detail: format!(
+                    "\"service\":{},\"duration_ns\":999",
+                    crate::evidence::json_string("SENTINEL-SVC-142")
+                ),
+            }],
+            items_truncated: 0,
+            raw_context_bytes: 10_000,
+            situation: Situation::new().snapshot(),
+        }
+    }
+
+    fn lote_proyectado() -> DecisionBatch {
+        batch_of(vec![DecisionQuestion {
+            id: "q-bool".to_string(),
+            ask: crate::decision::DecisionAsk {
+                rule_id: "health.error_signal".to_string(),
+                kind: QuestionKind::Bool,
+            },
+            context: Some(crate::decision::CapsuleContextRef {
+                reference: "x-own".to_string(),
+                level: ObservationLevel::Observed,
+                basis: crate::ontology::BasisRef::source("health.trace_spans"),
+            }),
+        }])
+    }
+
+    #[test]
+    fn proyeccion_beg141_via_adaptador_solo_minima_autorizada() {
+        let auth =
+            SessionExpansionAuthorization::for_session("sess-a").expect("sesion valida");
+        let adapter = ready_double_adapter()
+            .with_semantic_projection(capsula_beg142(), Some(auth));
+        let _ = adapter.decide(&lote_proyectado());
+        let payload = adapter.transport.last_payload();
+        assert!(payload.contains("\"projection\""), "{payload}");
+        assert!(payload.contains("\"expanded\":true"), "{payload}");
+        assert!(payload.contains("\"error.timeout\""), "{payload}");
+        assert!(payload.contains("\"attributed\""), "{payload}");
+        assert!(payload.contains("\"duration_ns\":999"), "{payload}");
+        for prohibido in ["SENTINEL-SVC-142", "pago", "SEKRET", "\"label\"", "\"features\""] {
+            assert!(!payload.contains(prohibido), "filtra {prohibido}: {payload}");
+        }
+
+        // Sin autorizacion de la sesion: solo la referencia
+        // opaca (expanded:false), como contrato de BEG-141.
+        let sin_auth = ready_double_adapter()
+            .with_semantic_projection(capsula_beg142(), None);
+        let _ = sin_auth.decide(&lote_proyectado());
+        let payload = sin_auth.transport.last_payload();
+        assert!(payload.contains("\"expanded\":false"), "{payload}");
+        assert!(payload.contains("sin_autorizacion"), "{payload}");
+        assert!(!payload.contains("\"category\""), "{payload}");
+        assert!(!payload.contains("SENTINEL-SVC-142"), "{payload}");
+    }
+
+    /// Doble contador para la comparativa: responde a cada
+    /// id del payload en el formato de cableado (bool 750),
+    /// con coste 1 por pregunta. Etiquetado doble: su
+    /// `es_real()` es el defecto `false`.
+    struct DobleContador {
+        llamadas: AtomicUsize,
+    }
+
+    impl JevTransport for DobleContador {
+        fn configured(&self) -> bool {
+            true
+        }
+
+        fn send(&self, payload_json: &str) -> Result<String, &'static str> {
+            self.llamadas.fetch_add(1, Ordering::Relaxed);
+            let issued = int_after(payload_json, "issued_at_ms").unwrap_or(0);
+            let revision = int_after(payload_json, "expected_revision").unwrap_or(7);
+            let ids = ids_de_payload(payload_json);
+            let answers: Vec<String> = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        "{{\"question_id\":{},\"outcome\":\"answered\",\"p_true_permille\":750}}",
+                        crate::evidence::json_string(id)
+                    )
+                })
+                .collect();
+            Ok(format!(
+                "{{\"provider_id\":\"jev\",\"provider_version\":1,\"computed_revision\":{revision},\"answered_at_ms\":{},\"expires_at_ms\":{},\"cost_units\":{},\"answers\":[{}]}}",
+                issued + 40,
+                issued + 60_000,
+                ids.len(),
+                answers.join(",")
+            ))
+        }
+    }
+
+    #[test]
+    fn comparativa_not_run_sin_opt_in_no_llama_al_transporte() {
+        let items = corpus();
+        let adapter = Arc::new(JevAdapter::new(UnconfiguredTransport));
+        let comp = comparativa_jev(adapter.clone(), &items, Duration::from_secs(5));
+        println!("COMP142-NOTRUN {}", comp.to_json());
+        assert_eq!(comp.local.estado, "measured");
+        assert_eq!(comp.local.items, 28);
+        assert_eq!(comp.jev_unitario.estado, "sin_opt_in");
+        assert_eq!(comp.jev_agrupado.estado, "sin_opt_in");
+        assert_eq!(comp.jev_unitario.brier, None);
+        assert_eq!(comp.jev_agrupado.p95_wall_ms, None);
+        assert_eq!(comp.llamadas_unitario, 0);
+        assert_eq!(comp.llamadas_agrupado, 0);
+        assert_eq!(adapter.calls(), 0);
+        assert!(!evaluacion_es_real(&comp.jev_unitario.estado));
+    }
+
+    #[test]
+    fn comparativa_con_doble_mide_agrupamiento_y_no_es_real() {
+        let items = corpus();
+        let adapter = Arc::new(
+            JevAdapter::new(DobleContador {
+                llamadas: AtomicUsize::new(0),
+            })
+            .with_opt_in(true)
+            .with_credential_present(true)
+            .with_endpoint_configured(true),
+        );
+        assert!(!adapter.es_real());
+        let comp = comparativa_jev(
+            Arc::clone(&adapter),
+            &items,
+            Duration::from_secs(5),
+        );
+        println!("COMP142-DOBLE {}", comp.to_json());
+        assert_eq!(comp.local.estado, "measured");
+        assert_eq!(comp.local.cost_units, 0);
+        for medico in [&comp.jev_unitario, &comp.jev_agrupado] {
+            assert_eq!(medico.estado, "measured_double", "{medico:?}");
+            assert!(!evaluacion_es_real(&medico.estado));
+            assert_eq!(medico.items, 28);
+            assert_eq!(
+                medico.answered + medico.abstained + medico.discarded,
+                28,
+                "{medico:?}"
+            );
+            assert_eq!(medico.bool_items_answered, 14, "{medico:?}");
+            assert_eq!(medico.cost_units, 28, "{medico:?}");
+            assert_eq!(medico.p95_declared_ms, Some(40.0), "{medico:?}");
+            assert!(medico.p95_wall_ms.is_some(), "{medico:?}");
+        }
+        assert_eq!(comp.llamadas_unitario, 28);
+        assert_eq!(comp.llamadas_agrupado, 1);
+        assert_eq!(adapter.calls(), 29);
+    }
+
+    /// Doble lento: duerme en `send` para probar el timeout
+    /// declarado de la via acotada sin bloquear al consumidor.
+    struct DobleLento {
+        retardo: Duration,
+    }
+
+    impl JevTransport for DobleLento {
+        fn configured(&self) -> bool {
+            true
+        }
+
+        fn send(&self, payload_json: &str) -> Result<String, &'static str> {
+            std::thread::sleep(self.retardo);
+            let issued = int_after(payload_json, "issued_at_ms").unwrap_or(0);
+            let ids = ids_de_payload(payload_json);
+            let answers: Vec<String> = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        "{{\"question_id\":{},\"outcome\":\"answered\",\"p_true_permille\":750}}",
+                        crate::evidence::json_string(id)
+                    )
+                })
+                .collect();
+            Ok(format!(
+                "{{\"provider_id\":\"jev\",\"provider_version\":1,\"computed_revision\":7,\"answered_at_ms\":{},\"expires_at_ms\":{},\"cost_units\":{},\"answers\":[{}]}}",
+                issued + 40,
+                issued + 60_000,
+                ids.len(),
+                answers.join(",")
+            ))
+        }
+    }
+
+    #[test]
+    fn corpus_bounded_timeout_declarado_no_bloquea() {
+        let items = corpus();
+        let adapter = JevAdapter::new(DobleLento {
+            retardo: Duration::from_millis(300),
+        })
+        .with_opt_in(true)
+        .with_credential_present(true)
+        .with_endpoint_configured(true);
+        let timed = Arc::new(TimingProvider::new(adapter));
+        let inicio = Instant::now();
+        let metricas = run_corpus_bounded(
+            &timed,
+            &items[..1],
+            1,
+            Duration::from_millis(30),
+        )
+        .expect("timeout declarado, no error duro");
+        assert!(
+            inicio.elapsed() < Duration::from_millis(250),
+            "el consumidor no espera al proveedor lento"
+        );
+        assert_eq!(metricas.estado, "measured");
+        assert_eq!(metricas.answered, 0);
+        assert_eq!(metricas.discarded, 1);
+        assert_eq!(
+            metricas.answered + metricas.abstained + metricas.discarded,
+            1
+        );
     }
 }
