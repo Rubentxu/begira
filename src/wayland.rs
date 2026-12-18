@@ -804,15 +804,17 @@ pub fn probe_portal() -> ProbeReport {
     }
 }
 
+/// Escapado JSON sin comillas envolventes, delegado en la
+/// fuente única `crate::evidence::json_string` (BEG-153):
+/// wayland era el único de los siete módulos que reimplementaba
+/// las reglas (comilla, barra y controles `< 0x20` como
+/// `\uXXXX`); la salida es byte a byte la misma. Se conserva
+/// esta envoltura porque los llamantes escriben las comillas
+/// por separado. Coste: una `String` temporal por escape en
+/// rutas frías de sonda/informe (sin impacto medido).
 fn json_escape_into(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
+    let quoted = crate::evidence::json_string(text);
+    out.push_str(&quoted[1..quoted.len() - 1]);
 }
 
 fn opt_str_json(out: &mut String, value: &Option<String>) {
