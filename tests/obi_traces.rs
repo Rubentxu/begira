@@ -24,6 +24,14 @@
 //!   desconectado se prueba en los unitarios con reloj falso),
 //!   y un segundo servicio (SDK) en la misma operación no se
 //!   mezcla en la reconciliación OBI∩SDK del objetivo.
+//! - BEG-100: la caducidad se mide con reloj monotónico (la
+//!   hora civil es solo contexto: los saltos civiles se
+//!   inyectan en los unitarios con relojes separados) y el
+//!   resumen distingue productor declarado, observado e
+//!   indeterminado. La prueba de laboratorio usa el doble
+//!   fiel etiquetado (`otlp-producer` stub), no un productor
+//!   OBI real — límite declarado en el propio test — y
+//!   declara versión del binario, procedencia y vigencia.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -201,6 +209,13 @@ fn obi_detected_scoped_reconciled_and_other_service_excluded() {
         body.contains("\"producer_label\":\"stub-obi\""),
         "body={body}"
     );
+    // BEG-100: antes de entrega, la identidad es solo
+    // declarada; jamás presentada como observada.
+    assert!(
+        body.contains("\"producer_source\":\"declared\""),
+        "body={body}"
+    );
+    assert!(body.contains("\"producer_observed\":false"), "body={body}");
     assert!(body.contains("\"privileges\":\"ordinary\""), "body={body}");
     assert!(body.contains("\"installs_probes\":false"), "body={body}");
     assert!(body.contains("socket 0600"), "body={body}");
@@ -268,6 +283,26 @@ fn obi_detected_scoped_reconciled_and_other_service_excluded() {
         "body={body}"
     );
     assert!(body.contains("\"freshness_window_ms\":30000"), "body={body}");
+    // BEG-100: tras la entrega la base es observada y la
+    // vigencia se mide en monotónico (civil solo contexto).
+    assert!(
+        body.contains("\"producer_source\":\"observed\""),
+        "body={body}"
+    );
+    assert!(body.contains("\"producer_observed\":true"), "body={body}");
+    assert!(
+        body.contains("\"freshness_clock\":\"monotonic\""),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"civil_time_role\":\"context_only\""),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"last_sample_at_monotonic_ms\":")
+            && !body.contains("\"last_sample_at_monotonic_ms\":null"),
+        "body={body}"
+    );
 
     // Explicación OBI-only: procedencia distinguible, duración
     // medida completa, sin parcialidad.
@@ -289,7 +324,7 @@ fn obi_detected_scoped_reconciled_and_other_service_excluded() {
     );
     assert!(body.contains("\"measured_union_ns\":100"), "body={body}");
     assert!(
-        body.contains("\"obi_coverage\":{\"target_service\":\"svc-http\",\"availability\":\"recently_observed\",\"origin_verified\":true"),
+        body.contains("\"obi_coverage\":{\"target_service\":\"svc-http\",\"producer_source\":\"observed\",\"availability\":\"recently_observed\",\"origin_verified\":true"),
         "body={body}"
     );
 
@@ -507,6 +542,13 @@ fn obi_absent_without_declaration_explained_without_blocking() {
     assert!(body.contains("\"state\":\"not_configured\""), "body={body}");
     assert!(body.contains("\"configured\":false"), "body={body}");
     assert!(body.contains("\"target_service\":null"), "body={body}");
+    // BEG-100: sin declaración ni productor, la base es
+    // indeterminada y la degradación queda visible.
+    assert!(
+        body.contains("\"producer_source\":\"indeterminate\""),
+        "body={body}"
+    );
+    assert!(body.contains("\"producer_observed\":false"), "body={body}");
     assert!(body.contains("no escanea ni instala sondas"), "body={body}");
     assert!(body.contains("sigue intacto"), "body={body}");
 
@@ -608,5 +650,125 @@ fn obi_declaration_errors_are_usage_errors() {
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(!socket.exists());
+}
+
+/// Laboratorio BEG-100 (DoD): prueba equipada declarando
+/// versión, procedencia y vigencia sobre el **doble fiel
+/// etiquetado** (`begira otlp-producer` stub, fiel al
+/// contrato OTLP/JSON de BEG-029).
+///
+/// LÍMITE declarado: no hay un laboratorio con un productor
+/// OBI real en esta máquina y no se instalan sondas; la
+/// prueba con productor real sigue el procedimiento de
+/// `src/obi.rs` en el entorno que lo tenga. Aquí se contrasta
+/// el mismo flujo con productor autorizado (doble) y sin él,
+/// y los saltos del reloj civil se inyectan en los unitarios
+/// de `obi.rs`/`otlp.rs` con relojes separados.
+#[test]
+fn obi_lab_doble_fiel_declara_version_procedencia_y_vigencia() {
+    // Versión declarada: la del binario bajo prueba.
+    let out = Command::new(bin())
+        .arg("version")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "begira version falló");
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(version, format!("begira {}", env!("CARGO_PKG_VERSION")));
+
+    let socket = test_socket("lab100");
+    let mut serve = spawn_serve(
+        &socket,
+        &["--obi-service", "svc-http", "--obi-producer", "doble-fiel-beg100"],
+    );
+    wait_socket(&socket);
+
+    // Procedencia antes de entregar: solo declarada.
+    let (status, body) = http(&socket, "GET", "/v1/obi/status");
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains("\"producer_source\":\"declared\""),
+        "version={version} body={body}"
+    );
+    assert!(body.contains("\"producer_observed\":false"), "body={body}");
+    assert!(body.contains("\"producer_detected\":false"), "body={body}");
+
+    // El doble fiel entrega una medición en ámbito.
+    let obi_only = payload(
+        &[span_json(
+            TRACE_OBI_ONLY,
+            "0000000000000101",
+            None,
+            "GET /health",
+            0,
+            100,
+            &source_extra("obi"),
+        )],
+        "svc-http",
+    );
+    let out = run_producer(&socket, &format!("{obi_only}\n"));
+    assert!(
+        out.status.success(),
+        "doble fiel falló: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Procedencia observada + vigencia monotónica declaradas.
+    let (status, body) = http(&socket, "GET", "/v1/obi/status");
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains("\"producer_source\":\"observed\""),
+        "version={version} body={body}"
+    );
+    assert!(body.contains("\"producer_observed\":true"), "body={body}");
+    assert!(body.contains("\"producer_detected\":true"), "body={body}");
+    assert!(
+        body.contains("\"availability\":\"recently_observed\""),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"freshness_clock\":\"monotonic\""),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"civil_time_role\":\"context_only\""),
+        "body={body}"
+    );
+    assert!(body.contains("\"freshness_window_ms\":30000"), "body={body}");
+    assert!(
+        body.contains("\"last_sample_age_ms\":")
+            && !body.contains("\"last_sample_age_ms\":null"),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"last_sample_at_unix_ms\":")
+            && !body.contains("\"last_sample_at_unix_ms\":null"),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"last_sample_at_monotonic_ms\":")
+            && !body.contains("\"last_sample_at_monotonic_ms\":null"),
+        "body={body}"
+    );
+
+    // La explicación de la operación declara la misma base.
+    let (status, body) = http(
+        &socket,
+        "GET",
+        &format!("/v1/traces/explain?trace_id={TRACE_OBI_ONLY}"),
+    );
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains("\"producer_source\":\"observed\""),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"freshness_clock\":\"monotonic\""),
+        "body={body}"
+    );
+
+    let (_, body) = http(&socket, "DELETE", "/revoke");
+    assert_eq!(body, "{\"state\":\"revoked\"}");
+    let _ = serve.wait();
     assert!(!socket.exists());
 }

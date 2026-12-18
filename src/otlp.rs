@@ -81,6 +81,12 @@
 //!   devolviendo lo ya ingerido— añade a sus motivos de
 //!   parcialidad de BEG-064 el `obi_producer_availability_unknown`
 //!   y el bloque `obi_coverage`, sin inventar vocabulario nuevo.
+//!   La edad de la última muestra se mide con reloj
+//!   monotónico de recepción y la hora civil de llegada queda
+//!   solo como contexto (BEG-100, `obi.rs`): un salto del
+//!   reloj civil no rejuvenece ni caduca muestras, y la
+//!   cobertura declara la base del productor
+//!   (`producer_source`: declarado/observado/indeterminado).
 //! - **Listado barato e instantáneas** (BEG-064): el listado
 //!   ordinario (`GET /v1/traces`) no construye la explicación
 //!   completa ni examina pares de tramos: usa totales mantenidos
@@ -714,10 +720,11 @@ pub struct StoreCounters {
     pair_examinations: AtomicU64,
 }
 
-/// Reloj del almacén (ms Unix): fecha la llegada de las
-/// muestras OBI y la edad al consultar (BEG-073). El de
-/// producción es el reloj del sistema; los tests inyectan uno
-/// controlable para aging determinista sin esperas reales.
+/// Reloj del almacén en ms: los de producción son la hora
+/// civil (`SystemTime`, solo contexto de llegada) y el reloj
+/// monotónico del proceso (edad y caducidad, BEG-100); los
+/// tests inyectan relojes controlables para aging y saltos
+/// civiles deterministas sin esperas reales.
 pub type StoreClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Almacén de trazas saneadas, en memoria. Agrupa solo por
@@ -734,7 +741,12 @@ pub struct TraceStore {
     obi_config: ObiConfig,
     obi_counters: ObiCounters,
     counters: Arc<StoreCounters>,
+    /// Hora civil (ms Unix): solo contexto de llegada de la
+    /// última muestra (BEG-100); jamás decide su edad.
     clock: StoreClock,
+    /// Reloj monotónico (ms del proceso): único que decide
+    /// edad, disponibilidad y caducidad (BEG-100).
+    mono_clock: StoreClock,
 }
 
 impl Default for TraceStore {
@@ -748,6 +760,7 @@ impl Default for TraceStore {
             obi_counters: ObiCounters::default(),
             counters: Arc::new(StoreCounters::default()),
             clock: Arc::new(crate::obi::now_unix_ms),
+            mono_clock: Arc::new(crate::obi::monotonic_now_ms),
         }
     }
 }
@@ -794,14 +807,34 @@ impl TraceStore {
         }
     }
 
-    /// Almacén con ámbito OBI y reloj inyectado (BEG-073):
-    /// producción usa el reloj del sistema; los tests avanzan
-    /// un reloj falso para envejecer la última muestra sin
-    /// esperas reales.
+    /// Almacén con ámbito OBI y un reloj inyectado (BEG-073,
+    /// compatibilidad): el mismo reloj alimenta la hora civil
+    /// de contexto y el monotónico de caducidad, como en los
+    /// tests históricos de envejecimiento. Producción no lo
+    /// usa: separa ambos relojes (BEG-100).
     pub fn new_with_obi_and_clock(config: ObiConfig, clock: StoreClock) -> Self {
         Self {
             obi_config: config,
+            mono_clock: Arc::clone(&clock),
             clock,
+            ..Self::default()
+        }
+    }
+
+    /// Almacén con ámbito OBI y relojes separados inyectados
+    /// (BEG-100): `civil_clock` solo fecha la llegada como
+    /// contexto; `mono_clock` decide edad y caducidad. Los
+    /// tests mueven uno sin el otro para inyectar saltos del
+    /// reloj civil sin tocar la vigencia monotónica.
+    pub fn new_with_obi_and_clocks(
+        config: ObiConfig,
+        civil_clock: StoreClock,
+        mono_clock: StoreClock,
+    ) -> Self {
+        Self {
+            obi_config: config,
+            clock: civil_clock,
+            mono_clock,
             ..Self::default()
         }
     }
@@ -810,16 +843,20 @@ impl TraceStore {
         (self.clock)()
     }
 
+    fn mono_now_ms(&self) -> u64 {
+        (self.mono_clock)()
+    }
+
     /// Estado del adaptador OBI (BEG-030/BEG-073): configurado
     /// o no, última muestra fechada, origen verificado,
     /// disponibilidad derivada de la entrega reciente,
     /// contadores de aceptadas y omitidas.
     pub fn obi_status_json(&self) -> String {
-        crate::obi::status_json_at(&self.obi_config, &self.obi_counters, self.now_ms())
+        crate::obi::status_json_at(&self.obi_config, &self.obi_counters, self.mono_now_ms())
     }
 
     fn obi_summary_json(&self) -> String {
-        crate::obi::summary_json_at(&self.obi_config, &self.obi_counters, self.now_ms())
+        crate::obi::summary_json_at(&self.obi_config, &self.obi_counters, self.mono_now_ms())
     }
 
     /// Cobertura OBI para una instantánea en el instante
@@ -835,10 +872,12 @@ impl TraceStore {
         Option<u64>,
         Option<u64>,
         bool,
+        &'static str,
+        Option<u64>,
     ) {
-        let now_ms = self.now_ms();
+        let now_mono_ms = self.mono_now_ms();
         let availability =
-            crate::obi::availability_of(&self.obi_config, &self.obi_counters, now_ms);
+            crate::obi::availability_of(&self.obi_config, &self.obi_counters, now_mono_ms);
         let target = self.obi_config.target_service().map(str::to_string);
         let has_target_span = match &target {
             Some(t) => spans.iter().any(|s| s.service.as_deref() == Some(t.as_str())),
@@ -852,8 +891,10 @@ impl TraceStore {
             availability.as_str(),
             crate::obi::origin_verified_of(&self.obi_counters),
             self.obi_counters.last_accepted_unix_ms,
-            crate::obi::last_sample_age_ms(&self.obi_counters, now_ms),
+            crate::obi::last_sample_age_ms(&self.obi_counters, now_mono_ms),
             availability_unknown,
+            crate::obi::producer_source_of(&self.obi_config, &self.obi_counters).as_str(),
+            self.obi_counters.last_accepted_monotonic_ms,
         )
     }
 
@@ -1020,8 +1061,11 @@ impl TraceStore {
         obi_omitted_by_trace: &mut HashMap<String, u64>,
     ) {
         // Llegada de este tramo al endpoint autorizado
-        // (BEG-073): fecha la última muestra OBI si se almacena.
+        // (BEG-073/BEG-100): fecha la última muestra OBI si se
+        // almacena, en hora civil (contexto) y en monotónico
+        // (caducidad). Los saltos civiles no mueven la edad.
         let arrival_ms = self.now_ms();
+        let arrival_mono_ms = self.mono_now_ms();
         let mut counters = DropCounters::default();
         // Campos desconocidos y metadatos fuera de la lista cerrada.
         if let Json::Obj(members) = span {
@@ -1311,6 +1355,7 @@ impl TraceStore {
             report.obi_accepted += 1;
             self.obi_counters.accepted += 1;
             self.obi_counters.last_accepted_unix_ms = Some(arrival_ms);
+            self.obi_counters.last_accepted_monotonic_ms = Some(arrival_mono_ms);
         }
         if !report.trace_ids.contains(&trace_id) {
             report.trace_ids.push(trace_id);
@@ -1900,9 +1945,16 @@ pub struct Explanation {
     /// Servicio objetivo OBI declarado, si lo hay (BEG-073).
     pub obi_target_service: Option<String>,
     /// Llegada de la última muestra OBI en ámbito (BEG-073).
+    /// Hora civil: solo contexto mostrado (BEG-100).
     pub obi_last_sample_at_unix_ms: Option<u64>,
-    /// Edad de esa muestra al consultar (BEG-073).
+    /// Edad monotónica de esa muestra al consultar
+    /// (BEG-100): la única que decide la vigencia.
     pub obi_last_sample_age_ms: Option<u64>,
+    /// Base del productor al consultar (BEG-100):
+    /// `declared`/`observed`/`indeterminate`.
+    pub obi_producer_source: &'static str,
+    /// Sello monotónico de la última muestra (BEG-100).
+    pub obi_last_sample_at_monotonic_ms: Option<u64>,
 }
 
 fn opt_u64_json(value: Option<u64>) -> String {
@@ -1930,11 +1982,13 @@ impl Explanation {
             .map(json_string)
             .unwrap_or_else(|| "null".to_string());
         format!(
-            "{{\"target_service\":{},\"availability\":{},\"origin_verified\":{},\"last_sample_at_unix_ms\":{},\"last_sample_age_ms\":{},\"freshness_window_ms\":{}}}",
+            "{{\"target_service\":{},\"producer_source\":{},\"availability\":{},\"origin_verified\":{},\"last_sample_at_unix_ms\":{},\"last_sample_at_monotonic_ms\":{},\"last_sample_age_ms\":{},\"freshness_window_ms\":{},\"freshness_clock\":\"monotonic\",\"civil_time_role\":\"context_only\"}}",
             target,
+            json_string(self.obi_producer_source),
             json_string(self.obi_availability),
             self.obi_origin_verified,
             opt_u64_json(self.obi_last_sample_at_unix_ms),
+            opt_u64_json(self.obi_last_sample_at_monotonic_ms),
             opt_u64_json(self.obi_last_sample_age_ms),
             crate::obi::PRODUCER_FRESHNESS_WINDOW_MS,
         )
@@ -2079,6 +2133,10 @@ pub struct TraceSnapshot {
     pub obi_origin_verified: bool,
     pub obi_last_sample_at_unix_ms: Option<u64>,
     pub obi_last_sample_age_ms: Option<u64>,
+    /// Base del productor en la instantánea (BEG-100).
+    pub obi_producer_source: &'static str,
+    /// Sello monotónico de la última muestra (BEG-100).
+    pub obi_last_sample_at_monotonic_ms: Option<u64>,
     pub obi_availability_unknown: bool,
     /// Presencia del destino de cada enlace, en el orden de
     /// `spans` y de los enlaces de cada tramo.
@@ -2125,6 +2183,8 @@ impl TraceStore {
             obi_last_sample_at_unix_ms,
             obi_last_sample_age_ms,
             obi_availability_unknown,
+            obi_producer_source,
+            obi_last_sample_at_monotonic_ms,
         ) = self.obi_coverage_now(&trace.spans);
         Some(TraceSnapshot {
             trace_id: trace_id.to_string(),
@@ -2140,6 +2200,8 @@ impl TraceStore {
             obi_origin_verified,
             obi_last_sample_at_unix_ms,
             obi_last_sample_age_ms,
+            obi_producer_source,
+            obi_last_sample_at_monotonic_ms,
             obi_availability_unknown,
             link_targets_present,
             counters: Arc::clone(&self.counters),
@@ -2621,6 +2683,8 @@ pub fn explain_snapshot(
             obi_target_service: snap.obi_target_service.clone(),
             obi_last_sample_at_unix_ms: snap.obi_last_sample_at_unix_ms,
             obi_last_sample_age_ms: snap.obi_last_sample_age_ms,
+            obi_producer_source: snap.obi_producer_source,
+            obi_last_sample_at_monotonic_ms: snap.obi_last_sample_at_monotonic_ms,
         };
         snap.counters
             .pair_examinations
@@ -3518,9 +3582,10 @@ mod tests {
             .contains(&"obi_producer_availability_unknown"), "{:?}", explanation.partial_reasons);
         let json = explanation.to_json();
         assert!(
-            json.contains("\"obi_coverage\":{\"target_service\":\"svc-obi\",\"availability\":\"unknown_stale_sample\""),
+            json.contains("\"obi_coverage\":{\"target_service\":\"svc-obi\",\"producer_source\":\"observed\",\"availability\":\"unknown_stale_sample\""),
             "json={json}"
         );
+        assert!(json.contains("\"freshness_clock\":\"monotonic\""), "json={json}");
         // El listado coincide (vocabulario BEG-064 compartido).
         let list = store.render_list_json(&|_, _| None);
         assert!(
@@ -3561,9 +3626,194 @@ mod tests {
         assert_eq!(explanation.obi_availability, "unknown_no_sample");
         assert!(!explanation.obi_origin_verified);
         assert_eq!(explanation.obi_last_sample_at_unix_ms, None);
+        // BEG-100: servicio sin etiqueta y sin muestra →
+        // base indeterminada, nunca observada fingida.
+        assert_eq!(explanation.obi_producer_source, "indeterminate");
+        assert_eq!(explanation.obi_last_sample_at_monotonic_ms, None);
         assert!(explanation
             .partial_reasons
             .contains(&"obi_producer_availability_unknown"), "{:?}", explanation.partial_reasons);
+    }
+
+    #[test]
+    fn civil_clock_jumps_do_not_change_mono_freshness() {
+        // BEG-100 (AC1/AC3, con productor autorizado): mismo
+        // flujo y misma muestra; mover solo la hora civil
+        // (atrás y adelante) no altera edad ni vigencia, y
+        // vencer la ventana monotónica caduca aunque la
+        // hora civil parezca reciente.
+        let (civil, civil_clock) = fake_clock(1_700_000_000_000);
+        let (mono, mono_clock) = fake_clock(1_000_000);
+        let mut store = TraceStore::new_with_obi_and_clocks(
+            ObiConfig::new(Some("svc-obi".to_string()), Some("stub".to_string())).unwrap(),
+            civil_clock,
+            mono_clock,
+        );
+        let obi = span_json(
+            TRACE_A,
+            "00000000000000a1",
+            None,
+            "obi-server",
+            0,
+            100,
+            &source_extra("obi"),
+        );
+        store
+            .ingest_json(payload(&[obi], "svc-obi").as_bytes())
+            .unwrap();
+        let status = store.obi_status_json();
+        assert!(status.contains("\"producer_detected\":true"), "{status}");
+        assert!(status.contains("\"producer_source\":\"observed\""), "{status}");
+        assert!(
+            status.contains("\"last_sample_at_unix_ms\":1700000000000"),
+            "{status}"
+        );
+        assert!(
+            status.contains("\"last_sample_at_monotonic_ms\":1000000"),
+            "{status}"
+        );
+        assert!(status.contains("\"last_sample_age_ms\":0"), "{status}");
+
+        // Salto civil atrás de 2 h: la edad monotónica manda
+        // (5000 ms tras avanzar solo el monotónico).
+        civil.store(1_700_000_000_000 - 7_200_000, Ordering::Relaxed);
+        mono.store(1_005_000, Ordering::Relaxed);
+        let status = store.obi_status_json();
+        assert!(status.contains("\"producer_detected\":true"), "{status}");
+        assert!(status.contains("\"last_sample_age_ms\":5000"), "{status}");
+
+        // Vence la ventana monotónica con la civil «atrás»:
+        // la muestra antigua no parece vigente (era el
+        // defecto: edad saturada a 0 y recently_observed).
+        mono.store(
+            1_000_000 + crate::obi::PRODUCER_FRESHNESS_WINDOW_MS + 5_000,
+            Ordering::Relaxed,
+        );
+        let status = store.obi_status_json();
+        assert!(
+            status.contains("\"state\":\"producer_historical_availability_unknown\""),
+            "{status}"
+        );
+        assert!(status.contains("\"producer_detected\":false"), "{status}");
+        assert!(
+            status.contains("\"availability\":\"unknown_stale_sample\""),
+            "{status}"
+        );
+        assert!(status.contains("\"producer_source\":\"observed\""), "{status}");
+        assert!(
+            status.contains(&format!(
+                "\"last_sample_age_ms\":{}",
+                crate::obi::PRODUCER_FRESHNESS_WINDOW_MS + 5_000
+            )),
+            "{status}"
+        );
+        let explanation = store.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.obi_availability, "unknown_stale_sample");
+        assert_eq!(explanation.obi_producer_source, "observed");
+        assert_eq!(explanation.obi_last_sample_at_monotonic_ms, Some(1_000_000));
+        assert_eq!(
+            explanation.obi_last_sample_age_ms,
+            Some(crate::obi::PRODUCER_FRESHNESS_WINDOW_MS + 5_000)
+        );
+        assert!(explanation
+            .partial_reasons
+            .contains(&"obi_producer_availability_unknown"), "{:?}", explanation.partial_reasons);
+        let json = explanation.to_json();
+        assert!(json.contains("\"freshness_clock\":\"monotonic\""), "{json}");
+        assert!(json.contains("\"civil_time_role\":\"context_only\""), "{json}");
+
+        // Salto civil adelante de 1 h y nueva entrega: lo
+        // reciente no caduca por el salto; la edad vuelve a 0
+        // solo por la nueva llegada monotónica.
+        civil.store(1_700_000_000_000 + 3_600_000, Ordering::Relaxed);
+        let obi2 = span_json(
+            TRACE_B,
+            "00000000000000b1",
+            None,
+            "obi-2",
+            0,
+            10,
+            &source_extra("obi"),
+        );
+        store
+            .ingest_json(payload(&[obi2], "svc-obi").as_bytes())
+            .unwrap();
+        let status = store.obi_status_json();
+        assert!(status.contains("\"producer_detected\":true"), "{status}");
+        assert!(status.contains("\"last_sample_age_ms\":0"), "{status}");
+        assert!(
+            status.contains(&format!(
+                "\"last_sample_at_unix_ms\":{}",
+                1_700_000_000_000u64 + 3_600_000
+            )),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn same_flow_without_authorized_producer_degrades_visibly() {
+        // BEG-100 (AC2/AC3, sin productor autorizado): el
+        // mismo flujo degrada conservando la degradación
+        // visible; lo declarado jamás se presenta observado.
+        let (_now, clock) = fake_clock(2_000_000);
+        let mut declared_only = TraceStore::new_with_obi_and_clock(
+            ObiConfig::new(Some("svc-obi".to_string()), Some("stub".to_string())).unwrap(),
+            clock,
+        );
+        let sdk = span_json(
+            TRACE_A,
+            "00000000000000a1",
+            None,
+            "sdk-only",
+            0,
+            40,
+            &source_extra("sdk"),
+        );
+        declared_only
+            .ingest_json(payload(&[sdk], "svc-obi").as_bytes())
+            .unwrap();
+        let status = declared_only.obi_status_json();
+        assert!(status.contains("\"producer_source\":\"declared\""), "{status}");
+        assert!(status.contains("\"producer_observed\":false"), "{status}");
+        assert!(status.contains("\"producer_detected\":false"), "{status}");
+        assert!(status.contains("\"origin_verified\":false"), "{status}");
+        assert!(
+            status.contains("\"availability\":\"unknown_no_sample\""),
+            "{status}"
+        );
+        let explanation = declared_only.explain(TRACE_A, None).unwrap();
+        assert_eq!(explanation.obi_producer_source, "declared");
+        assert!(!explanation.obi_origin_verified);
+        assert!(explanation
+            .partial_reasons
+            .contains(&"obi_producer_availability_unknown"), "{:?}", explanation.partial_reasons);
+
+        // Sin declaración alguna: la medición OBI se omite y
+        // la base es indeterminada, sin fingir observación.
+        let (_now2, clock2) = fake_clock(2_000_000);
+        let mut bare = TraceStore::new_with_obi_and_clock(ObiConfig::default(), clock2);
+        let obi = span_json(
+            TRACE_A,
+            "00000000000000a1",
+            None,
+            "obi-server",
+            0,
+            100,
+            &source_extra("obi"),
+        );
+        let report = bare
+            .ingest_json(payload(&[obi], "svc-obi").as_bytes())
+            .unwrap();
+        assert_eq!(report.obi_out_of_scope, 1);
+        assert_eq!(report.obi_accepted, 0);
+        let status = bare.obi_status_json();
+        assert!(status.contains("\"state\":\"not_configured\""), "{status}");
+        assert!(
+            status.contains("\"producer_source\":\"indeterminate\""),
+            "{status}"
+        );
+        assert!(status.contains("\"producer_observed\":false"), "{status}");
+        assert!(status.contains("\"producer_detected\":false"), "{status}");
     }
 
     #[test]
