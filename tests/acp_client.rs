@@ -165,8 +165,17 @@ fn compatible_turn_presents_three_classes_and_denies_permission_by_default() {
 
     let negotiation = line_with(&body, "negotiation");
     assert!(negotiation.contains("\"compatible\":true"), "{negotiation}");
+    // BEG-054: sin declaración el alcance es desconocido, nunca estricto.
     assert!(
-        negotiation.contains("\"strict_observer\":true"),
+        negotiation.contains("\"strict_observer\":false"),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("\"observer_scope\":\"unknown\""),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("\"external_declaration\":\"absent\""),
         "{negotiation}"
     );
     assert!(
@@ -501,9 +510,164 @@ fn external_capabilities_are_not_offered_as_strict_observer() {
         negotiation.contains("agent_external_capability_not_isolated:filesystem"),
         "{negotiation}"
     );
+    // BEG-054 AC#2: límite identificado y lectura Begira ofrecida.
+    assert!(
+        negotiation.contains("\"observer_scope\":\"declared_external_capabilities\""),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains(
+            "\"reading_alternative\":\"acp_proposal_result_presentation_with_permission_gating\""
+        ),
+        "{negotiation}"
+    );
     let fin = line_with(&body, "final");
     assert!(fin.contains("\"strict_observer\":false"), "{fin}");
     assert!(fin.contains("\"state\":\"completed\""), "{fin}");
+}
+
+#[test]
+fn absent_empty_and_verified_declarations_are_distinguished() {
+    // BEG-054: ausencia ≠ vacío explícito ≠ garantía verificada.
+    // (a) Ausente: desconocido, nunca estricto, también en permisos.
+    let out = run_acp(
+        &[],
+        &stub_cmd(&[format!("log={}", log_path("b54-ausente").display())]),
+    );
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 0, "{body}");
+    let negotiation = line_with(&body, "negotiation");
+    assert!(
+        negotiation.contains("\"strict_observer\":false"),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("\"observer_scope\":\"unknown\""),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("\"external_declaration\":\"absent\""),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("agent_external_capabilities_unknown:declaration_absent"),
+        "{negotiation}"
+    );
+    let fin = line_with(&body, "final");
+    assert!(fin.contains("\"strict_observer\":false"), "{fin}");
+    assert!(fin.contains("\"observer_scope\":\"unknown\""), "{fin}");
+    let perm = body
+        .lines()
+        .find(|l| l.contains("\"class\":\"permission_request\""))
+        .expect("permiso presentado");
+    assert!(perm.contains("\"observer_scope\":\"unknown\""), "{perm}");
+    assert!(perm.contains("\"strict_observer\":false"), "{perm}");
+
+    // (b) Vacía explícita sin garantía: declarada, pero desconocida.
+    let out = run_acp(
+        &[],
+        &stub_cmd(&[
+            "external_empty=1".into(),
+            format!("log={}", log_path("b54-vacia").display()),
+        ]),
+    );
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 0, "{body}");
+    let negotiation = line_with(&body, "negotiation");
+    assert!(
+        negotiation.contains("\"strict_observer\":false"),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("\"external_declaration\":\"empty\""),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("\"observer_scope\":\"unknown\""),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("agent_external_capabilities_unknown:no_verified_guarantee"),
+        "{negotiation}"
+    );
+    let fin = line_with(&body, "final");
+    assert!(fin.contains("\"external_declaration\":\"empty\""), "{fin}");
+    assert!(fin.contains("\"strict_observer\":false"), "{fin}");
+
+    // (c) Vacía explícita + garantía declarada: estricto con fundamento visible.
+    let out = run_acp(
+        &[],
+        &stub_cmd(&[
+            "external_empty=1".into(),
+            "strict_guarantee=1".into(),
+            format!("log={}", log_path("b54-verificada").display()),
+        ]),
+    );
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 0, "{body}");
+    let negotiation = line_with(&body, "negotiation");
+    assert!(
+        negotiation.contains("\"strict_observer\":true"),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("\"observer_scope\":\"verified_strict_observer\""),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("agent_declared_strict_observer_guarantee"),
+        "fundamento visible: {negotiation}"
+    );
+    assert!(
+        negotiation.contains("begira_offers_no_filesystem_or_terminal_to_agent"),
+        "{negotiation}"
+    );
+    let fin = line_with(&body, "final");
+    assert!(fin.contains("\"strict_observer\":true"), "{fin}");
+    assert!(
+        fin.contains("agent_declared_strict_observer_guarantee"),
+        "{fin}"
+    );
+    let perm = body
+        .lines()
+        .find(|l| l.contains("\"class\":\"permission_request\""))
+        .expect("permiso presentado");
+    assert!(
+        perm.contains("\"observer_scope\":\"verified_strict_observer\""),
+        "{perm}"
+    );
+
+    // (d) Garantía con capacidades declaradas: contradicción, no estricto.
+    let out = run_acp(
+        &[],
+        &stub_cmd(&[
+            "external=terminal".into(),
+            "strict_guarantee=1".into(),
+            format!("log={}", log_path("b54-contra").display()),
+        ]),
+    );
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 0, "{body}");
+    let negotiation = line_with(&body, "negotiation");
+    assert!(
+        negotiation.contains("\"strict_observer\":false"),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("\"observer_scope\":\"declared_external_capabilities\""),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("agent_external_capability_not_isolated:terminal"),
+        "{negotiation}"
+    );
+    assert!(
+        negotiation.contains("reading_alternative"),
+        "alternativa de lectura ofrecida: {negotiation}"
+    );
+    // La alternativa se conserva: propuesta y permiso siguen presentándose.
+    assert!(body.contains("\"class\":\"proposal\""), "{body}");
+    assert!(body.contains("\"class\":\"permission_request\""), "{body}");
 }
 
 #[test]

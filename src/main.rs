@@ -462,9 +462,14 @@ fn print_help() {
          \x20                                solo con declaración mutua\n\
          \x20                                (--socket --with-mcp-context + agente\n\
          \x20                                compatible); jamás MCP-sobre-ACP.\n\
-         \x20                                Si el agente declara capacidades\n\
-         \x20                                externas, se indica el límite y no\n\
-         \x20                                se ofrece como observador estricto.\n\
+         \x20                                Alcance (BEG-054): sin declaración\n\
+         \x20                                de capacidades externas el alcance\n\
+         \x20                                es desconocido (unknown), nunca\n\
+         \x20                                observador estricto; con capacidades\n\
+         \x20                                declaradas se indica el límite y se\n\
+         \x20                                ofrece la lectura Begira; la etiqueta\n\
+         \x20                                estricta exige garantía verificada\n\
+         \x20                                con su fundamento visible.\n\
          \x20                                Agente incompatible: degradación\n\
          \x20                                declarada, sin sesión a medias.\n\
          \x20                                Salida: 0 turno, 3 cancelado,\n\

@@ -66,20 +66,38 @@
 //! MCP-sobre-ACP: nunca se envían entradas `http`/`sse` en
 //! `mcpServers` aunque el agente las anuncie en `mcpCapabilities`.
 //!
-//! Observador estricto (AC#3): del lado de Begira nadie ofrece
-//! filesystem ni terminal al agente. Pero «posesión» de capacidades
-//! externas **del agente** (herramientas/FS/sistema fuera de la
-//! conversación) no se puede verificar desde fuera: solo se conoce
-//! lo declarado. Fuentes de declaración que este cliente sí honra:
-//! la extensión `_meta."begira.externalCapabilities"` (lista) y los
-//! transportes `mcpCapabilities.http/sse` anunciados (el agente está
-//! preparado para conectar a servidores MCP externos). Si alguna
-//! declara capacidades, la negociación las lista en
-//! `observer_limit`, marca `strict_observer:false` y Begira **no**
-//! ofrece al agente como observador estricto. Límite declarado:
-//! un agente que no declara nada puede tener herramientas internas;
-//! `strict_observer:true` significa «nada declarado y Begira no le
-//! da FS/terminal», nunca una garantía sobre su interior.
+//! Alcance y observador estricto (BEG-054, seguimiento de
+//! BEG-023): del lado de Begira nadie ofrece filesystem ni
+//! terminal al agente. Pero las capacidades externas **del
+//! agente** (herramientas/FS/sistema fuera de la conversación)
+//! no se pueden verificar desde fuera: solo se conoce lo
+//! declarado, y la ausencia de declaración no es una garantía.
+//! Fuentes de declaración que este cliente sí honra: la
+//! extensión `_meta."begira.externalCapabilities"` (lista) y los
+//! transportes `mcpCapabilities.http/sse` anunciados. Estados
+//! distinguibles en la negociación, el resumen final y cada
+//! `permission_request` (`external_declaration`, `observer_scope`,
+//! `observer_limit`, `observer_basis`, `reading_alternative`):
+//! - `absent`: sin declaración; alcance `unknown`, límite
+//!   `agent_external_capabilities_unknown:declaration_absent` y
+//!   jamás la etiqueta estricta (AC#1).
+//! - `empty` sin garantía: el agente declaró explícitamente
+//!   ninguna capacidad externa, pero sin garantía verificada el
+//!   alcance sigue `unknown` (`…:no_verified_guarantee`).
+//! - `declared`: capacidades explícitas; el límite las identifica
+//!   una a una (`agent_external_capability_not_isolated:<cap>`) y
+//!   la alternativa de lectura de Begira (presentación de
+//!   propuesta/resultado con compuerta de permisos) se conserva
+//!   y se ofrece: el turno ocurre, sin degradar en silencio (AC#2).
+//! - Garantía verificada (AC#3): solo con declaración explícita
+//!   vacía **y** `_meta."begira.strictObserverGuarantee": true`
+//!   **y** ningún transporte/capacidad declarada **y** protocolo
+//!   compatible. Entonces, y solo entonces, `strict_observer:true`
+//!   con su fundamento visible en `observer_basis`. Límite
+//!   declarado: la garantía es la declaración del agente,
+//!   contrastada en su forma por Begira; Begira no inspecciona
+//!   el interior del agente ni crea aislamiento de sistema
+//!   operativo (fuera de alcance).
 //!
 //! Códigos de salida de `begira acp`: 0 turno completado; 3 turno
 //! cancelado a petición (`stopReason:"cancelled"`); 1 degradado o
@@ -107,6 +125,8 @@ pub const MAX_LINE_BYTES: usize = 262_144;
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 /// Tope de caracteres de texto conservados por entrada presentada.
 const MAX_ENTRY_TEXT: usize = 4_000;
+/// Alternativa de lectura de Begira ofrecida sin garantía (BEG-054 AC#2).
+pub const READING_ALTERNATIVE: &str = "acp_proposal_result_presentation_with_permission_gating";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionPolicy {
@@ -174,6 +194,13 @@ pub struct Negotiation {
     /// Capacidades externas declaradas por el agente (fuente
     /// `_meta` y transportes MCP anunciados), sin duplicados.
     pub declared_external: Vec<String>,
+    /// La declaración `_meta."begira.externalCapabilities"` vino
+    /// presente como lista (aunque vacía): distingue ausencia de
+    /// «ninguna» explícito (BEG-054).
+    pub external_declaration_present: bool,
+    /// Garantía `_meta."begira.strictObserverGuarantee": true`
+    /// del agente. Solo cuenta con declaración explícita vacía.
+    pub strict_guarantee_declared: bool,
     /// Declaración `_meta."begira.mcpContext"` del agente.
     pub agent_mcp_context_compatible: bool,
 }
@@ -183,17 +210,83 @@ impl Negotiation {
         self.protocol_got == Some(PROTOCOL_VERSION)
     }
 
-    /// Observador estricto solo sin capacidades externas declaradas:
-    /// Begira además no ofrece FS/terminal al agente (ver módulo).
+    /// Estado de la declaración de capacidades externas:
+    /// `absent` (sin declaración), `empty` (explícitamente
+    /// ninguna) o `declared` (con capacidades, incluidos los
+    /// transportes MCP anunciados).
+    pub fn external_declaration_state(&self) -> &'static str {
+        if !self.declared_external.is_empty() {
+            "declared"
+        } else if self.external_declaration_present {
+            "empty"
+        } else {
+            "absent"
+        }
+    }
+
+    /// Garantía verificada en su forma: declaración explícita
+    /// vacía + garantía declarada + ninguna capacidad anunciada
+    /// (los transportes MCP alimentan `declared_external`).
+    pub fn verified_strict_guarantee(&self) -> bool {
+        self.external_declaration_present
+            && self.declared_external.is_empty()
+            && self.strict_guarantee_declared
+    }
+
+    /// Observador estricto **solo** con garantía verificada y
+    /// protocolo compatible (BEG-054 AC#3): la ausencia de
+    /// declaración nunca basta.
     pub fn strict_observer(&self) -> bool {
-        self.declared_external.is_empty()
+        self.protocol_compatible() && self.verified_strict_guarantee()
+    }
+
+    /// Alcance anunciado: `verified_strict_observer`,
+    /// `declared_external_capabilities` o `unknown`.
+    pub fn observer_scope(&self) -> &'static str {
+        if self.strict_observer() {
+            "verified_strict_observer"
+        } else if !self.declared_external.is_empty() {
+            "declared_external_capabilities"
+        } else {
+            "unknown"
+        }
     }
 
     pub fn observer_limit(&self) -> Vec<String> {
-        self.declared_external
-            .iter()
-            .map(|e| format!("agent_external_capability_not_isolated:{e}"))
-            .collect()
+        if self.strict_observer() {
+            Vec::new()
+        } else if !self.declared_external.is_empty() {
+            self.declared_external
+                .iter()
+                .map(|e| format!("agent_external_capability_not_isolated:{e}"))
+                .collect()
+        } else if self.external_declaration_present {
+            vec!["agent_external_capabilities_unknown:no_verified_guarantee".into()]
+        } else {
+            vec!["agent_external_capabilities_unknown:declaration_absent".into()]
+        }
+    }
+
+    /// Fundamento visible de la etiqueta (y de lo efectivamente
+    /// declarado): qué se verificó y cómo. Vacío si nada consta.
+    pub fn observer_basis(&self) -> Vec<String> {
+        let mut basis = Vec::new();
+        if self.external_declaration_present && self.declared_external.is_empty() {
+            basis.push("agent_declared_no_external_capabilities".into());
+        }
+        if self.strict_observer() {
+            basis.push("agent_declared_strict_observer_guarantee".into());
+            basis.push("begira_offers_no_filesystem_or_terminal_to_agent".into());
+        }
+        basis
+    }
+
+    /// Alternativa de lectura que Begira conserva y ofrece aun
+    /// sin garantía: su propia presentación del turno con
+    /// compuerta de permisos (el turno ocurre; nada se degrada
+    /// en silencio).
+    pub fn reading_alternative(&self) -> &'static str {
+        READING_ALTERNATIVE
     }
 
     fn to_json(&self, mcp: &McpOffer) -> Json {
@@ -271,6 +364,14 @@ impl Negotiation {
             ),
             ("strict_observer".into(), Json::Bool(self.strict_observer())),
             (
+                "external_declaration".into(),
+                Json::Str(self.external_declaration_state().into()),
+            ),
+            (
+                "observer_scope".into(),
+                Json::Str(self.observer_scope().into()),
+            ),
+            (
                 "observer_limit".into(),
                 Json::Arr(
                     self.observer_limit()
@@ -278,6 +379,19 @@ impl Negotiation {
                         .map(|e| Json::Str(e.clone()))
                         .collect(),
                 ),
+            ),
+            (
+                "observer_basis".into(),
+                Json::Arr(
+                    self.observer_basis()
+                        .iter()
+                        .map(|e| Json::Str(e.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "reading_alternative".into(),
+                Json::Str(self.reading_alternative().into()),
             ),
             ("mcp_context".into(), mcp.to_json()),
         ])
@@ -345,6 +459,17 @@ fn meta_value<'a>(meta: &'a [(String, Json)], flat: &str, nested: &str) -> Optio
     obj_get(inner, nested)
 }
 
+fn meta_strict_guarantee_declared(meta: &[(String, Json)]) -> bool {
+    matches!(
+        meta_value(
+            meta,
+            "begira.strictObserverGuarantee",
+            "strictObserverGuarantee"
+        ),
+        Some(Json::Bool(true))
+    )
+}
+
 fn meta_mcp_context_compatible(meta: &[(String, Json)]) -> bool {
     match meta_value(meta, "begira.mcpContext", "mcpContext") {
         Some(Json::Bool(true)) => true,
@@ -395,9 +520,13 @@ pub fn parse_negotiation(result: &[(String, Json)]) -> Negotiation {
     }
     if let Some(meta) = obj_get(caps, "_meta").and_then(|v| v.as_object()) {
         n.agent_mcp_context_compatible = meta_mcp_context_compatible(meta);
+        n.strict_guarantee_declared = meta_strict_guarantee_declared(meta);
         if let Some(Json::Arr(items)) =
             meta_value(meta, "begira.externalCapabilities", "externalCapabilities")
         {
+            // Lista presente (aunque vacía): declaración explícita,
+            // distinguible de la ausencia (BEG-054).
+            n.external_declaration_present = true;
             for item in items {
                 if let Json::Str(s) = item {
                     push_unique(&mut n.declared_external, s.trim());
@@ -406,10 +535,15 @@ pub fn parse_negotiation(result: &[(String, Json)]) -> Negotiation {
         }
     }
     // El mismo `_meta` puede venir junto a `agentInfo` (tolerancia).
-    if !n.agent_mcp_context_compatible {
+    if !n.agent_mcp_context_compatible || !n.strict_guarantee_declared {
         if let Some(info) = obj_get(result, "agentInfo").and_then(|v| v.as_object()) {
             if let Some(meta) = obj_get(info, "_meta").and_then(|v| v.as_object()) {
-                n.agent_mcp_context_compatible = meta_mcp_context_compatible(meta);
+                if !n.agent_mcp_context_compatible {
+                    n.agent_mcp_context_compatible = meta_mcp_context_compatible(meta);
+                }
+                if !n.strict_guarantee_declared {
+                    n.strict_guarantee_declared = meta_strict_guarantee_declared(meta);
+                }
             }
         }
     }
@@ -852,33 +986,41 @@ fn final_entry(
     counters: &Counters,
     has_socket: bool,
 ) {
+    // Alcance anunciado (BEG-054): sin negociación, desconocido;
+    // con ella, el estado derivado de su declaración. La etiqueta
+    // estricta exige garantía verificada y protocolo compatible.
+    let (strict, decl_state, scope, limit, basis): (bool, &str, &str, Vec<String>, Vec<String>) =
+        match negotiation {
+            Some(n) => (
+                n.strict_observer(),
+                n.external_declaration_state(),
+                n.observer_scope(),
+                n.observer_limit(),
+                n.observer_basis(),
+            ),
+            None => (
+                false,
+                "absent",
+                "unknown",
+                vec!["agent_external_capabilities_unknown:declaration_absent".into()],
+                Vec::new(),
+            ),
+        };
+    let arr = |items: &[String]| Json::Arr(items.iter().map(|e| Json::Str(e.clone())).collect());
     let mut fields: Vec<(String, Json)> = vec![
         ("state".into(), Json::Str(state.into())),
         (
             "protocol_version".into(),
             Json::Num(PROTOCOL_VERSION as f64),
         ),
+        ("strict_observer".into(), Json::Bool(strict)),
+        ("external_declaration".into(), Json::Str(decl_state.into())),
+        ("observer_scope".into(), Json::Str(scope.into())),
+        ("observer_limit".into(), arr(&limit)),
+        ("observer_basis".into(), arr(&basis)),
         (
-            "strict_observer".into(),
-            // En el resumen solo cuenta un agente compatible y sin
-            // capacidades externas declaradas: un incompatible no se
-            // ofrece como observador de nada.
-            Json::Bool(
-                negotiation
-                    .map(|n| n.protocol_compatible() && n.strict_observer())
-                    .unwrap_or(false),
-            ),
-        ),
-        (
-            "observer_limit".into(),
-            Json::Arr(
-                negotiation
-                    .map(|n| n.observer_limit())
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|e| Json::Str(e.clone()))
-                    .collect(),
-            ),
+            "reading_alternative".into(),
+            Json::Str(READING_ALTERNATIVE.into()),
         ),
         ("mcp_context".into(), mcp.to_json()),
         ("turns_sent".into(), Json::Num(turns_sent as f64)),
@@ -1462,6 +1604,44 @@ pub fn run_turn(cfg: &AcpConfig) -> AcpReport {
                     }
                 }
                 fields.push(("executed_by_begira".into(), Json::Bool(false)));
+                // Alcance visible al decidir (BEG-054): la persona
+                // no aprueba a ciegas la etiqueta del agente.
+                fields.push((
+                    "observer_scope".into(),
+                    Json::Str(negotiation.observer_scope().into()),
+                ));
+                fields.push((
+                    "strict_observer".into(),
+                    Json::Bool(negotiation.strict_observer()),
+                ));
+                fields.push((
+                    "external_declaration".into(),
+                    Json::Str(negotiation.external_declaration_state().into()),
+                ));
+                fields.push((
+                    "observer_limit".into(),
+                    Json::Arr(
+                        negotiation
+                            .observer_limit()
+                            .iter()
+                            .map(|e| Json::Str(e.clone()))
+                            .collect(),
+                    ),
+                ));
+                fields.push((
+                    "observer_basis".into(),
+                    Json::Arr(
+                        negotiation
+                            .observer_basis()
+                            .iter()
+                            .map(|e| Json::Str(e.clone()))
+                            .collect(),
+                    ),
+                ));
+                fields.push((
+                    "reading_alternative".into(),
+                    Json::Str(negotiation.reading_alternative().into()),
+                ));
                 present.push("permission_request", "session/request_permission", fields);
                 let reply = rpc_result_reply(&id, Json::Obj(vec![("outcome".into(), outcome)]));
                 if !send_line(&mut stdin, &reply) {
@@ -1681,11 +1861,16 @@ mod tests {
     }
 
     #[test]
-    fn negotiation_without_declarations_is_strict_and_mcp_not_declared() {
+    fn negotiation_without_declarations_is_unknown_and_mcp_not_declared() {
+        // BEG-054 AC#1: declaración ausente = alcance desconocido,
+        // jamás observador estricto por lista vacía.
         let n = parse_negotiation(&result_with(""));
         assert!(n.protocol_compatible());
-        assert!(n.strict_observer());
-        assert!(n.observer_limit().is_empty());
+        assert!(!n.strict_observer());
+        assert_eq!(
+            n.observer_limit(),
+            vec!["agent_external_capabilities_unknown:declaration_absent"]
+        );
         assert!(!n.agent_mcp_context_compatible);
         // Sin campos: todo omitido es no soportado, versión ausente
         // no es la 1 → incompatible (degradación), nunca a medias.
@@ -1703,6 +1888,74 @@ mod tests {
         let n = parse_negotiation(&obj(text));
         assert_eq!(n.declared_external, vec!["mcp-transport-http"]);
         assert!(!n.strict_observer());
+    }
+
+    #[test]
+    fn explicit_empty_without_guarantee_stays_unknown() {
+        // BEG-054: vacía explícita ≠ garantía verificada.
+        let n = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[]}",
+        ));
+        assert_eq!(n.external_declaration_state(), "empty");
+        assert!(n.external_declaration_present);
+        assert!(!n.strict_guarantee_declared);
+        assert!(!n.strict_observer());
+        assert_eq!(n.observer_scope(), "unknown");
+        assert_eq!(
+            n.observer_limit(),
+            vec!["agent_external_capabilities_unknown:no_verified_guarantee"]
+        );
+        assert_eq!(
+            n.observer_basis(),
+            vec!["agent_declared_no_external_capabilities"]
+        );
+        let absent = parse_negotiation(&result_with(""));
+        assert_eq!(absent.external_declaration_state(), "absent");
+        assert!(absent.observer_basis().is_empty());
+    }
+
+    #[test]
+    fn verified_guarantee_allows_strict_label_with_visible_basis() {
+        // BEG-054 AC#3: solo declaración vacía explícita + garantía
+        // declarada + sin capacidades anunciadas permite lo estricto.
+        let n = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[],\
+             \"begira.strictObserverGuarantee\":true}",
+        ));
+        assert!(n.verified_strict_guarantee());
+        assert!(n.strict_observer());
+        assert_eq!(n.observer_scope(), "verified_strict_observer");
+        assert!(n.observer_limit().is_empty());
+        assert_eq!(
+            n.observer_basis(),
+            vec![
+                "agent_declared_no_external_capabilities",
+                "agent_declared_strict_observer_guarantee",
+                "begira_offers_no_filesystem_or_terminal_to_agent",
+            ]
+        );
+        // Garantía sin declaración vacía explícita: no basta.
+        let solo = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.strictObserverGuarantee\":true}",
+        ));
+        assert!(solo.strict_guarantee_declared);
+        assert!(!solo.strict_observer());
+        assert_eq!(solo.observer_scope(), "unknown");
+        // Garantía contradicha por capacidades declaradas: no estricto.
+        let contra = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[\"terminal\"],\
+             \"begira.strictObserverGuarantee\":true}",
+        ));
+        assert!(!contra.strict_observer());
+        assert_eq!(contra.observer_scope(), "declared_external_capabilities");
+        assert_eq!(
+            contra.observer_limit(),
+            vec!["agent_external_capability_not_isolated:terminal"]
+        );
+        assert_eq!(
+            contra.reading_alternative(),
+            "acp_proposal_result_presentation_with_permission_gating"
+        );
     }
 
     #[test]

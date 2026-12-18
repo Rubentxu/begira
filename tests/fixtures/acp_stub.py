@@ -10,6 +10,8 @@ session/cancel. Argumentos `clave=valor`:
   name, version  agentInfo a declarar
   mode         explain|cancel|fs_probe (defecto explain)
   external     lista separada por comas para _meta.begira.externalCapabilities
+  external_empty 1 declara _meta.begira.externalCapabilities = [] (explícito vacío)
+  strict_guarantee 1 declara _meta."begira.strictObserverGuarantee": true
   mcp_context  1 declara _meta."begira.mcpContext": true
   log          ruta a la que anotar métodos y hechos observados
 
@@ -34,6 +36,8 @@ NAME = ARGS.get("name", "stub-agent")
 VERSION = ARGS.get("version", "1.0")
 MODE = ARGS.get("mode", "explain")
 EXTERNAL = [e for e in ARGS.get("external", "").split(",") if e]
+EXTERNAL_EMPTY = ARGS.get("external_empty", "0") == "1"
+STRICT_GUARANTEE = ARGS.get("strict_guarantee", "0") == "1"
 MCP_CONTEXT = ARGS.get("mcp_context", "0") == "1"
 LOG = ARGS.get("log", "")
 SESSION_ID = "sess-stub-1"
@@ -202,6 +206,10 @@ def main():
                 meta["begira.mcpContext"] = True
             if EXTERNAL:
                 meta["begira.externalCapabilities"] = EXTERNAL
+            elif EXTERNAL_EMPTY:
+                meta["begira.externalCapabilities"] = []
+            if STRICT_GUARANTEE:
+                meta["begira.strictObserverGuarantee"] = True
             caps = {
                 "loadSession": False,
                 "promptCapabilities": {
