@@ -808,6 +808,537 @@ pub fn percentile_ms(sorted_ms: &[f64], p: f64) -> f64 {
     sorted_ms[idx]
 }
 
+// ---------------------------------------------------------------------------
+// BEG-125 — Latencia y coste extremo a extremo de la cadena de sentido:
+// productor → cola de presión → normalización/correlación en la situación
+// → entrega (delta). Reloj monotónico (`Instant`) y contadores acotados:
+// los histogramas tienen tamaño fijo (64 cubos) y no guardan muestras.
+//
+// Instrumentación desactivable: [`SenseMeter::timed`] apagado no toma el
+// reloj, no cierra cerrojo y no asigna —una sola lectura atómica— y ejecuta
+// el mismo cierre devolviendo su resultado intacto. La cola conserva sus
+// contadores BEG-031 siempre (no son esta instrumentación nueva); lo que
+// se apaga aquí es la medición por etapas que este módulo añade. Que el
+// apagado no cambia el comportamiento se demuestra en las pruebas: la
+// misma cadena produce la misma proyección y los mismos contadores de la
+// cola con el medidor encendido y apagado, y apagado no deja muestra alguna.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::situation::{ApplyOutcome, Situation, SituationEvent};
+
+/// Etapas de la cadena de sentido medidas por [`SenseMeter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenseStage {
+    /// Ofrecer en la cola → tomar el consumidor (espera en la cola,
+    /// el `origin_wait` que la cola ya medía en BEG-031).
+    QueueWait,
+    /// Normalización + correlación/inferencia local: aplicar el
+    /// evento a la situación (identidad, base, revisión monótona,
+    /// extremos vigentes).
+    NormalizeApply,
+    /// Entrega: serializar el delta incremental resultante.
+    Deliver,
+    /// Extremo a extremo por evento: de ofrecer a confirmar (`ack`).
+    EndToEnd,
+}
+
+impl SenseStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SenseStage::QueueWait => "queue_wait",
+            SenseStage::NormalizeApply => "normalize_apply",
+            SenseStage::Deliver => "deliver",
+            SenseStage::EndToEnd => "end_to_end",
+        }
+    }
+
+    pub const ALL: [SenseStage; 4] = [
+        SenseStage::QueueWait,
+        SenseStage::NormalizeApply,
+        SenseStage::Deliver,
+        SenseStage::EndToEnd,
+    ];
+}
+
+/// Cubos del histograma: potencias de dos en nanosegundos (64 cubos
+/// cubren de &lt;2 ns a &gt;2^63 ns). Tamaño fijo: la memoria del
+/// histograma no depende del número de muestras.
+pub const HISTOGRAM_BUCKETS: usize = 64;
+
+/// Histograma acotado de latencias en cubos potencia-de-dos (ns).
+/// Los percentiles se declaran como **cota superior del cubo**
+/// (error &lt; 2×, declarado en cada salida); la media y el máximo son
+/// exactos. Sin muestras, todo vale 0 y quien informa declara las
+/// muestras en cero.
+#[derive(Clone, Debug)]
+pub struct LatencyHistogram {
+    buckets: [u64; HISTOGRAM_BUCKETS],
+    samples: u64,
+    total_ns: u128,
+    max_ns: u64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyHistogram {
+    pub fn new() -> Self {
+        LatencyHistogram {
+            buckets: [0; HISTOGRAM_BUCKETS],
+            samples: 0,
+            total_ns: 0,
+            max_ns: 0,
+        }
+    }
+
+    fn bucket_of(ns: u64) -> usize {
+        if ns == 0 {
+            0
+        } else {
+            (63 - ns.leading_zeros() as usize).min(HISTOGRAM_BUCKETS - 1)
+        }
+    }
+
+    fn bucket_upper_ns(bucket: usize) -> u64 {
+        if bucket + 1 >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << (bucket + 1)) - 1
+        }
+    }
+
+    pub fn record(&mut self, elapsed: Duration) {
+        let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.buckets[Self::bucket_of(ns)] += 1;
+        self.samples += 1;
+        self.total_ns += elapsed.as_nanos();
+        self.max_ns = self.max_ns.max(ns);
+    }
+
+    pub fn merge(&mut self, other: &LatencyHistogram) {
+        for (dst, src) in self.buckets.iter_mut().zip(other.buckets.iter()) {
+            *dst += *src;
+        }
+        self.samples += other.samples;
+        self.total_ns += other.total_ns;
+        self.max_ns = self.max_ns.max(other.max_ns);
+    }
+
+    pub fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    /// Cota superior (ns) del cubo del percentil `p` (0–100) por
+    /// rango más cercano sobre los cubos acumulados.
+    pub fn percentile_ns(&self, p: f64) -> u64 {
+        if self.samples == 0 {
+            return 0;
+        }
+        let rank = ((p / 100.0) * self.samples as f64).ceil() as u64;
+        let rank = rank.clamp(1, self.samples);
+        let mut cumulative = 0u64;
+        for (bucket, count) in self.buckets.iter().enumerate() {
+            cumulative += *count;
+            if cumulative >= rank {
+                return Self::bucket_upper_ns(bucket);
+            }
+        }
+        Self::bucket_upper_ns(HISTOGRAM_BUCKETS - 1)
+    }
+
+    pub fn mean_ns(&self) -> u64 {
+        if self.samples == 0 {
+            0
+        } else {
+            (self.total_ns / self.samples as u128) as u64
+        }
+    }
+
+    pub fn max_ns(&self) -> u64 {
+        self.max_ns
+    }
+
+    fn ms3(ns: u64) -> String {
+        format!("{:.3}", ns as f64 / 1_000_000.0)
+    }
+
+    /// JSON con p50/p95/p99 como cota superior del cubo en ms, media
+    /// y máximo exactos, y el carácter aproximado declarado.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"samples\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"mean_ms\":{},\"max_ms\":{},\"percentile\":\"bucket_upper_bound\"}}",
+            self.samples,
+            Self::ms3(self.percentile_ns(50.0)),
+            Self::ms3(self.percentile_ns(95.0)),
+            Self::ms3(self.percentile_ns(99.0)),
+            Self::ms3(self.mean_ns()),
+            Self::ms3(self.max_ns()),
+        )
+    }
+}
+
+/// Medidor por etapas de la cadena, desactivable. Apagado =
+/// [`record`](SenseMeter::record) y [`timed`](SenseMeter::timed) no
+/// hacen nada medible: no leen el reloj, no toman el cerrojo y no
+/// asignan; el trabajo medido se ejecuta igual y su resultado se
+/// devuelve intacto.
+pub struct SenseMeter {
+    enabled: AtomicBool,
+    state: std::sync::Mutex<SenseMeterState>,
+}
+
+struct SenseMeterState {
+    histograms: [LatencyHistogram; 4],
+}
+
+impl SenseMeter {
+    pub fn new(enabled: bool) -> Self {
+        SenseMeter {
+            enabled: AtomicBool::new(enabled),
+            state: std::sync::Mutex::new(SenseMeterState {
+                histograms: [
+                    LatencyHistogram::new(),
+                    LatencyHistogram::new(),
+                    LatencyHistogram::new(),
+                    LatencyHistogram::new(),
+                ],
+            }),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Registra una duración ya medida por el llamante. Apagado: no-op.
+    pub fn record(&self, stage: SenseStage, elapsed: Duration) {
+        if !self.enabled() {
+            return;
+        }
+        self.state.lock().unwrap().histograms[stage as usize].record(elapsed);
+    }
+
+    /// Ejecuta `f` midiendo su duración en `stage`. Apagado: ejecuta
+    /// `f` sin reloj ni cerrojo y devuelve su resultado tal cual.
+    pub fn timed<T>(&self, stage: SenseStage, f: impl FnOnce() -> T) -> T {
+        if !self.enabled() {
+            return f();
+        }
+        let started = Instant::now();
+        let out = f();
+        self.record(stage, started.elapsed());
+        out
+    }
+
+    pub fn histogram(&self, stage: SenseStage) -> LatencyHistogram {
+        self.state.lock().unwrap().histograms[stage as usize].clone()
+    }
+
+    /// Instantáneo con relojes ya tomados por el llamante (p. ej. el
+    /// `origin_wait` de la cola): si está apagado no registra nada.
+    pub fn snapshot(&self) -> SenseSnapshot {
+        let st = self.state.lock().unwrap();
+        SenseSnapshot {
+            enabled: self.enabled(),
+            stages: [
+                st.histograms[SenseStage::QueueWait as usize].clone(),
+                st.histograms[SenseStage::NormalizeApply as usize].clone(),
+                st.histograms[SenseStage::Deliver as usize].clone(),
+                st.histograms[SenseStage::EndToEnd as usize].clone(),
+            ],
+        }
+    }
+}
+
+/// Fotografía del medidor: un histograma por etapa, en el orden de
+/// [`SenseStage::ALL`].
+#[derive(Clone, Debug)]
+pub struct SenseSnapshot {
+    pub enabled: bool,
+    pub stages: [LatencyHistogram; 4],
+}
+
+impl SenseSnapshot {
+    pub fn stage(&self, stage: SenseStage) -> &LatencyHistogram {
+        &self.stages[stage as usize]
+    }
+
+    pub fn to_json(&self) -> String {
+        let parts: Vec<String> = SenseStage::ALL
+            .iter()
+            .map(|s| format!("\"{}\":{}", s.as_str(), self.stage(*s).to_json()))
+            .collect();
+        format!(
+            "{{\"enabled\":{},{} }}",
+            self.enabled,
+            parts.join(",")
+        )
+    }
+}
+
+/// Ritmo de la cadena medida en [`run_sense_chain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainMode {
+    /// Productor y consumidor alternos por evento, con una espera
+    /// del consumidor (`consumer_delay`) entre ofrecer y tomar: el
+    /// perfil de reposo/trickle (la cola no se llena).
+    Interleaved { consumer_delay: Duration },
+    /// Ráfaga: se ofrece todo primero y se drena después; lo que no
+    /// cabe en la cola acotada se pierde **contado**, como en BEG-031.
+    Burst,
+}
+
+/// Informe de una corrida de la cadena real (BEG-125): pérdidas y
+/// bytes de la cola, veredictos de la situación e histogramas por
+/// etapa del medidor. Todo contado, nada en silencio.
+#[derive(Clone, Debug)]
+pub struct ChainReport {
+    pub mode: &'static str,
+    /// Eventos que intentaron entrar en la cadena.
+    pub offered_events: u64,
+    /// Eventos descartados por la cola al ofrecer (nunca aplicados).
+    pub lost_events: u64,
+    pub lost_bytes: u64,
+    /// Entregas tomadas de la cola y aplicadas a la situación.
+    pub delivered: u64,
+    pub applied: u64,
+    pub duplicates: u64,
+    pub stale_revisions: u64,
+    pub conflicts: u64,
+    pub rejected: u64,
+    /// Bytes de entrega producidos (JSON del delta por evento).
+    pub delivered_bytes: u64,
+    /// Contadores de la cola en la misma corrida (BEG-031).
+    pub queue_offered: u64,
+    pub queue_offered_bytes: u64,
+    pub queue_delivered: u64,
+    pub queue_dropped_overflow: u64,
+    pub queue_dropped_bytes: u64,
+    pub queue_max_pending_seen: usize,
+    /// Contadores finales de la situación (BEG-121).
+    pub situation_applied: u64,
+    pub situation_rejected: u64,
+    pub situation_dropped_changes: u64,
+    pub meter: SenseSnapshot,
+}
+
+impl ChainReport {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"revision\":\"begira.sense-latency/1\",\"mode\":{},\"offered_events\":{},\"lost_events\":{},\"lost_bytes\":{},\"delivered\":{},\"applied\":{},\"duplicates\":{},\"stale_revisions\":{},\"conflicts\":{},\"rejected\":{},\"delivered_bytes\":{},\"queue\":{{\"offered\":{},\"offered_bytes\":{},\"delivered\":{},\"dropped_overflow\":{},\"dropped_bytes\":{},\"max_pending_seen\":{}}},\"situation\":{{\"applied\":{},\"rejected\":{},\"dropped_changes\":{}}},\"stages\":{}}}",
+            crate::evidence::json_string(self.mode),
+            self.offered_events,
+            self.lost_events,
+            self.lost_bytes,
+            self.delivered,
+            self.applied,
+            self.duplicates,
+            self.stale_revisions,
+            self.conflicts,
+            self.rejected,
+            self.delivered_bytes,
+            self.queue_offered,
+            self.queue_offered_bytes,
+            self.queue_delivered,
+            self.queue_dropped_overflow,
+            self.queue_dropped_bytes,
+            self.queue_max_pending_seen,
+            self.situation_applied,
+            self.situation_rejected,
+            self.situation_dropped_changes,
+            self.meter.to_json(),
+        )
+    }
+}
+
+fn chain_payload(index: u32) -> Vec<u8> {
+    index.to_le_bytes().to_vec()
+}
+
+/// Corre la cadena real de sentido sobre componentes del producto:
+/// productor que ofrece en la [`PressureQueue`] → consumidor que
+/// toma (espera medida por la propia cola) → normalización y
+/// correlación aplicando el evento a la [`Situation`] → entrega del
+/// delta incremental serializado → `ack` a la cola. La carga útil
+/// que viaja por la cola lleva el índice del evento, como el trozo
+/// de un flujo lleva su posición; el evento tipado lo conserva el
+/// consumidor, igual que el supervisor conserva su pantalla.
+///
+/// En `Burst` el drenado puede perder eventos por saturación: van
+/// contados (`lost_*`) y nunca se aplican. En `Interleaved` cada
+/// evento se confirma antes de ofrecer el siguiente.
+pub fn run_sense_chain(
+    queue: &PressureQueue,
+    situation: &mut Situation,
+    meter: &SenseMeter,
+    events: Vec<SituationEvent>,
+    mode: ChainMode,
+) -> ChainReport {
+    let total = events.len() as u64;
+    let mut pending: Vec<Option<SituationEvent>> = events.into_iter().map(Some).collect();
+    let mut report = ChainReport {
+        mode: match mode {
+            ChainMode::Interleaved { .. } => "interleaved",
+            ChainMode::Burst => "burst",
+        },
+        offered_events: total,
+        lost_events: 0,
+        lost_bytes: 0,
+        delivered: 0,
+        applied: 0,
+        duplicates: 0,
+        stale_revisions: 0,
+        conflicts: 0,
+        rejected: 0,
+        delivered_bytes: 0,
+        queue_offered: 0,
+        queue_offered_bytes: 0,
+        queue_delivered: 0,
+        queue_dropped_overflow: 0,
+        queue_dropped_bytes: 0,
+        queue_max_pending_seen: 0,
+        situation_applied: 0,
+        situation_rejected: 0,
+        situation_dropped_changes: 0,
+        meter: meter.snapshot(),
+    };
+    // Relojes de extremo a extremo por índice de evento, solo si el
+    // medidor está encendido (apagado: ni el `Instant` se toma).
+    let mut offered_at: Vec<Option<Instant>> = vec![None; pending.len()];
+    let mut apply_delivery = |delivery: &Delivery,
+                              pending: &mut Vec<Option<SituationEvent>>,
+                              situation: &mut Situation,
+                              served_from: &std::collections::HashMap<u64, Instant>|
+     -> u64 {
+        let index = u32::from_le_bytes(
+            delivery.payload[..4.min(delivery.payload.len())]
+                .try_into()
+                .unwrap_or([0; 4]),
+        ) as usize;
+        let Some(event) = pending.get_mut(index).and_then(Option::take) else {
+            return 0;
+        };
+        report.delivered += 1;
+        meter.record(SenseStage::QueueWait, delivery.origin_wait);
+        let prev_revision = situation.revision();
+        let outcome = meter.timed(SenseStage::NormalizeApply, || situation.apply(event));
+        match &outcome {
+            ApplyOutcome::Applied { .. } => report.applied += 1,
+            ApplyOutcome::Duplicate => report.duplicates += 1,
+            ApplyOutcome::StaleRevision => report.stale_revisions += 1,
+            ApplyOutcome::Conflict => report.conflicts += 1,
+            ApplyOutcome::Rejected(_) => report.rejected += 1,
+        }
+        // Entrega: el delta incremental desde antes de aplicar,
+        // serializado; fuera de la ventana se entrega el snapshot.
+        let bytes = meter.timed(SenseStage::Deliver, || match situation.delta(prev_revision) {
+            Ok(delta) => delta.to_json().len() as u64,
+            Err(_) => situation.snapshot().to_json().len() as u64,
+        });
+        report.delivered_bytes += bytes;
+        queue.ack(delivery.seq);
+        if let Some(started) = served_from.get(&delivery.seq) {
+            meter.record(SenseStage::EndToEnd, started.elapsed());
+        }
+        bytes
+    };
+
+    match mode {
+        ChainMode::Interleaved { consumer_delay } => {
+            for index in 0..pending.len() {
+                if meter.enabled() {
+                    offered_at[index] = Some(Instant::now());
+                }
+                let outcome = queue.offer(
+                    SourceKind::Domain,
+                    &format!("sense-{index}"),
+                    chain_payload(index as u32),
+                    Coalesce::Replace,
+                );
+                match outcome {
+                    OfferOutcome::DroppedOverflow => {
+                        report.lost_events += 1;
+                        report.lost_bytes += chain_payload(index as u32).len() as u64;
+                        pending[index] = None;
+                        continue;
+                    }
+                    OfferOutcome::Queued(seq) | OfferOutcome::Coalesced(seq) => {
+                        if !consumer_delay.is_zero() {
+                            std::thread::sleep(consumer_delay);
+                        }
+                        let delivery = queue
+                            .take_next(Some(Duration::from_secs(10)))
+                            .expect("la entrega recién ofrecida se toma");
+                        debug_assert_eq!(delivery.seq, seq);
+                        let served: std::collections::HashMap<u64, Instant> = offered_at[index]
+                            .map(|t| [(seq, t)].into_iter().collect())
+                            .unwrap_or_default();
+                        apply_delivery(&delivery, &mut pending, situation, &served);
+                    }
+                }
+            }
+        }
+        ChainMode::Burst => {
+            let mut served: std::collections::HashMap<u64, Instant> =
+                std::collections::HashMap::new();
+            for index in 0..pending.len() {
+                let started = if meter.enabled() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                let outcome = queue.offer(
+                    SourceKind::Domain,
+                    &format!("sense-{index}"),
+                    chain_payload(index as u32),
+                    Coalesce::Replace,
+                );
+                match outcome {
+                    OfferOutcome::DroppedOverflow => {
+                        report.lost_events += 1;
+                        report.lost_bytes += chain_payload(index as u32).len() as u64;
+                        pending[index] = None;
+                    }
+                    OfferOutcome::Queued(seq) | OfferOutcome::Coalesced(seq) => {
+                        if let Some(t) = started {
+                            served.insert(seq, t);
+                        }
+                    }
+                }
+            }
+            // Todo lo ofrecido ya está dentro: el drenado no espera
+            // más que un margen breve para el último `take_next`
+            // sobre la cola vacía (BEG-125: sin él, cada ráfaga
+            // pagaría el timeout entero al cerrar).
+            while let Some(delivery) = queue.take_next(Some(Duration::from_millis(250))) {
+                apply_delivery(&delivery, &mut pending, situation, &served);
+            }
+        }
+    }
+
+    let snap = queue.snapshot();
+    report.queue_offered = snap.offered;
+    report.queue_offered_bytes = snap.offered_bytes;
+    report.queue_delivered = snap.delivered;
+    report.queue_dropped_overflow = snap.dropped_overflow;
+    report.queue_dropped_bytes = snap.dropped_bytes;
+    report.queue_max_pending_seen = snap.max_pending_seen;
+    let counters = situation.counters();
+    report.situation_applied = counters.applied;
+    report.situation_rejected = counters.rejected;
+    report.situation_dropped_changes = counters.dropped_changes;
+    report.meter = meter.snapshot();
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,4 +1765,317 @@ mod tests {
         assert!(SourceKind::Pty.queued());
         assert!(!SourceKind::Domain.queued());
     }
+
+    // -- BEG-125: cadena extremo a extremo, histograma y apagado --
+
+    use crate::ontology::{BasisRef, ObservationLevel};
+    use crate::process::{ObservedIdentity, ProcessIdentity};
+    use crate::situation::{
+        EntityEvent, EntityId, EntityKind, SituationEvent, SourceId,
+    };
+
+    fn sense_identity(pid: u32, generation: u64) -> ObservedIdentity {
+        ObservedIdentity::new(
+            Some("app-beg125".to_string()),
+            Some("win-1".to_string()),
+            ProcessIdentity {
+                pid,
+                start_ticks: Some(generation),
+                scope: Some("/user.slice".to_string()),
+                uid: Some(1000),
+                cwd: Some(std::path::PathBuf::from("/work/app")),
+                exe: Some(std::path::PathBuf::from("/usr/bin/app")),
+            },
+        )
+    }
+
+    /// Eventos válidos y crecientes: `seq` y revisión globales
+    /// crecientes (monótonos por sujeto), entidades cíclicas acotadas.
+    fn sense_events(count: usize) -> Vec<SituationEvent> {
+        (0..count)
+            .map(|i| {
+                let n = i as u64;
+                SituationEvent::Entity(EntityEvent {
+                    source: SourceId::new("feed").unwrap(),
+                    seq: n + 1,
+                    subject: sense_identity(1000 + (i % 16) as u32, 7000 + (i % 16) as u64),
+                    kind: EntityKind::new("window").unwrap(),
+                    id: EntityId::new(&format!("e{}", i % 128)).unwrap(),
+                    revision: n + 1,
+                    level: ObservationLevel::Observed,
+                    basis: BasisRef::source("situation.feed"),
+                })
+            })
+            .collect()
+    }
+
+    fn sense_situation() -> crate::situation::Situation {
+        let mut s = crate::situation::Situation::new();
+        assert!(matches!(
+            s.declare_source(SourceId::new("feed").unwrap()),
+            ApplyOutcome::Applied { .. }
+        ));
+        s
+    }
+
+    #[test]
+    fn histograma_acotado_percentiles_como_cota_del_cubo() {
+        // AC1 (instrumento): memoria fija, percentiles declarados como
+        // cota superior del cubo, media/máximo exactos, vacío en cero.
+        assert!(
+            std::mem::size_of::<LatencyHistogram>() <= 600,
+            "histograma={} bytes",
+            std::mem::size_of::<LatencyHistogram>()
+        );
+        let mut h = LatencyHistogram::new();
+        assert_eq!(h.percentile_ns(95.0), 0);
+        assert_eq!(h.samples(), 0);
+        for _ in 0..100 {
+            h.record(Duration::from_micros(10));
+        }
+        for _ in 0..3 {
+            h.record(Duration::from_millis(5));
+        }
+        assert_eq!(h.samples(), 103);
+        assert_eq!(h.max_ns(), 5_000_000);
+        // p50 cae en el cubo de ~10 µs: cota < 16 µs, nunca por debajo
+        // de la muestra real ni por encima del doble +1.
+        let p50 = h.percentile_ns(50.0);
+        assert!(p50 >= 10_000 && p50 < 32_768, "p50={p50}");
+        let p99 = h.percentile_ns(99.0);
+        assert!(p99 >= 5_000_000, "p99={p99} debe cubrir el máximo");
+        assert!(h.mean_ns() > 9_000 && h.mean_ns() < 200_000, "mean={}", h.mean_ns());
+        // Registrar 100k muestras no crece el histograma.
+        let before = std::mem::size_of_val(&h);
+        for _ in 0..100_000 {
+            h.record(Duration::from_micros(3));
+        }
+        assert_eq!(std::mem::size_of_val(&h), before);
+        assert!(h.to_json().contains("\"percentile\":\"bucket_upper_bound\""));
+    }
+
+    #[test]
+    fn cadena_reposo_y_carga_sobre_los_componentes_reales() {
+        // AC1/AC2: la cadena productor→cola→situación→entrega medida
+        // por etapas; en reposo (trickle) sin pérdidas y con la misma
+        // proyección que aplicar directamente; en ráfaga, la pérdida
+        // por saturación contada y la identidad de eventos cerrada.
+        let meter = SenseMeter::new(true);
+
+        // Reposo: hueco del consumidor de 1 ms, 24 eventos.
+        let q = queue();
+        let mut situation = sense_situation();
+        let events = sense_events(24);
+        let expected: Vec<SituationEvent> = events.clone();
+        let report = run_sense_chain(
+            &q,
+            &mut situation,
+            &meter,
+            events,
+            ChainMode::Interleaved {
+                consumer_delay: Duration::from_millis(1),
+            },
+        );
+        assert_eq!(report.lost_events, 0, "{report:?}");
+        assert_eq!(report.applied, 24);
+        assert_eq!(report.delivered_bytes as usize > 0, true);
+        for stage in SenseStage::ALL {
+            assert_eq!(
+                meter.histogram(stage).samples(),
+                24,
+                "etapa {} sin muestras: {report:?}",
+                stage.as_str()
+            );
+        }
+        // La espera en cola recoge el hueco del consumidor (≥ ~1 ms
+        // en el máximo) y el extremo a extremo la domina.
+        let wait = meter.histogram(SenseStage::QueueWait);
+        assert!(wait.max_ns() >= 900_000, "wait max={}ns", wait.max_ns());
+        // Misma proyección que aplicar los eventos sin cadena.
+        let mut direct = sense_situation();
+        for event in expected {
+            direct.apply(event);
+        }
+        assert_eq!(situation.snapshot(), direct.snapshot());
+
+        // Carga en ráfaga: 400 ofertas distintas > 256 de la cola.
+        let q2 = queue();
+        let mut situation2 = sense_situation();
+        let meter2 = SenseMeter::new(true);
+        let report2 = run_sense_chain(&q2, &mut situation2, &meter2, sense_events(400), ChainMode::Burst);
+        assert_eq!(report2.offered_events, 400);
+        assert_eq!(report2.applied + report2.lost_events, 400, "{report2:?}");
+        assert!(report2.lost_events > 0, "la ráfaga debe desbordar: {report2:?}");
+        assert!(report2.queue_max_pending_seen <= MAX_PENDING);
+        assert_eq!(report2.queue_dropped_overflow, report2.lost_events);
+        // Identidad de la cola tras drenar: sin pendientes ni vuelo.
+        let snap = q2.snapshot();
+        assert_eq!(snap.pending, 0);
+        assert_eq!(snap.in_flight, 0);
+        assert_eq!(
+            snap.offered_bytes,
+            snap.delivered_bytes + snap.dropped_bytes,
+            "bytes de la cola sin cerrar: {snap:?}"
+        );
+    }
+
+    #[test]
+    fn instrumentacion_apagada_no_deja_muestras_ni_cambia_resultado() {
+        // AC3: apagada = coste cero (sin reloj, sin cerrojo, sin
+        // muestras) y comportamiento idéntico demostrado ejecutando
+        // la misma cadena encendida y apagada.
+        let run = |enabled: bool| {
+            let q = queue();
+            let mut situation = sense_situation();
+            let meter = SenseMeter::new(enabled);
+            let report = run_sense_chain(
+                &q,
+                &mut situation,
+                &meter,
+                sense_events(48),
+                ChainMode::Interleaved {
+                    consumer_delay: Duration::ZERO,
+                },
+            );
+            (situation.snapshot(), report, meter)
+        };
+        let (snap_on, report_on, meter_on) = run(true);
+        let (snap_off, report_off, meter_off) = run(false);
+
+        assert_eq!(snap_on, snap_off, "la proyección no puede depender del medidor");
+        for (field_on, field_off) in [
+            (report_on.applied, report_off.applied),
+            (report_on.lost_events, report_off.lost_events),
+            (report_on.delivered_bytes, report_off.delivered_bytes),
+            (report_on.queue_offered, report_off.queue_offered),
+            (report_on.queue_delivered, report_off.queue_delivered),
+            (report_on.situation_applied, report_off.situation_applied),
+        ] {
+            assert_eq!(field_on, field_off);
+        }
+        for stage in SenseStage::ALL {
+            assert_eq!(
+                meter_off.histogram(stage).samples(),
+                0,
+                "apagado no debe registrar la etapa {}",
+                stage.as_str()
+            );
+            assert_eq!(meter_on.histogram(stage).samples(), 48);
+        }
+        // `timed` apagado devuelve el resultado intacto y encendido mide.
+        let off = SenseMeter::new(false);
+        assert_eq!(off.timed(SenseStage::Deliver, || 42), 42);
+        assert_eq!(off.histogram(SenseStage::Deliver).samples(), 0);
+        let on = SenseMeter::new(true);
+        assert_eq!(on.timed(SenseStage::Deliver, || 42), 42);
+        assert_eq!(on.histogram(SenseStage::Deliver).samples(), 1);
+    }
+
+    fn proc_self_stats() -> (u64, u64) {
+        // (VmRSS KiB, utime+stime ticks) del propio proceso.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let rss_kib: u64 = status
+            .lines()
+            .find(|l| l.starts_with("VmRSS:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let ticks: u64 = stat
+            .rsplit(')')
+            .next()
+            .map(|tail| {
+                let f: Vec<&str> = tail.split_whitespace().collect();
+                // Tras comm: campo 3 en adelante; utime=14, stime=15 (1-based)
+                let utime: u64 = f.get(11).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let stime: u64 = f.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
+                utime + stime
+            })
+            .unwrap_or(0);
+        (rss_kib, ticks)
+    }
+
+    /// Arnés de medición BEG-125: reposo, carga, ráfaga y encendido/
+    /// apagado sobre la cadena real, con invariantes siempre
+    /// comprobadas. Por defecto corre pequeño (rápido en la suite);
+    /// con `BEG125_MEASURE=1` corre el tamaño del baseline que
+    /// `lab/042-puertas/medir-latencia.mjs` archiva. Imprime una
+    /// línea `BEG125_JSON=...` que el laboratorio convierte en
+    /// informe; sin la variable, el JSON se imprime igual pero con
+    /// tamaños de suite (nadie lo archiva como baseline).
+    #[test]
+    fn medicion_extremo_a_extremo() {
+        let measure = std::env::var("BEG125_MEASURE").is_ok();
+        let (reposo_n, carga_n, burst_n, onoff_n, delay_ms) = if measure {
+            (200usize, 8000usize, 3000usize, 8000usize, 2u64)
+        } else {
+            (24usize, 400usize, 600usize, 200usize, 1u64)
+        };
+
+        let run = |count: usize, mode: ChainMode, enabled: bool| {
+            let q = queue();
+            let mut situation = sense_situation();
+            let meter = SenseMeter::new(enabled);
+            let started = Instant::now();
+            let report = run_sense_chain(&q, &mut situation, &meter, sense_events(count), mode);
+            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            (report, wall_ms)
+        };
+
+        let (reposo, reposo_wall) = run(
+            reposo_n,
+            ChainMode::Interleaved {
+                consumer_delay: Duration::from_millis(delay_ms),
+            },
+            true,
+        );
+        let (carga, carga_wall) = run(
+            carga_n,
+            ChainMode::Interleaved {
+                consumer_delay: Duration::ZERO,
+            },
+            true,
+        );
+        let (burst, burst_wall) = run(burst_n, ChainMode::Burst, true);
+        let (on, on_wall) = run(
+            onoff_n,
+            ChainMode::Interleaved {
+                consumer_delay: Duration::ZERO,
+            },
+            true,
+        );
+        let (off, off_wall) = run(
+            onoff_n,
+            ChainMode::Interleaved {
+                consumer_delay: Duration::ZERO,
+            },
+            false,
+        );
+
+        assert_eq!(reposo.lost_events, 0);
+        assert_eq!(reposo.applied, reposo_n as u64);
+        assert_eq!(carga.lost_events, 0);
+        assert_eq!(carga.applied, carga_n as u64);
+        assert_eq!(burst.applied + burst.lost_events, burst_n as u64);
+        assert_eq!((on.applied, on.delivered_bytes), (off.applied, off.delivered_bytes));
+        for stage in SenseStage::ALL {
+            assert_eq!(off.meter.stage(stage).samples(), 0);
+        }
+
+        let (rss_kib, cpu_ticks) = proc_self_stats();
+        let hz = 100u64; // USER_HZ habitual en Linux x86_64; se declara.
+        println!(
+            "BEG125_JSON={}",
+            format!(
+                "{{\"measure\":{},\"reposo\":{{\"wall_ms\":{reposo_wall:.3},\"report\":{},\"events\":{reposo_n}}},\"carga\":{{\"wall_ms\":{carga_wall:.3},\"report\":{},\"events\":{carga_n}}},\"burst\":{{\"wall_ms\":{burst_wall:.3},\"report\":{},\"events\":{burst_n}}},\"instrumentacion\":{{\"on_wall_ms\":{on_wall:.3},\"off_wall_ms\":{off_wall:.3},\"on\":{},\"off\":{},\"events\":{onoff_n}}},\"proceso\":{{\"rss_kib\":{rss_kib},\"cpu_ticks\":{cpu_ticks},\"cpu_hz\":{hz}}}}}",
+                measure,
+                reposo.to_json(),
+                carga.to_json(),
+                burst.to_json(),
+                on.to_json(),
+                off.to_json(),
+            )
+        );
+    }
+
 }

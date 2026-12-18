@@ -36,6 +36,7 @@ operaciones), **EXPLÍCITA** (disco, un fichero por acto del usuario).
 | `pressure.rs` `dropped_at_seq` | **4096 (`MAX_DROPPED_SEQ_SNAPSHOTS`, BEG-109)**; olvidar una foto hace fallar cerrado `accredit_resync` hasta esa secuencia | sin contador nuevo: el olvido se declara por la época no acreditada (semántica previa) |
 | `pressure.rs` `in_flight` | ≤ retiradas sin `ack`; el único consumidor (`serve`) aplica y confirma cada entrega antes de la siguiente retirada | invariante del consumidor, ver nota |
 | `pressure.rs` `paused` | vocabulario cerrado `SourceKind` (3 fuentes) | INTRÍNSECA |
+| `pressure.rs` histogramas `SenseMeter` (BEG-125) | 4 etapas × 64 cubos `u64` fijos (`HISTOGRAM_BUCKETS`) + muestras/total/máx; sin muestras retenidas, memoria constante ≤600 B por histograma | INTRÍNSECA (tamaño fijo); apagado no registra nada |
 | `notice.rs` `Tracker.events` | `max_events` (def. 1024) | `dropped_events` |
 | `notice.rs` `text_buf` | ≤ `holdback` tras cada `feed` (≤ suma de patrones, ≤ 2×256) | INTRÍNSECA; `text_cur` solo vive dentro de `feed` |
 | `notice.rs` `osc_buf` | 512 (`MAX_OSC_CHARS`) + marca `osc_overflow` | descarte declarado por la marca |
