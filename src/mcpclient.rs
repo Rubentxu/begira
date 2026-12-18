@@ -56,6 +56,16 @@
 //! intacta: jamás se inventa un éxito. Cada respuesta tiene timeout
 //! y el proceso servidor se termina al cerrar la consulta.
 //!
+//! **Procedencia en la sesión (BEG-061)**: el reenvío a
+//! `/domain/facts` conserva la referencia depurada al emisor
+//! completo y al recurso, más el motivo autorizado, para que
+//! otro lector sepa de qué procedió la confirmación tras
+//! cerrarse este cliente efímero (ver [`QueryOutcome::forward_target`]).
+//! Un resultado sin asociar por discrepancia o ambigüedad se
+//! reenvía igualmente como hecho sin atribuir declarado en la
+//! sesión, sin arrastrar jamás el motivo ajeno; un fallo de
+//! transporte no deja rastro en la sesión, como hasta ahora.
+//!
 //! Sin dependencias externas: reutiliza el parser JSON de `tabhost`
 //! y el vocabulario de correlación de BEG-015 (`InstanceId`,
 //! `OperationId`, `DomainKind`) en vez de duplicarlos.
@@ -69,7 +79,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
-use crate::correlation::{DomainKind, OperationId};
+use crate::correlation::{percent_encode, DomainKind, OperationId};
 use crate::evidence::InstanceId;
 use crate::tabhost::{json_string, parse_json, Json};
 
@@ -213,6 +223,12 @@ pub enum QueryOutcome {
     Unassociated {
         reason: &'static str,
         evidence: Vec<(String, Json)>,
+        /// Clase legible del payload cuando se llegó a leerlo
+        /// (BEG-061); `None` si la lectura no fue concluyente.
+        kind: Option<DomainKind>,
+        /// Procedencia conocida del emisor cuando el servidor ya
+        /// se había identificado; `None` si ni se llegó a conectar.
+        provenance: Option<Provenance>,
     },
     Failed {
         reason: &'static str,
@@ -229,6 +245,88 @@ impl QueryOutcome {
         match self {
             QueryOutcome::Associated { fact, .. } => Some(fact.kind),
             _ => None,
+        }
+    }
+
+    /// Destino de reenvío a `POST /domain/facts` (BEG-061): el
+    /// hecho asociado viaja con su procedencia depurada (emisor
+    /// completo, recurso y motivo autorizado, percent-encoded;
+    /// el correlador trunca al ingerir) para que la consulta de
+    /// sesión la conserve tras cerrarse este cliente. El resultado
+    /// sin asociar se declara en la sesión como hecho sin
+    /// atribuir (`src_outcome`), sin motivo ajeno jamás. Un fallo
+    /// (`Failed`) no se reenvía: la sesión queda intacta.
+    pub fn forward_target(&self, selection: &Selection) -> Option<String> {
+        fn push_src(target: &mut String, key: &str, value: &str) {
+            if !value.is_empty() {
+                target.push_str(&format!("&{key}={}", percent_encode(value)));
+            }
+        }
+        match self {
+            QueryOutcome::Associated { fact, provenance } => {
+                let mut target = format!(
+                    "/domain/facts?instance={}&operation={}&kind={}",
+                    provenance.instance.as_str(),
+                    provenance.operation.as_str(),
+                    fact.kind.as_str()
+                );
+                push_src(&mut target, "src_server", &provenance.server_id);
+                push_src(&mut target, "src_name", &provenance.server_name);
+                push_src(&mut target, "src_version", &provenance.server_version);
+                push_src(&mut target, "src_resource", &provenance.resource_uri);
+                if let Some(motive) = &fact.motive {
+                    push_src(&mut target, "src_motive", motive);
+                }
+                if let Some(code) = &fact.code {
+                    let depurado = match code {
+                        Json::Str(s) => s.clone(),
+                        other => render(other),
+                    };
+                    push_src(&mut target, "src_code", &depurado);
+                }
+                Some(target)
+            }
+            QueryOutcome::Unassociated {
+                reason, kind, provenance, ..
+            } => {
+                let outcome = if *reason == "ambiguous_server"
+                    || *reason == "ambiguous_response"
+                {
+                    "ambiguous"
+                } else {
+                    "mismatch"
+                };
+                let mut target = format!(
+                    "/domain/facts?instance={}&operation={}&src_outcome={}",
+                    selection.instance.as_str(),
+                    selection.operation.as_str(),
+                    outcome
+                );
+                if let Some(kind) = kind {
+                    target.push_str(&format!("&kind={}", kind.as_str()));
+                }
+                let (server_id, server_name, server_version, resource_uri) =
+                    match provenance {
+                        Some(p) => (
+                            p.server_id.clone(),
+                            p.server_name.clone(),
+                            p.server_version.clone(),
+                            p.resource_uri.clone(),
+                        ),
+                        None => (
+                            selection.server_id.clone(),
+                            String::new(),
+                            String::new(),
+                            selection.resource_uri.clone(),
+                        ),
+                    };
+                push_src(&mut target, "src_server", &server_id);
+                push_src(&mut target, "src_name", &server_name);
+                push_src(&mut target, "src_version", &server_version);
+                push_src(&mut target, "src_resource", &resource_uri);
+                Some(target)
+            }
+            QueryOutcome::Failed { .. } => None,
         }
     }
 
@@ -252,7 +350,7 @@ impl QueryOutcome {
                 ));
                 fields.push(("provenance".into(), Json::Obj(provenance.fields())));
             }
-            QueryOutcome::Unassociated { reason, evidence } => {
+            QueryOutcome::Unassociated { reason, evidence, .. } => {
                 fields.push(("associated".into(), Json::Bool(false)));
                 fields.push(("outcome".into(), Json::Str("unassociated".into())));
                 fields.push(("reason".into(), Json::Str((*reason).into())));
@@ -272,8 +370,18 @@ impl QueryOutcome {
     }
 }
 
-fn unassociated(reason: &'static str, evidence: Vec<(String, Json)>) -> QueryOutcome {
-    QueryOutcome::Unassociated { reason, evidence }
+fn unassociated(
+    reason: &'static str,
+    evidence: Vec<(String, Json)>,
+    kind: Option<DomainKind>,
+    provenance: Option<Provenance>,
+) -> QueryOutcome {
+    QueryOutcome::Unassociated {
+        reason,
+        evidence,
+        kind,
+        provenance,
+    }
 }
 
 fn failed(reason: &'static str, evidence: Vec<(String, Json)>) -> QueryOutcome {
@@ -373,6 +481,8 @@ fn evaluate_payload(
                 ev_str("expected", selection.instance.as_str()),
                 ev_str("got", &instance),
             ],
+            Some(kind),
+            Some(provenance),
         );
     }
     if object != selection.object {
@@ -383,6 +493,8 @@ fn evaluate_payload(
                 ev_str("expected", &selection.object),
                 ev_str("got", &object),
             ],
+            Some(kind),
+            Some(provenance),
         );
     }
     if operation != selection.operation.as_str() {
@@ -393,6 +505,8 @@ fn evaluate_payload(
                 ev_str("expected", selection.operation.as_str()),
                 ev_str("got", &operation),
             ],
+            Some(kind),
+            Some(provenance),
         );
     }
     let dropped_fields = payload
@@ -468,6 +582,28 @@ fn recv_line(rx: &Receiver<ServerMsg>, timeout: Duration) -> Result<String, Recv
         Ok(ServerMsg::TooLong) => Err(RecvFail::TooLong),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(RecvFail::Timeout),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(RecvFail::Closed),
+    }
+}
+
+/// Procedencia desde la selección y la identidad ya verificada
+/// del servidor (BEG-061): la misma referencia viaja asociada al
+/// hecho o declarada sin asociar en la sesión.
+fn selection_provenance(
+    decl: &ServerDecl,
+    selection: &Selection,
+    server_name: String,
+    server_version: String,
+    protocol_version: String,
+) -> Provenance {
+    Provenance {
+        server_id: decl.id.clone(),
+        server_name,
+        server_version,
+        resource_uri: selection.resource_uri.clone(),
+        instance: selection.instance.clone(),
+        object: selection.object.clone(),
+        operation: selection.operation.clone(),
+        protocol_version,
     }
 }
 
@@ -562,6 +698,8 @@ pub fn query_with_timeout(
                 ev_str("server_id", &selection.server_id),
                 ("declarations".into(), Json::Num(matching.len() as f64)),
             ],
+            None,
+            None,
         );
     }
     let decl = matching[0];
@@ -569,6 +707,8 @@ pub fn query_with_timeout(
         return unassociated(
             "self_connection_refused",
             vec![ev_str("server_id", &decl.id)],
+            None,
+            None,
         );
     }
     let command = match decl.command.split_first() {
@@ -660,6 +800,14 @@ pub fn query_with_timeout(
         return unassociated(
             "self_connection_refused",
             vec![ev_str("server_id", &decl.id), ev_str("got_name", &got_name)],
+            None,
+            Some(selection_provenance(
+                decl,
+                selection,
+                got_name,
+                got_version,
+                protocol_version,
+            )),
         );
     }
     if got_name != decl.expected_name || got_version != decl.expected_version {
@@ -672,6 +820,14 @@ pub fn query_with_timeout(
                 ev_str("got_name", &got_name),
                 ev_str("got_version", &got_version),
             ],
+            None,
+            Some(selection_provenance(
+                decl,
+                selection,
+                got_name,
+                got_version,
+                protocol_version,
+            )),
         );
     }
     let initialized = render(&Json::Obj(vec![
@@ -731,6 +887,14 @@ pub fn query_with_timeout(
         return unassociated(
             "ambiguous_response",
             vec![("contents".into(), Json::Num(contents.len() as f64))],
+            None,
+            Some(selection_provenance(
+                decl,
+                selection,
+                got_name.clone(),
+                got_version.clone(),
+                protocol_version.clone(),
+            )),
         );
     }
     let Some(content) = contents.first().and_then(|c| c.as_object()) else {
@@ -741,12 +905,22 @@ pub fn query_with_timeout(
     };
     let got_uri = obj_get_str(content, "uri").unwrap_or("").to_string();
     if got_uri != selection.resource_uri {
+        let mut mismatch = selection_provenance(
+            decl,
+            selection,
+            got_name.clone(),
+            got_version.clone(),
+            protocol_version.clone(),
+        );
+        mismatch.resource_uri = got_uri.clone();
         return unassociated(
             "resource_uri_mismatch",
             vec![
                 ev_str("expected", &selection.resource_uri),
                 ev_str("got", &got_uri),
             ],
+            None,
+            Some(mismatch),
         );
     }
     let Some(text) = obj_get_str(content, "text") else {
@@ -765,16 +939,8 @@ pub fn query_with_timeout(
             )
         }
     };
-    let provenance = Provenance {
-        server_id: decl.id.clone(),
-        server_name: got_name,
-        server_version: got_version,
-        resource_uri: selection.resource_uri.clone(),
-        instance: selection.instance.clone(),
-        object: selection.object.clone(),
-        operation: selection.operation.clone(),
-        protocol_version,
-    };
+    let provenance =
+        selection_provenance(decl, selection, got_name, got_version, protocol_version);
     evaluate_payload(&payload, selection, provenance)
 }
 
@@ -1013,5 +1179,68 @@ mod tests {
         assert!(!valid_id("con&escape"));
         assert!(!valid_id("con espacio"));
         assert!(!valid_id("con=signo"));
+    }
+
+    #[test]
+    fn forward_target_associated_carries_provenance_and_motive() {
+        // AC#1 (BEG-061): el reenvío a la sesión conserva emisor
+        // completo, recurso y motivo autorizado (percent-encoded),
+        // sin ningún valor ajeno filtrado.
+        let out = evaluate_payload(&good_payload(), &selection(), provenance());
+        let target = out.forward_target(&selection()).expect("asociado reenvía");
+        assert!(target.starts_with("/domain/facts?instance=inst-1&operation=op-9&kind=rejected"), "{target}");
+        assert!(target.contains("&src_server=srv-a"), "{target}");
+        assert!(target.contains("&src_name=scope-svc"), "{target}");
+        assert!(target.contains("&src_version=1.0"), "{target}");
+        assert!(target.contains("&src_resource=app%3A%2F%2Frejections%2Fop-9"), "{target}");
+        assert!(target.contains("&src_motive=fuera%20de%20%C3%A1mbito"), "{target}");
+        assert!(target.contains("&src_code=E_OUT"), "{target}");
+        assert!(!target.contains("no-debe-salir"), "{target}");
+        assert!(!target.contains("secret_token"), "{target}");
+        assert!(!target.contains("src_outcome"), "{target}");
+    }
+
+    #[test]
+    fn forward_target_mismatch_declares_without_motive() {
+        // AC#3 (BEG-061): sin coincidencia se declara en la sesión
+        // con clase legible y procedencia, jamás con el motivo.
+        let mut p = good_payload();
+        for (k, v) in p.iter_mut() {
+            if k == "instance" {
+                *v = Json::Str("inst-2".into());
+            }
+        }
+        let out = evaluate_payload(&p, &selection(), provenance());
+        let target = out.forward_target(&selection()).expect("sin asociar también se declara");
+        assert!(target.contains("&src_outcome=mismatch"), "{target}");
+        assert!(target.contains("&kind=rejected"), "{target}");
+        assert!(target.contains("&src_server=srv-a"), "{target}");
+        assert!(target.contains("&src_name=scope-svc"), "{target}");
+        assert!(!target.contains("src_motive"), "{target}");
+        assert!(!target.contains("fuera"), "{target}");
+    }
+
+    #[test]
+    fn forward_target_ambiguous_server_has_no_kind() {
+        // AC#3 (BEG-061): mismo id local con distinta identidad
+        // declarada sigue siendo ambiguo; su declaración en la
+        // sesión no inventa clase alguna.
+        let mut other = decl("srv-a");
+        other.expected_name = "otro-svc".into();
+        let out = query(&[decl("srv-a"), other], &selection());
+        assert!(out.to_json(None).contains("\"reason\":\"ambiguous_server\""));
+        let target = out.forward_target(&selection()).expect("ambigüedad declarable");
+        assert!(target.contains("&src_outcome=ambiguous"), "{target}");
+        assert!(target.contains("&src_server=srv-a"), "{target}");
+        assert!(!target.contains("kind="), "{target}");
+        assert!(!target.contains("src_motive"), "{target}");
+    }
+
+    #[test]
+    fn forward_target_failed_is_none() {
+        // Fallo de transporte: nada que declarar en la sesión.
+        let out = query(&[decl("srv-a")], &selection());
+        assert!(!out.is_associated());
+        assert_eq!(out.forward_target(&selection()), None);
     }
 }
