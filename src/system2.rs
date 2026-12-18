@@ -10,11 +10,20 @@
 //!
 //! Que es: un ledger en memoria ([`EscalationLedger`]) por
 //! encima de [`crate::decision::evaluate`]. La ruta se decide
-//! con el informe local: si el proveedor local aplico alguna
-//! respuesta, el caso esta resuelto sin LLM
-//! ([`Route::LocalResolved`]) y no se escala; si no aplico
-//! ninguna (abstencion o descarte del lote), el caso es
-//! ambiguo y puede escalarse una vez. Escalar de mas no es
+//! con el informe local y la clasificacion declarada del
+//! caso (BEG-139, [`EscalationCase::classifications`]): cada
+//! pregunta es obligatoria ([`QuestionObligation::Mandatory`])
+//! o complementaria ([`QuestionObligation::Complementary`]),
+//! con cobertura exacta del lote y al menos una obligatoria
+//! (`clasificacion_invalida` si no). El caso solo esta
+//! resuelto sin LLM ([`Route::LocalResolved`]) si TODAS las
+//! obligatorias tienen candidato en el informe local; una
+//! respuesta parcial (alguna aplicada y alguna obligatoria
+//! sin contestar) NO es un caso resuelto: escala solo las
+//! obligatorias pendientes (contada en
+//! `partial_local`). Antes de BEG-139 bastaba
+//! `answers_applied > 0` y una parcial se declaraba cerrada.
+//! Escalar de mas no es
 //! posible por construccion: la huella del caso (sesion,
 //! revision esperada, preguntas y referencias de capsula con
 //! nivel+base) se registra al empezar y cualquier repeticion
@@ -24,9 +33,18 @@
 //! tope de casos rastreados (expulsion FIFO de terminales,
 //! contada) acotan el conjunto.
 //!
-//! Lo que se escala es solo la capsula minima: los resumenes
-//! (`summary_json`) de los items referenciados por las
-//! preguntas del lote, contrastados contra la capsula
+//! Lo que se escala es solo la incertidumbre material
+//! pendiente (BEG-139): las preguntas obligatorias sin
+//! respuesta segun el informe local (o todas las
+//! obligatorias en un `begin` directo, que no conoce el
+//! informe local); las complementarias nunca se escalan por
+//! defecto y una obligatoria ya contestada tampoco vuelve
+//! a preguntarse. El lote rastreado, el prompt y los bytes
+//! contados son ese subconjunto acotado, declarado en
+//! [`PendingEscalation::question_ids`] y en el contador
+//! `escalated_questions`. La capsula minima escalada son
+//! los resumenes (`summary_json`) de los items referenciados
+//! por esas preguntas, contrastados contra la capsula
 //! recibida (la referencia ha de resolver con el mismo nivel
 //! y la misma base declarados; si no, no se escala nada y la
 //! incertidumbre se conserva declarada). El detalle ampliable
@@ -49,6 +67,25 @@
 //! consume llamada ni bytes (ningun turno nuevo se inicia,
 //! como en ACP); la notificacion devuelta por `cancel` es el
 //! sobre `session/cancel` compartido con el turno ACP.
+//!
+//! Contrato cambiado en BEG-139 (consumidores
+//! estrictos de este modulo): `route` ya no lee solo el
+//! informe, sino `route(case, report)`; `EscalationCase`
+//! exige `classifications`; `PendingEscalation` declara
+//! `question_ids`; `System2Counters::to_json` gana las
+//! claves `partial_local` y `escalated_questions`. La
+//! misma regla de cobertura gobierna `complete`: System 2
+//! solo resuelve si contesta TODAS las preguntas escaladas;
+//! una respuesta parcial de System 2 se cuenta en
+//! `decision.answers_applied` pero no se promueve a
+//! candidato y el caso queda `Preserved`. El desenlace
+//! `Resolved` de `maybe_escalate` lleva solo los candidatos
+//! del escalado acotado; los ya aplicados en local viven en
+//! el informe local del llamante. La materialidad la
+//! declara quien construye el caso: este modulo no la
+//! infiere de la regla ni de la clase de pregunta (una
+//! `locate`, por ejemplo, puede ser obligatoria o
+//! complementaria segun su clasificacion).
 //!
 //! Sin agente configurado no hay llamada posible: el caso
 //! queda `Preserved(AgentAbsent)` con su incertidumbre
@@ -83,7 +120,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::capsule::{Capsule, CapsuleItem};
 use crate::decision::{
     evaluate, BatchOutcome, DecisionBatch, DecisionCandidate, DecisionCounters, DecisionProvider,
-    EvaluationReport, ScriptedAnswer,
+    DecisionQuestion, EvaluationReport, ScriptedAnswer,
 };
 use crate::evidence::json_string;
 
@@ -160,16 +197,53 @@ impl EscalationPolicy {
     }
 }
 
+/// Obligatoriedad declarada de una pregunta del lote
+/// (BEG-139). La materialidad la declara quien construye
+/// el caso en [`EscalationCase::classifications`]; este
+/// modulo no la infiere ni de la regla ni de la clase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionObligation {
+    /// Material: sin su respuesta el caso no esta
+    /// resuelto, ni en local ni tras System 2.
+    Mandatory,
+    /// Contextual: sin respuesta no bloquea la resolucion
+    /// y nunca se escala por defecto; su abstencion queda
+    /// contada en el informe de BEG-127.
+    Complementary,
+}
+
+impl QuestionObligation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuestionObligation::Mandatory => "mandatory",
+            QuestionObligation::Complementary => "complementary",
+        }
+    }
+}
+
+/// Clasificacion de UNA pregunta del lote: su id y si es
+/// obligatoria o complementaria (BEG-139).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionClassification {
+    pub question_id: String,
+    pub obligation: QuestionObligation,
+}
+
 /// Un caso ambiguo a escalar: identificador propio, sesion
-/// fijada y el lote tipado de BEG-127 ya construido por la
-/// via local. La revision esperada es la del lote; la
-/// capsula viaja aparte en `begin` y ha de ser la de esa
+/// fijada, el lote tipado de BEG-127 ya construido por la
+/// via local y la clasificacion obligatoria/complementaria
+/// de cada pregunta. La revision esperada es la del lote;
+/// la capsula viaja aparte en `begin` y ha de ser la de esa
 /// revision (sus referencias se contrastan alli).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EscalationCase {
     pub case_id: String,
     pub session_instance: String,
     pub batch: DecisionBatch,
+    /// Una entrada por pregunta del lote, sin duplicados
+    /// ni ajenas, con al menos una obligatoria; ver
+    /// `validate`.
+    pub classifications: Vec<QuestionClassification>,
 }
 
 impl EscalationCase {
@@ -177,12 +251,51 @@ impl EscalationCase {
         if !valid_id(&self.case_id) || !valid_id(&self.session_instance) {
             return Err("identificador_invalido");
         }
-        self.batch.validate()
+        self.batch.validate()?;
+        // BEG-139: clasificacion exacta del lote — una
+        // entrada valida, sin duplicados y sin ajenas por
+        // pregunta del lote, y al menos una obligatoria
+        // (un lote sin material que resolver no es un caso).
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut mandatory = 0usize;
+        for classification in &self.classifications {
+            if !valid_id(&classification.question_id)
+                || !seen.insert(classification.question_id.as_str())
+            {
+                return Err("clasificacion_invalida");
+            }
+            if classification.obligation == QuestionObligation::Mandatory {
+                mandatory += 1;
+            }
+        }
+        if mandatory == 0
+            || seen.len() != self.batch.questions.len()
+            || self
+                .batch
+                .questions
+                .iter()
+                .any(|question| !seen.contains(question.id.as_str()))
+        {
+            return Err("clasificacion_invalida");
+        }
+        Ok(())
+    }
+
+    /// Obligatoriedad declarada de una pregunta, o `None`
+    /// si no esta clasificada (un caso valido siempre la
+    /// tiene; la ruta trata lo no clasificado como
+    /// obligatorio, cerrado ante el error).
+    pub fn obligation_of(&self, question_id: &str) -> Option<QuestionObligation> {
+        self.classifications
+            .iter()
+            .find(|classification| classification.question_id == question_id)
+            .map(|classification| classification.obligation)
     }
 
     /// Huella del caso: sesion, revision esperada y, por
-    /// pregunta en orden de id, regla, clase y referencia de
-    /// capsula con nivel+base (`-` sin contexto). Dos casos
+    /// pregunta en orden de id, regla, clase, obligatoriedad
+    /// (BEG-139) y referencia de capsula con nivel+base (`-`
+    /// sin contexto). Dos casos
     /// con la misma huella son el mismo caso a efectos de
     /// deduplicacion; una revision distinta es otro caso.
     pub fn fingerprint(&self) -> String {
@@ -204,11 +317,15 @@ impl EscalationCase {
                     ),
                     None => "-".to_string(),
                 };
+                let obligation = self
+                    .obligation_of(&question.id)
+                    .unwrap_or(QuestionObligation::Mandatory);
                 format!(
-                    "{}|{}|{}|{}",
+                    "{}|{}|{}|{}|{}",
                     question.id,
                     question.ask.rule_id,
                     question.ask.kind.label(),
+                    obligation.as_str(),
                     context
                 )
             })
@@ -219,22 +336,57 @@ impl EscalationCase {
     }
 }
 
-/// Ruta del caso tras la via local: resuelto sin LLM o
-/// ambiguo y por tanto escalable. Una resolucion parcial
-/// (alguna aplicada y alguna abstenida) es `LocalResolved`:
-/// lo abstenido conserva su incertidumbre contada en
-/// BEG-127 y no dispara un escalado.
+/// Ruta del caso tras la via local: resuelto sin LLM solo
+/// si toda obligatoria esta contestada; en cualquier otro
+/// caso quedan incertidumbres materiales y el caso escala
+/// acotado a ellas. Una resolucion parcial de las
+/// complementarias no bloquea: `LocalResolved`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     LocalResolved,
     Escalate,
 }
 
-/// Decide la ruta desde el informe del proveedor local (o
-/// determinista): alguna respuesta aplicada cierra el caso
-/// sin System 2; ninguna aplicada lo deja ambiguo.
-pub fn route(report: &EvaluationReport) -> Route {
-    if report.counters.answers_applied > 0 {
+/// Preguntas obligatorias del lote todavia sin respuesta
+/// en el informe (BEG-139), en el orden del lote: lo
+/// pendiente material que bloquea la resolucion local y
+/// lo unico que se escala. «Contestada» es tener candidato
+/// en el informe: una respuesta descartada por `evaluate`
+/// (invalida, base no registrada) o un lote descartado
+/// entero dejan a la pregunta pendiente. Lo no clasificado
+/// cuenta como obligatorio (cerrado ante el error); un
+/// caso que pasa por `maybe_escalate` ya viene validado.
+pub fn pending_mandatory_questions(
+    case: &EscalationCase,
+    report: &EvaluationReport,
+) -> Vec<DecisionQuestion> {
+    let answered: HashSet<&str> = report
+        .candidates
+        .iter()
+        .map(|candidate| candidate.question_id.as_str())
+        .collect();
+    case.batch
+        .questions
+        .iter()
+        .filter(|question| {
+            case.obligation_of(&question.id)
+                .unwrap_or(QuestionObligation::Mandatory)
+                == QuestionObligation::Mandatory
+                && !answered.contains(question.id.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
+/// Decide la ruta desde el caso clasificado y el informe
+/// del proveedor local (o determinista): sin obligatorias
+/// pendientes el caso esta resuelto sin System 2; con
+/// alguna pendiente (incluida la abstencion total y el
+/// descarte del lote, que no dejan candidato alguno) el
+/// caso escala, acotado a esas pendientes. Una parcial
+/// con obligatorias pendientes nunca es `LocalResolved`.
+pub fn route(case: &EscalationCase, report: &EvaluationReport) -> Route {
+    if pending_mandatory_questions(case, report).is_empty() {
         Route::LocalResolved
     } else {
         Route::Escalate
@@ -332,6 +484,15 @@ pub struct System2Counters {
     pub cancelled: u64,
     pub late_discarded: u64,
     pub evicted_cases: u64,
+    /// Casos en que la via local aplico alguna respuesta
+    /// pero quedaba alguna obligatoria pendiente y por eso
+    /// se escalo (BEG-139): la parcial que antes se
+    /// declaraba resuelta. Se cuenta al empezar el escalado
+    /// no deduplicado, no en cada repeticion del caso.
+    pub partial_local: u64,
+    /// Preguntas efectivamente escaladas (suma de los lotes
+    /// acotados empezados): solo obligatorias pendientes.
+    pub escalated_questions: u64,
     pub decision: DecisionCounters,
 }
 
@@ -354,7 +515,7 @@ impl System2Counters {
 
     pub fn to_json(self) -> String {
         format!(
-            "{{\"local_resolved\":{},\"escalations_begun\":{},\"calls_made\":{},\"resolved\":{},\"context_bytes\":{},\"deduplicated\":{},\"preserved_no_agent\":{},\"preserved_insufficient_context\":{},\"preserved_context_ref_missing\":{},\"rejected_over_budget_calls\":{},\"rejected_over_budget_bytes\":{},\"preserved_system2_abstained\":{},\"preserved_batch_discarded\":{},\"cancelled\":{},\"late_discarded\":{},\"evicted_cases\":{},\"decision\":{}}}",
+            "{{\"local_resolved\":{},\"escalations_begun\":{},\"calls_made\":{},\"resolved\":{},\"context_bytes\":{},\"deduplicated\":{},\"preserved_no_agent\":{},\"preserved_insufficient_context\":{},\"preserved_context_ref_missing\":{},\"rejected_over_budget_calls\":{},\"rejected_over_budget_bytes\":{},\"preserved_system2_abstained\":{},\"preserved_batch_discarded\":{},\"cancelled\":{},\"late_discarded\":{},\"evicted_cases\":{},\"partial_local\":{},\"escalated_questions\":{},\"decision\":{}}}",
             self.local_resolved,
             self.escalations_begun,
             self.calls_made,
@@ -371,6 +532,8 @@ impl System2Counters {
             self.cancelled,
             self.late_discarded,
             self.evicted_cases,
+            self.partial_local,
+            self.escalated_questions,
             self.decision.to_json(),
         )
     }
@@ -390,6 +553,10 @@ pub struct PendingEscalation {
     pub items_included: usize,
     /// Items de la capsula no escalados (contexto minimo).
     pub items_omitted: usize,
+    /// Preguntas escaladas, en el orden del lote (BEG-139):
+    /// solo las obligatorias pendientes que motivan esta
+    /// unica llamada. Es el alcance declarado del escalado.
+    pub question_ids: Vec<String>,
     /// Prompt ACP renderizado (solo resumenes referenciados).
     pub prompt_text: String,
 }
@@ -449,17 +616,25 @@ impl EscalationOutcome {
                 head,
                 outcome_suffix(true)
             ),
-            EscalationOutcome::Pending(pending) => format!(
-                "{{{},\"state\":\"pending\",\"case\":{},\"fingerprint\":{},\"revision\":{},\"context_bytes\":{},\"items_included\":{},\"items_omitted\":{},{}}}",
-                head,
-                json_string(&pending.case_id),
-                json_string(&pending.fingerprint),
-                pending.expected_revision,
-                pending.context_bytes,
-                pending.items_included,
-                pending.items_omitted,
-                outcome_suffix(false)
-            ),
+            EscalationOutcome::Pending(pending) => {
+                let question_ids: Vec<String> = pending
+                    .question_ids
+                    .iter()
+                    .map(|question_id| json_string(question_id))
+                    .collect();
+                format!(
+                    "{{{},\"state\":\"pending\",\"case\":{},\"fingerprint\":{},\"revision\":{},\"context_bytes\":{},\"items_included\":{},\"items_omitted\":{},\"questions\":[{}],{}}}",
+                    head,
+                    json_string(&pending.case_id),
+                    json_string(&pending.fingerprint),
+                    pending.expected_revision,
+                    pending.context_bytes,
+                    pending.items_included,
+                    pending.items_omitted,
+                    question_ids.join(","),
+                    outcome_suffix(false)
+                )
+            }
             EscalationOutcome::AlreadyTracked { state } => format!(
                 "{{{},\"state\":\"already_tracked\",\"tracked_state\":{},{}}}",
                 head,
@@ -580,6 +755,7 @@ impl EscalationLedger {
     fn record_preserved(
         &mut self,
         case: &EscalationCase,
+        batch: DecisionBatch,
         fingerprint: String,
         reason: PreserveReason,
     ) -> Result<EscalationOutcome, &'static str> {
@@ -599,7 +775,7 @@ impl EscalationLedger {
             case_id: case.case_id.clone(),
             fingerprint,
             state: CaseState::Preserved(reason),
-            batch: case.batch.clone(),
+            batch,
             candidates: Vec::new(),
             context_bytes: 0,
         });
@@ -607,11 +783,15 @@ impl EscalationLedger {
     }
 
     /// Prepara el escalado de un caso ambiguo (una vez) o
-    /// declara su desenlace sin llamada. Orden declarado:
-    /// validacion y reloj, deduplicacion por huella,
-    /// contexto minimo (toda pregunta con referencia que
-    /// resuelva en la capsula con nivel+base declarados),
-    /// agente presente y presupuesto (llamadas reservadas +
+    /// declara su desenlace sin llamada. Sin informe local
+    /// a la vista, escala todas las obligatorias del lote
+    /// (BEG-139) — nunca las complementarias —; para
+    /// escalar solo las pendientes tras una parcial local
+    /// esta `maybe_escalate`. Orden declarado: validacion
+    /// y reloj, deduplicacion por huella, contexto minimo
+    /// (toda pregunta escalada con referencia que resuelva
+    /// en la capsula con nivel+base declarados), agente
+    /// presente y presupuesto (llamadas reservadas +
     /// hechas; bytes reservados + enviados, por llamada y
     /// totales). Sin agente, sobre presupuesto o sin
     /// contexto suficiente no se llama a nada: la
@@ -624,7 +804,38 @@ impl EscalationLedger {
         agent_available: bool,
         now_ms: u64,
     ) -> Result<EscalationOutcome, &'static str> {
+        let pending: Vec<DecisionQuestion> = case
+            .batch
+            .questions
+            .iter()
+            .filter(|question| {
+                case.obligation_of(&question.id)
+                    .unwrap_or(QuestionObligation::Mandatory)
+                    == QuestionObligation::Mandatory
+            })
+            .cloned()
+            .collect();
+        self.begin_pending(case, &pending, capsule, agent_available, now_ms)
+    }
+
+    /// Prepara el escalado acotado a `pending` (las
+    /// obligatorias materiales a resolver en la unica
+    /// llamada): el lote rastreado, el prompt y el contexto
+    /// son solo ese subconjunto. La huella sigue siendo la
+    /// del caso completo, asi que el mismo caso deduplica
+    /// aunque un informe posterior acote distinto.
+    fn begin_pending(
+        &mut self,
+        case: &EscalationCase,
+        pending: &[DecisionQuestion],
+        capsule: &Capsule,
+        agent_available: bool,
+        now_ms: u64,
+    ) -> Result<EscalationOutcome, &'static str> {
         case.validate()?;
+        if pending.is_empty() {
+            return Err("sin_pendientes");
+        }
         if now_ms < case.batch.issued_at_ms {
             return Err("reloj_no_monotono");
         }
@@ -639,12 +850,20 @@ impl EscalationLedger {
                 state: tracked.state,
             });
         }
+        let escalated_batch = DecisionBatch {
+            batch_id: case.batch.batch_id.clone(),
+            expected_revision: case.batch.expected_revision,
+            issued_at_ms: case.batch.issued_at_ms,
+            deadline_ms: case.batch.deadline_ms,
+            questions: pending.to_vec(),
+        };
         let mut seen_refs: HashSet<&str> = HashSet::new();
         let mut items: Vec<CapsuleItem> = Vec::new();
-        for question in &case.batch.questions {
+        for question in pending {
             let Some(context) = &question.context else {
                 return self.record_preserved(
                     case,
+                    escalated_batch.clone(),
                     fingerprint,
                     PreserveReason::InsufficientContext,
                 );
@@ -656,7 +875,12 @@ impl EscalationLedger {
                 item.level == Some(context.level) && item.basis == context.basis
             });
             if !resolves {
-                return self.record_preserved(case, fingerprint, PreserveReason::ContextRefMissing);
+                return self.record_preserved(
+                    case,
+                    escalated_batch.clone(),
+                    fingerprint,
+                    PreserveReason::ContextRefMissing,
+                );
             }
             items.push(
                 capsule
@@ -666,37 +890,55 @@ impl EscalationLedger {
             );
         }
         if !agent_available {
-            return self.record_preserved(case, fingerprint, PreserveReason::AgentAbsent);
+            return self.record_preserved(
+                case,
+                escalated_batch.clone(),
+                fingerprint,
+                PreserveReason::AgentAbsent,
+            );
         }
         let context_bytes: usize = items.iter().map(|item| item.summary_json().len()).sum();
         let projected_calls = self.counters.calls_made + self.reserved_calls + 1;
         if projected_calls > self.policy.max_calls_total {
-            return self.record_preserved(case, fingerprint, PreserveReason::OverBudgetCalls);
+            return self.record_preserved(
+                case,
+                escalated_batch.clone(),
+                fingerprint,
+                PreserveReason::OverBudgetCalls,
+            );
         }
         let projected_bytes =
             self.counters.context_bytes + self.reserved_bytes + context_bytes as u64;
         if context_bytes > self.policy.max_context_bytes_per_call
             || projected_bytes > self.policy.max_context_bytes_total as u64
         {
-            return self.record_preserved(case, fingerprint, PreserveReason::OverBudgetBytes);
+            return self.record_preserved(
+                case,
+                escalated_batch.clone(),
+                fingerprint,
+                PreserveReason::OverBudgetBytes,
+            );
         }
         self.make_room()?;
         let prompt_text = crate::acp::render_escalation_prompt(
             &case.case_id,
             case.batch.expected_revision,
             &items,
-            &case.batch.questions,
+            pending,
         );
         let items_included = items.len();
         let items_omitted = capsule.items.len().saturating_sub(items_included);
+        let question_ids: Vec<String> =
+            pending.iter().map(|question| question.id.clone()).collect();
         self.reserved_calls += 1;
         self.reserved_bytes += context_bytes as u64;
         self.counters.escalations_begun += 1;
+        self.counters.escalated_questions += pending.len() as u64;
         self.cases.push(TrackedCase {
             case_id: case.case_id.clone(),
             fingerprint: fingerprint.clone(),
             state: CaseState::Pending,
-            batch: case.batch.clone(),
+            batch: escalated_batch,
             candidates: Vec::new(),
             context_bytes,
         });
@@ -709,6 +951,7 @@ impl EscalationLedger {
             context_bytes,
             items_included,
             items_omitted,
+            question_ids,
             prompt_text,
         }))
     }
@@ -716,7 +959,12 @@ impl EscalationLedger {
     /// Envia el prompt preparado en exactamente una llamada
     /// al agente y aplica la respuesta con `evaluate`
     /// (BEG-127): identidad, revision calculada, plazo y
-    /// TTL deciden, con sus contadores agregados. Si el
+    /// TTL deciden, con sus contadores agregados. Solo
+    /// resuelve si el agente contesto TODAS las preguntas
+    /// escaladas —todas obligatorias pendientes por
+    /// construccion del lote acotado—; una respuesta
+    /// parcial se cuenta y no se promueve: el caso queda
+    /// preservado (BEG-139). Si el
     /// caso ya no esta pendiente (cancelado o terminal), la
     /// respuesta es tardia: se cuenta y se descarta SIN
     /// llamar al agente — ninguna llamada nueva se inicia
@@ -752,7 +1000,17 @@ impl EscalationLedger {
             .reserved_bytes
             .saturating_sub(pending.context_bytes as u64);
         self.counters.add_decision(report.counters);
-        if !report.candidates.is_empty() {
+        let answered: HashSet<&str> = report
+            .candidates
+            .iter()
+            .map(|candidate| candidate.question_id.as_str())
+            .collect();
+        let all_answered = !batch.questions.is_empty()
+            && batch
+                .questions
+                .iter()
+                .all(|question| answered.contains(question.id.as_str()));
+        if all_answered {
             self.counters.resolved += 1;
             self.cases[index].state = CaseState::Resolved;
             self.cases[index].candidates = report.candidates.clone();
@@ -823,10 +1081,17 @@ impl EscalationLedger {
     }
 
     /// Entrada consumible completa: aplica la ruta de la via
-    /// local y, solo si el caso es ambiguo, escala una vez
-    /// (`begin` + `complete`) con el agente dado, o conserva
-    /// la incertidumbre si no hay agente. Un caso conocido
-    /// (`LocalResolved`) jamas toca al agente.
+    /// local y, solo si quedan obligatorias pendientes,
+    /// escala una vez solo esas (`begin_pending` +
+    /// `complete`) con el agente dado, o conserva la
+    /// incertidumbre si no hay agente. Un caso con todas
+    /// las obligatorias contestadas en local
+    /// (`LocalResolved`) jamas toca al agente, aunque
+    /// queden complementarias sin respuesta. Si la via
+    /// local aplico alguna respuesta pero dejo obligatorias
+    /// pendientes, el caso cuenta en `partial_local` al
+    /// empezar el escalado no deduplicado — antes de
+    /// BEG-139 ese caso se declaraba resuelto—.
     pub fn maybe_escalate(
         &mut self,
         case: &EscalationCase,
@@ -835,11 +1100,17 @@ impl EscalationLedger {
         agent: Option<&dyn System2Agent>,
         now_ms: u64,
     ) -> Result<EscalationOutcome, &'static str> {
-        if route(local) == Route::LocalResolved {
+        case.validate()?;
+        let pending = pending_mandatory_questions(case, local);
+        if pending.is_empty() {
             self.counters.local_resolved += 1;
             return Ok(EscalationOutcome::LocalResolved);
         }
-        let begun = self.begin(case, capsule, agent.is_some(), now_ms)?;
+        let partial = local.counters.answers_applied > 0;
+        let begun = self.begin_pending(case, &pending, capsule, agent.is_some(), now_ms)?;
+        if partial && !matches!(begun, EscalationOutcome::AlreadyTracked { .. }) {
+            self.counters.partial_local += 1;
+        }
         match begun {
             EscalationOutcome::Pending(pending) => {
                 let agent = agent.expect("pending implica agente presente");
@@ -1121,12 +1392,98 @@ mod tests {
         }
     }
 
+    fn clasificacion(question_id: &str, obligation: QuestionObligation) -> QuestionClassification {
+        QuestionClassification {
+            question_id: question_id.to_string(),
+            obligation,
+        }
+    }
+
     fn caso(revision: u64) -> EscalationCase {
         EscalationCase {
             case_id: "case-1".to_string(),
             session_instance: "sess-a".to_string(),
             batch: batch(revision),
+            classifications: vec![clasificacion("q1", QuestionObligation::Mandatory)],
         }
+    }
+
+    fn caso_clasificado(
+        revision: u64,
+        questions: Vec<DecisionQuestion>,
+        classifications: Vec<QuestionClassification>,
+    ) -> EscalationCase {
+        let mut case = caso(revision);
+        case.batch.questions = questions;
+        case.classifications = classifications;
+        case
+    }
+
+    /// Ejemplo de la auditoria BEG-139: tres obligatorias
+    /// q1/q2/q3 sobre e-1/e-2/x-9 de la capsula de pruebas.
+    fn caso_auditoria() -> EscalationCase {
+        caso_clasificado(
+            7,
+            vec![
+                question("q1", Some("e-1")),
+                question("q2", Some("e-2")),
+                question("q3", Some("x-9")),
+            ],
+            vec![
+                clasificacion("q1", QuestionObligation::Mandatory),
+                clasificacion("q2", QuestionObligation::Mandatory),
+                clasificacion("q3", QuestionObligation::Mandatory),
+            ],
+        )
+    }
+
+    /// Informe local parcial de la auditoria: responde q1
+    /// y se abstiene en q2 y q3 (1 de 3, dos desconocidas).
+    fn parcial_local_auditoria(case: &EscalationCase) -> EvaluationReport {
+        let provider = SimulatedProvider::new("simulated", 1)
+            .script(
+                "q1",
+                ScriptedAnswer::Answered {
+                    value: AnswerValue::Bool { p_true: pm(700) },
+                    calibration: Calibration::Unknown,
+                    cost_units: 1,
+                },
+            )
+            .script(
+                "q2",
+                ScriptedAnswer::Abstained {
+                    reason: AbstainReason::OutOfScope,
+                    cost_units: 0,
+                },
+            )
+            .script(
+                "q3",
+                ScriptedAnswer::Abstained {
+                    reason: AbstainReason::OutOfScope,
+                    cost_units: 0,
+                },
+            );
+        let report = evaluate(&provider, &case.batch, 1_000).expect("evaluacion local parcial");
+        assert_eq!(report.counters.answers_applied, 1);
+        assert_eq!(report.counters.abstained, 2);
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].question_id, "q1");
+        report
+    }
+
+    fn doble_responde(question_ids: &[&str], cost_units: u64) -> ScriptedSystem2Agent {
+        let mut agent = ScriptedSystem2Agent::new();
+        for question_id in question_ids {
+            agent = agent.script(
+                question_id,
+                ScriptedAnswer::Answered {
+                    value: AnswerValue::Bool { p_true: pm(800) },
+                    calibration: Calibration::Unknown,
+                    cost_units,
+                },
+            );
+        }
+        agent
     }
 
     fn ambiguous_local(case: &EscalationCase) -> EvaluationReport {
@@ -1165,7 +1522,7 @@ mod tests {
         let case = caso(7);
         let local = evaluate(&LocalDeterministicProvider::new(), &case.batch, 1_000).unwrap();
         assert_eq!(local.counters.answers_applied, 1);
-        assert_eq!(route(&local), Route::LocalResolved);
+        assert_eq!(route(&case, &local), Route::LocalResolved);
         let double = answering_double();
         let mut ledger = nuevo_ledger();
         let out = ledger
@@ -1218,7 +1575,7 @@ mod tests {
         // vez; repetir el mismo caso no llama de nuevo.
         let case = caso(7);
         let local = ambiguous_local(&case);
-        assert_eq!(route(&local), Route::Escalate);
+        assert_eq!(route(&case, &local), Route::Escalate);
         let double = answering_double();
         let mut ledger = nuevo_ledger();
         let out = ledger
@@ -1662,5 +2019,347 @@ mod tests {
             ledger.state_of("case-9"),
             Some(CaseState::Preserved(PreserveReason::AgentAbsent))
         );
+    }
+
+    #[test]
+    fn parcial_local_una_de_tres_no_resuelve_y_escala_acotado() {
+        // AC3 (auditoria BEG-139): 1 respuesta de 3 con dos
+        // obligatorias desconocidas NO es LocalResolved
+        // (antes `answers_applied > 0` lo cerraba) y el
+        // escalado lleva solo lo pendiente: q2 y q3, sin el
+        // contexto ya contestado de q1.
+        let case = caso_auditoria();
+        let local = parcial_local_auditoria(&case);
+        assert_eq!(route(&case, &local), Route::Escalate);
+        let pending = pending_mandatory_questions(&case, &local);
+        let pending_ids: Vec<&str> = pending.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(pending_ids, vec!["q2", "q3"]);
+
+        let double = doble_responde(&["q2", "q3"], 2);
+        let mut ledger = nuevo_ledger();
+        let out = ledger
+            .maybe_escalate(&case, &capsule(7), &local, Some(&double), 1_000)
+            .unwrap();
+        assert!(out.is_answered(), "{}", out.to_json());
+        let ids: Vec<&str> = out
+            .candidates()
+            .iter()
+            .map(|candidate| candidate.question_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["q2", "q3"]);
+        assert_eq!(double.calls(), 1);
+        let prompts = double.prompts();
+        assert_eq!(prompts.len(), 1);
+        let prompt = &prompts[0];
+        assert!(prompt.contains("id=q2"), "{prompt}");
+        assert!(prompt.contains("id=q3"), "{prompt}");
+        assert!(!prompt.contains("id=q1"), "{prompt}");
+        assert!(prompt.contains("MARCA-DOS"), "{prompt}");
+        assert!(!prompt.contains("MARCA-UNO"), "{prompt}");
+        let counters = ledger.counters();
+        assert_eq!(counters.local_resolved, 0);
+        assert_eq!(counters.partial_local, 1);
+        assert_eq!(counters.escalated_questions, 2);
+        assert_eq!(counters.escalations_begun, 1);
+        assert_eq!(counters.calls_made, 1);
+        assert_eq!(counters.resolved, 1);
+        assert_eq!(counters.decision.cost_units, 4);
+        let expected_bytes = capsule(7).item("e-2").unwrap().summary_json().len()
+            + capsule(7).item("x-9").unwrap().summary_json().len();
+        assert_eq!(counters.context_bytes, expected_bytes as u64);
+        assert_eq!(ledger.state_of("case-1"), Some(CaseState::Resolved));
+        let counters_json = counters.to_json();
+        assert!(
+            counters_json.contains("\"partial_local\":1"),
+            "{counters_json}"
+        );
+        assert!(
+            counters_json.contains("\"escalated_questions\":2"),
+            "{counters_json}"
+        );
+        // Repetir el mismo caso con el mismo informe parcial
+        // deduplica sin volver a contar la parcial ni llamar.
+        let again = ledger
+            .maybe_escalate(&case, &capsule(7), &local, Some(&double), 1_000)
+            .unwrap();
+        assert_eq!(
+            again,
+            EscalationOutcome::AlreadyTracked {
+                state: CaseState::Resolved
+            }
+        );
+        assert_eq!(ledger.counters().partial_local, 1);
+        assert_eq!(ledger.counters().deduplicated, 1);
+        assert_eq!(double.calls(), 1);
+    }
+
+    #[test]
+    fn complementaria_pendiente_no_bloquea_resolucion_local() {
+        // AC1: obligatoria contestada y complementaria
+        // abstenida en local resuelve sin escalar nada.
+        let case = caso_clasificado(
+            7,
+            vec![question("q1", Some("e-1")), question("q2", Some("e-2"))],
+            vec![
+                clasificacion("q1", QuestionObligation::Mandatory),
+                clasificacion("q2", QuestionObligation::Complementary),
+            ],
+        );
+        let provider = SimulatedProvider::new("simulated", 1)
+            .script(
+                "q1",
+                ScriptedAnswer::Answered {
+                    value: AnswerValue::Bool { p_true: pm(700) },
+                    calibration: Calibration::Unknown,
+                    cost_units: 1,
+                },
+            )
+            .script(
+                "q2",
+                ScriptedAnswer::Abstained {
+                    reason: AbstainReason::OutOfScope,
+                    cost_units: 0,
+                },
+            );
+        let local = evaluate(&provider, &case.batch, 1_000).expect("evaluacion local");
+        assert_eq!(local.counters.answers_applied, 1);
+        assert_eq!(local.counters.abstained, 1);
+        assert_eq!(route(&case, &local), Route::LocalResolved);
+        assert!(pending_mandatory_questions(&case, &local).is_empty());
+        let double = doble_responde(&["q1", "q2"], 5);
+        let mut ledger = nuevo_ledger();
+        let out = ledger
+            .maybe_escalate(&case, &capsule(7), &local, Some(&double), 1_000)
+            .unwrap();
+        assert_eq!(out, EscalationOutcome::LocalResolved);
+        assert_eq!(double.calls(), 0);
+        let counters = ledger.counters();
+        assert_eq!(counters.local_resolved, 1);
+        assert_eq!(counters.partial_local, 0);
+        assert_eq!(counters.escalated_questions, 0);
+        assert_eq!(counters.calls_made, 0);
+        assert_eq!(ledger.tracked_len(), 0);
+    }
+
+    #[test]
+    fn escala_solo_obligatorias_pendientes_no_complementarias() {
+        // AC2: con q1 obligatoria ya contestada, q2
+        // complementaria pendiente y q3 obligatoria
+        // pendiente, el escalado lleva solo q3 — ni la
+        // contestada ni la complementaria vuelven a
+        // preguntarse, aunque el guion del doble las sepa.
+        let case = caso_clasificado(
+            7,
+            vec![
+                question("q1", Some("e-1")),
+                question("q2", Some("e-2")),
+                question("q3", Some("x-9")),
+            ],
+            vec![
+                clasificacion("q1", QuestionObligation::Mandatory),
+                clasificacion("q2", QuestionObligation::Complementary),
+                clasificacion("q3", QuestionObligation::Mandatory),
+            ],
+        );
+        let provider = SimulatedProvider::new("simulated", 1)
+            .script(
+                "q1",
+                ScriptedAnswer::Answered {
+                    value: AnswerValue::Bool { p_true: pm(700) },
+                    calibration: Calibration::Unknown,
+                    cost_units: 1,
+                },
+            )
+            .script(
+                "q2",
+                ScriptedAnswer::Abstained {
+                    reason: AbstainReason::OutOfScope,
+                    cost_units: 0,
+                },
+            )
+            .script(
+                "q3",
+                ScriptedAnswer::Abstained {
+                    reason: AbstainReason::OutOfScope,
+                    cost_units: 0,
+                },
+            );
+        let local = evaluate(&provider, &case.batch, 1_000).expect("evaluacion local");
+        assert_eq!(route(&case, &local), Route::Escalate);
+        let double = doble_responde(&["q1", "q2", "q3"], 4);
+        let mut ledger = nuevo_ledger();
+        let out = ledger
+            .maybe_escalate(&case, &capsule(7), &local, Some(&double), 1_000)
+            .unwrap();
+        assert!(out.is_answered(), "{}", out.to_json());
+        let ids: Vec<&str> = out
+            .candidates()
+            .iter()
+            .map(|candidate| candidate.question_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["q3"]);
+        let prompt = &double.prompts()[0];
+        assert!(prompt.contains("id=q3"), "{prompt}");
+        assert!(!prompt.contains("id=q1"), "{prompt}");
+        assert!(!prompt.contains("id=q2"), "{prompt}");
+        assert!(!prompt.contains("MARCA-UNO"), "{prompt}");
+        assert!(!prompt.contains("MARCA-DOS"), "{prompt}");
+        let counters = ledger.counters();
+        assert_eq!(counters.partial_local, 1);
+        assert_eq!(counters.escalated_questions, 1);
+        assert_eq!(counters.decision.cost_units, 4);
+        let expected_bytes = capsule(7).item("x-9").unwrap().summary_json().len();
+        assert_eq!(counters.context_bytes, expected_bytes as u64);
+    }
+
+    #[test]
+    fn respuesta_parcial_system2_no_resuelve() {
+        // La misma cobertura en `complete`: System 2
+        // contesta 1 de las 2 obligatorias escaladas y se
+        // abstiene en la otra; el caso no es Resolved y el
+        // candidato parcial no se promueve.
+        let case = caso_clasificado(
+            7,
+            vec![question("q1", Some("e-1")), question("q2", Some("e-2"))],
+            vec![
+                clasificacion("q1", QuestionObligation::Mandatory),
+                clasificacion("q2", QuestionObligation::Mandatory),
+            ],
+        );
+        let provider = SimulatedProvider::new("simulated", 1)
+            .script(
+                "q1",
+                ScriptedAnswer::Abstained {
+                    reason: AbstainReason::OutOfScope,
+                    cost_units: 0,
+                },
+            )
+            .script(
+                "q2",
+                ScriptedAnswer::Abstained {
+                    reason: AbstainReason::OutOfScope,
+                    cost_units: 0,
+                },
+            );
+        let local = evaluate(&provider, &case.batch, 1_000).expect("evaluacion local");
+        assert_eq!(local.counters.answers_applied, 0);
+        assert_eq!(local.counters.abstained, 2);
+        let double = doble_responde(&["q1"], 3).script(
+            "q2",
+            ScriptedAnswer::Abstained {
+                reason: AbstainReason::OutOfScope,
+                cost_units: 1,
+            },
+        );
+        let mut ledger = nuevo_ledger();
+        let out = ledger
+            .maybe_escalate(&case, &capsule(7), &local, Some(&double), 1_000)
+            .unwrap();
+        assert_eq!(
+            out,
+            EscalationOutcome::Preserved {
+                reason: PreserveReason::System2Abstained
+            }
+        );
+        assert!(!out.is_answered());
+        assert!(out.candidates().is_empty());
+        assert!(ledger.candidates_of("case-1").is_empty());
+        assert_eq!(
+            ledger.state_of("case-1"),
+            Some(CaseState::Preserved(PreserveReason::System2Abstained))
+        );
+        let counters = ledger.counters();
+        assert_eq!(counters.resolved, 0);
+        assert_eq!(counters.partial_local, 0);
+        assert_eq!(counters.escalated_questions, 2);
+        assert_eq!(counters.preserved_system2_abstained, 1);
+        assert_eq!(counters.decision.answers_applied, 1);
+        assert_eq!(counters.decision.abstained, 1);
+        assert_eq!(counters.calls_made, 1);
+    }
+
+    #[test]
+    fn begin_directo_escala_solo_obligatorias() {
+        // AC2 en la entrada directa: sin informe local,
+        // `begin` escala las obligatorias y declara el
+        // alcance en `question_ids` y en su JSON.
+        let case = caso_clasificado(
+            7,
+            vec![question("q1", Some("e-1")), question("q2", Some("e-2"))],
+            vec![
+                clasificacion("q1", QuestionObligation::Mandatory),
+                clasificacion("q2", QuestionObligation::Complementary),
+            ],
+        );
+        let mut ledger = nuevo_ledger();
+        let begun = ledger.begin(&case, &capsule(7), true, 1_000).unwrap();
+        let EscalationOutcome::Pending(pending) = &begun else {
+            panic!("pending esperado: {begun:?}");
+        };
+        assert_eq!(pending.question_ids, vec!["q1".to_string()]);
+        assert_eq!(pending.items_included, 1);
+        assert!(
+            pending.prompt_text.contains("id=q1"),
+            "{}",
+            pending.prompt_text
+        );
+        assert!(
+            !pending.prompt_text.contains("id=q2"),
+            "{}",
+            pending.prompt_text
+        );
+        assert!(
+            !pending.prompt_text.contains("MARCA-DOS"),
+            "{}",
+            pending.prompt_text
+        );
+        let json = begun.to_json();
+        assert!(json.contains("\"questions\":[\"q1\"]"), "{json}");
+        assert_eq!(ledger.counters().escalated_questions, 1);
+        assert_eq!(ledger.counters().partial_local, 0);
+    }
+
+    #[test]
+    fn clasificacion_invalida_declarada() {
+        // AC1: sin cobertura exacta o sin obligatorias el
+        // caso ni siquiera se valida, y `begin` lo declara
+        // con error en vez de escalar o resolver a ciegas.
+        let mut sin_clasificar = caso(7);
+        sin_clasificar.classifications.clear();
+        assert_eq!(sin_clasificar.validate(), Err("clasificacion_invalida"));
+
+        let mut todas_complementarias = caso(7);
+        todas_complementarias.classifications =
+            vec![clasificacion("q1", QuestionObligation::Complementary)];
+        assert_eq!(
+            todas_complementarias.validate(),
+            Err("clasificacion_invalida")
+        );
+
+        let mut duplicada = caso(7);
+        duplicada.classifications = vec![
+            clasificacion("q1", QuestionObligation::Mandatory),
+            clasificacion("q1", QuestionObligation::Mandatory),
+        ];
+        assert_eq!(duplicada.validate(), Err("clasificacion_invalida"));
+
+        let mut ajena = caso(7);
+        ajena.classifications = vec![
+            clasificacion("q1", QuestionObligation::Mandatory),
+            clasificacion("qx", QuestionObligation::Mandatory),
+        ];
+        assert_eq!(ajena.validate(), Err("clasificacion_invalida"));
+
+        let mut falta_una = caso_auditoria();
+        falta_una.classifications.retain(|c| c.question_id != "q3");
+        assert_eq!(falta_una.validate(), Err("clasificacion_invalida"));
+
+        let mut ledger = nuevo_ledger();
+        assert_eq!(
+            ledger.begin(&sin_clasificar, &capsule(7), true, 1_000),
+            Err("clasificacion_invalida")
+        );
+        assert_eq!(ledger.tracked_len(), 0);
+        assert_eq!(ledger.counters().escalated_questions, 0);
     }
 }
