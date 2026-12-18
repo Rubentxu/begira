@@ -77,6 +77,20 @@
 //! frames de otro paso no mueven ni consumen el cursor de este,
 //! lleguen en el orden que lleguen.
 //!
+//! **BEG-076 (reanudación sin perder mensajes).** El cursor de
+//! consola persistido solo cubre ordinales **emitidos y contiguos**:
+//! recibir un frame ya no lo acredita —el extracto confirma el
+//! avance tras escribir su salida (BEG-051 paginaba bien, pero
+//! guardaba el cursor de lo leído aunque la página siguiente se
+//! cortara o el límite descartara la cola)—. Un hueco en la
+//! secuencia detiene el avance en el último contiguo; lo emitido
+//! más allá de ese punto queda como repetición incierta declarada
+//! (`pending` persistido antes de emitir y campos
+//! `uncertain_replay_*` al reanudar), nunca mezclada en silencio.
+//! La lectura de líneas acota los bytes **antes** de reservar la
+//! línea: lo que supera `MAX_LINE_BYTES` se descarta sin crecer la
+//! memoria y se declara malformed.
+//!
 //! Este módulo es el núcleo puro (parseo mínimo acotado a los campos
 //! necesarios, solo std) más el estado persistido y los lanzadores
 //! de los verbos de lectura. No relanza jobs del usuario ni escribe
@@ -562,6 +576,15 @@ pub enum Feed {
     Malformed,
 }
 
+/// Foto reversible de los cursores de consola persistidos
+/// (BEG-076): el extracto la restaura cuando la lectura se corta
+/// o la emisión no se confirma, para no acreditar lo no entregado.
+#[derive(Clone, Debug)]
+pub struct ConsoleCursorSnapshot {
+    cursors: BTreeMap<String, u64>,
+    legacy: Option<u64>,
+}
+
 /// Seguimiento de **un** run: filtra por `runId`, conserva los dos
 /// cursores independientes (eventos por `sequence`, consola por
 /// `ordinal`) y solo conoce el resultado del run por su
@@ -579,6 +602,20 @@ pub struct Tracker {
     /// frames sin `operation`. Solo crece con las operaciones del
     /// run seguido (una entrada por paso leído).
     console_cursors: BTreeMap<String, u64>,
+    /// Marca de agua de **lectura** por operación de este proceso
+    /// (BEG-076): último ordinal aceptado como nuevo, haya hueco o
+    /// no. Sirve para deduplicar dentro de la invocación y para
+    /// pedir la página siguiente con `--after-ordinal`, pero **no**
+    /// se persiste: persistirla acreditaba lo solo leído (corte o
+    /// límite de por medio) como si se hubiera emitido.
+    console_read_cursors: BTreeMap<String, u64>,
+    /// Emisión en curso sin confirmar (BEG-076): rango de ordinales
+    /// de una operación ya emitidos (o a punto de emitirse) cuyo
+    /// cursor aún no se ha persistido. Se guarda **antes** de
+    /// emitir; si el proceso muere o la escritura falla, la
+    /// siguiente invocación declara esos ordinales como
+    /// repeticiones inciertas en vez de repetirlos en silencio.
+    pending_console: Option<(String, u64, u64)>,
     /// Cursor de consola de un estado persistido por la versión
     /// anterior (una sola clave global): se aplica como cursor
     /// inicial de cualquier operación hasta el primer frame
@@ -603,6 +640,8 @@ impl Tracker {
             events_cursor: 0,
             last_event_id: None,
             console_cursors: BTreeMap::new(),
+            console_read_cursors: BTreeMap::new(),
+            pending_console: None,
             legacy_console_cursor: None,
             terminal: None,
             interrupted: false,
@@ -654,6 +693,52 @@ impl Tracker {
             .get(operation)
             .copied()
             .or(self.legacy_console_cursor)
+    }
+
+    /// Marca de agua de lectura de este proceso (BEG-076): el
+    /// último ordinal aceptado como nuevo, con hueco si lo hubo.
+    /// Es el `--after-ordinal` de la página siguiente dentro de la
+    /// misma invocación; nunca la fuente del cursor persistido.
+    pub fn console_read_cursor_for(&self, operation: &str) -> Option<u64> {
+        self.console_read_cursors
+            .get(operation)
+            .copied()
+            .or_else(|| self.console_cursor_for(operation))
+    }
+
+    /// Fija el cursor persistido de una operación (BEG-076): lo
+    /// llama el extracto **tras** escribir su salida, con el último
+    /// ordinal emitido de forma contigua. Sustituye al heredado.
+    pub fn set_console_cursor_for(&mut self, operation: &str, ordinal: u64) {
+        self.console_cursors.insert(operation.to_string(), ordinal);
+        self.legacy_console_cursor = None;
+    }
+
+    /// Foto de los cursores de consola persistidos (BEG-076) para
+    /// revertirlos si la lectura se corta o lo emitido no se
+    /// confirma: lo no entregado no queda acreditado por lo leído.
+    pub fn console_snapshot(&self) -> ConsoleCursorSnapshot {
+        ConsoleCursorSnapshot {
+            cursors: self.console_cursors.clone(),
+            legacy: self.legacy_console_cursor,
+        }
+    }
+
+    pub fn restore_console_snapshot(&mut self, snapshot: &ConsoleCursorSnapshot) {
+        self.console_cursors = snapshot.cursors.clone();
+        self.legacy_console_cursor = snapshot.legacy;
+    }
+
+    /// Rango de emisión sin confirmar (operación, desde, hasta),
+    /// persistido antes de emitir (BEG-076).
+    pub fn pending_console(&self) -> Option<(&str, u64, u64)> {
+        self.pending_console
+            .as_ref()
+            .map(|(op, from, to)| (op.as_str(), *from, *to))
+    }
+
+    pub fn set_pending_console(&mut self, pending: Option<(String, u64, u64)>) {
+        self.pending_console = pending;
     }
 
     pub fn terminal(&self) -> Option<&Terminal> {
@@ -777,15 +862,29 @@ impl Tracker {
             .clone()
             .or_else(|| expected.map(str::to_string))
             .unwrap_or_default();
-        if let Some(cursor) = self.console_cursor_for(&key) {
-            if frame.ordinal <= cursor {
+        // Deduplicar contra lo ya leído en este proceso y contra
+        // lo persistido: un reenvío no se emite dos veces dentro
+        // de la misma invocación (BEG-051, BEG-076).
+        if let Some(read) = self.console_read_cursor_for(&key) {
+            if frame.ordinal <= read {
                 return ConsoleFeed::Duplicate;
             }
         }
-        self.console_cursors.insert(key, frame.ordinal);
-        // El cursor heredado ya quedó sustituido por el propio de
-        // esta operación: no debe aplicarse a las demás.
-        self.legacy_console_cursor = None;
+        // El cursor persistido solo avanza de forma contigua
+        // (BEG-076): el primer frame de la secuencia fija la base
+        // (origen del flujo o sucesor del cursor cargado); un
+        // ordinal más allá del esperado es un hueco — el frame se
+        // entrega como nuevo, pero el cursor se detiene en el
+        // último contiguo y lo posterior no queda acreditado.
+        let expected_next = self.console_read_cursor_for(&key).map(|c| c + 1);
+        let contiguous = expected_next.map_or(true, |next| frame.ordinal == next);
+        if contiguous {
+            self.console_cursors.insert(key.clone(), frame.ordinal);
+            // El cursor heredado ya quedó sustituido por el propio
+            // de esta operación: no debe aplicarse a las demás.
+            self.legacy_console_cursor = None;
+        }
+        self.console_read_cursors.insert(key, frame.ordinal);
         ConsoleFeed::New(frame)
     }
 
@@ -919,11 +1018,22 @@ pub fn depurar_texto(text: &str) -> String {
 /// Extracto depurado y acotado de unos frames ya nuevos: líneas
 /// desde el texto depurado de cada frame, cortado a `max_lines`
 /// líneas y `max_bytes` bytes en total. `truncated` declara el corte.
+///
+/// BEG-076: `first_emitted`/`last_emitted` acotan los ordinales
+/// cuyos frames entraron **enteros** en las líneas;
+/// `contiguous_until` es el último ordinal de la cadena contigua
+/// desde el cursor anterior (el único que el cursor persistido
+/// puede acreditar tras emitir). Un frame que no cabe entero no
+/// aporta ninguna línea y detiene la inclusión: su ordinal —y los
+/// siguientes— quedan para la continuación, no consumidos.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Excerpt {
     pub lines: Vec<String>,
     pub truncated: bool,
     pub frames_seen: u64,
+    pub first_emitted: Option<u64>,
+    pub last_emitted: Option<u64>,
+    pub contiguous_until: Option<u64>,
 }
 
 #[allow(dead_code)]
@@ -940,6 +1050,14 @@ pub fn depurar_extracto(frames: &[ConsoleFrame], max_lines: usize, max_bytes: us
 /// frame, sin retener los frames entrantes. Lo que no cabe se
 /// cuenta como `truncated` y se descarta; `frames_seen` sigue
 /// contando todo frame nuevo empujado.
+///
+/// BEG-076: el frame es la unidad de emisión —si no cabe entero,
+/// ninguna de sus líneas entra y la inclusión se detiene ahí—, así
+/// que el cursor solo puede acreditar ordinales emitidos enteros y
+/// contiguos (`contiguous_until`), nunca la cola descartada por el
+/// límite. Con 1.101 líneas y límite 50 el primer extracto emite
+/// las 50 primeras y el cursor queda en la 50ª: la siguiente
+/// petición continúa donde esta cortó.
 pub struct ExcerptBuilder {
     max_lines: usize,
     max_bytes: usize,
@@ -947,10 +1065,27 @@ pub struct ExcerptBuilder {
     bytes: usize,
     truncated: bool,
     frames_seen: u64,
+    stopped: bool,
+    first_emitted: Option<u64>,
+    last_emitted: Option<u64>,
+    contiguous_until: Option<u64>,
+    next_expected: Option<u64>,
+    chain_open: bool,
 }
 
 impl ExcerptBuilder {
     pub fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self::with_expected_first(max_lines, max_bytes, None)
+    }
+
+    /// `expected_first`: primer ordinal que mantiene la cadena
+    /// contigua (cursor persistido anterior + 1); `None` si aún no
+    /// hay cursor — el primer frame emitido fija la base.
+    pub fn with_expected_first(
+        max_lines: usize,
+        max_bytes: usize,
+        expected_first: Option<u64>,
+    ) -> Self {
         ExcerptBuilder {
             max_lines,
             max_bytes,
@@ -958,11 +1093,20 @@ impl ExcerptBuilder {
             bytes: 0,
             truncated: false,
             frames_seen: 0,
+            stopped: false,
+            first_emitted: None,
+            last_emitted: None,
+            contiguous_until: None,
+            next_expected: expected_first,
+            chain_open: true,
         }
     }
 
     pub fn push_frame(&mut self, frame: &ConsoleFrame) {
         self.frames_seen += 1;
+        if self.stopped {
+            return;
+        }
         let text = depurar_texto(&frame.text);
         let mut parts: Vec<&str> = text.split('\n').collect();
         // Un texto que acaba en `\n` deja un segmento vacío espurio
@@ -970,15 +1114,39 @@ impl ExcerptBuilder {
         if text.ends_with('\n') {
             parts.pop();
         }
-        for raw_line in parts {
-            let line = raw_line.trim_end_matches('\r').to_string();
-            if self.lines.len() >= self.max_lines || self.bytes + line.len() > self.max_bytes {
-                self.truncated = true;
-                continue;
-            }
-            self.bytes += line.len();
-            self.lines.push(line);
+        let frame_lines: Vec<String> = parts
+            .iter()
+            .map(|raw| raw.trim_end_matches('\r').to_string())
+            .collect();
+        let frame_bytes: usize = frame_lines.iter().map(|l| l.len()).sum();
+        if self.lines.len() + frame_lines.len() > self.max_lines
+            || self.bytes + frame_bytes > self.max_bytes
+        {
+            // No cabe entero: no aporta líneas y nada posterior se
+            // incluye — el cursor no lo acreditará y la
+            // continuación lo releerá completo.
+            self.truncated = true;
+            self.stopped = true;
+            return;
         }
+        if self.first_emitted.is_none() {
+            self.first_emitted = Some(frame.ordinal);
+        }
+        self.last_emitted = Some(frame.ordinal);
+        if self.chain_open
+            && self
+                .next_expected
+                .map_or(true, |next| frame.ordinal == next)
+        {
+            self.contiguous_until = Some(frame.ordinal);
+            self.next_expected = Some(frame.ordinal + 1);
+        } else {
+            // Hueco respecto al cursor anterior o a lo ya emitido:
+            // las líneas salen, pero la cadena acreditada se detiene.
+            self.chain_open = false;
+        }
+        self.bytes += frame_bytes;
+        self.lines.extend(frame_lines);
     }
 
     pub fn finish(self) -> Excerpt {
@@ -986,6 +1154,9 @@ impl ExcerptBuilder {
             lines: self.lines,
             truncated: self.truncated,
             frames_seen: self.frames_seen,
+            first_emitted: self.first_emitted,
+            last_emitted: self.last_emitted,
+            contiguous_until: self.contiguous_until,
         }
     }
 }
@@ -1071,8 +1242,12 @@ pub fn save_state(path: &Path, tracker: &Tracker) -> Result<()> {
         Some(id) => json_string(id),
         None => "null".to_string(),
     };
+    let (pending_op, pending_from, pending_to) = match &tracker.pending_console {
+        Some((op, from, to)) => (json_string(op), from.to_string(), to.to_string()),
+        None => ("null".to_string(), "null".to_string(), "null".to_string()),
+    };
     let content = format!(
-        "{{\"version\":1,\"run_id\":{},\"events_cursor\":{},\"console_cursor\":{console_cursor},\"last_event_id\":{last_event_id},\"outcome_raw\":{outcome_raw},\"fs_stage\":{fs_stage},\"fs_step\":{fs_step},\"fs_name\":{fs_name},\"fs_type\":{fs_type},\"fs_kind\":{fs_kind},\"fs_message\":{fs_message},\"fs_op\":{fs_op}{cc_fields}}}\n",
+        "{{\"version\":1,\"run_id\":{},\"events_cursor\":{},\"console_cursor\":{console_cursor},\"last_event_id\":{last_event_id},\"outcome_raw\":{outcome_raw},\"fs_stage\":{fs_stage},\"fs_step\":{fs_step},\"fs_name\":{fs_name},\"fs_type\":{fs_type},\"fs_kind\":{fs_kind},\"fs_message\":{fs_message},\"fs_op\":{fs_op},\"pending_op\":{pending_op},\"pending_from\":{pending_from},\"pending_to\":{pending_to}{cc_fields}}}\n",
         json_string(&tracker.run_id),
         tracker.events_cursor,
     );
@@ -1127,6 +1302,15 @@ pub fn load_state(path: &Path, run_id: &str) -> Result<Tracker> {
             _ => None,
         };
     }
+    // Emisión sin confirmar de una invocación anterior
+    // (BEG-076): sin estos campos (estado antiguo) no hay pending.
+    if let (Some(op), Some(from), Some(to)) = (
+        field_str(&fields, "pending_op"),
+        field_u64(&fields, "pending_from"),
+        field_u64(&fields, "pending_to"),
+    ) {
+        tracker.pending_console = Some((op.to_string(), from, to));
+    }
     tracker.last_event_id = field_str(&fields, "last_event_id").map(str::to_string);
     if let Some(raw) = field_str(&fields, "outcome_raw") {
         tracker.terminal = Some(Terminal {
@@ -1167,13 +1351,89 @@ pub fn load_state(path: &Path, run_id: &str) -> Result<Tracker> {
 // con ese código (ver `Tracker::finish_reader`).
 // ---------------------------------------------------------------------------
 
+/// Una línea leída con cota (BEG-076): `oversize` si superaba
+/// `MAX_LINE_BYTES` bytes de contenido — en ese caso el texto va
+/// vacío y lo demás de la línea se descartó sin reservarla.
+#[allow(dead_code)]
+struct CappedLine {
+    text: String,
+    oversize: bool,
+}
+
+/// Lee una línea JSONL aplicando la cota **antes** de reservarla:
+/// los fragmentos se consumen del búfer por trozos y solo se
+/// acumulan hasta `cap` bytes; el resto de una línea excesiva se
+/// descarta sin crecer la memoria ni retener la línea entera.
+/// Devuelve `None` en EOF sin contenido. El terminador (`\n` y un
+/// `\r` previo) no entra en el texto, como `BufRead::lines`.
+fn read_line_capped(
+    reader: &mut impl std::io::BufRead,
+    cap: usize,
+) -> std::io::Result<Option<CappedLine>> {
+    let mut stored: Vec<u8> = Vec::new();
+    let mut oversize = false;
+    let mut saw_any = false;
+    loop {
+        let (consumed, had_newline, eof) = {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                if !saw_any {
+                    return Ok(None);
+                }
+                (0, false, true)
+            } else {
+                saw_any = true;
+                let seg_end = avail
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .unwrap_or(avail.len());
+                let nl = seg_end < avail.len();
+                if !oversize {
+                    if stored.len() + seg_end > cap {
+                        oversize = true;
+                        stored.clear();
+                        stored.shrink_to_fit();
+                    } else {
+                        stored.extend_from_slice(&avail[..seg_end]);
+                    }
+                }
+                (seg_end + usize::from(nl), nl, false)
+            }
+        };
+        if eof {
+            break;
+        }
+        reader.consume(consumed);
+        if had_newline {
+            break;
+        }
+    }
+    if oversize {
+        return Ok(Some(CappedLine {
+            text: String::new(),
+            oversize: true,
+        }));
+    }
+    if stored.last() == Some(&b'\r') {
+        stored.pop();
+    }
+    let text = String::from_utf8(stored)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(CappedLine {
+        text,
+        oversize: false,
+    }))
+}
+
 /// Lee todas las líneas de un fichero JSONL (fuente `--events-file`).
+/// Cada línea se acota al leerla (BEG-076); una excesiva entra
+/// vacía y el tracker la declara malformed, como una no legible.
 pub fn read_lines_file(path: &Path) -> Result<Vec<String>> {
-    use std::io::BufRead;
     let file = fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
     let mut lines = Vec::new();
-    for line in std::io::BufReader::new(file).lines() {
-        lines.push(line?);
+    while let Some(line) = read_line_capped(&mut reader, MAX_LINE_BYTES)? {
+        lines.push(line.text);
     }
     Ok(lines)
 }
@@ -1192,12 +1452,9 @@ pub fn run_reader(bin: &str, args: &[&str]) -> Result<(Vec<String>, Option<i32>)
         .map_err(|e| PipelinekError::Spawn(format!("{bin}: {e}")))?;
     let mut lines = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stdout).lines() {
-            match line {
-                Ok(l) => lines.push(l),
-                Err(e) => return Err(PipelinekError::Io(e)),
-            }
+        let mut reader = std::io::BufReader::new(stdout);
+        while let Some(line) = read_line_capped(&mut reader, MAX_LINE_BYTES)? {
+            lines.push(line.text);
         }
     }
     let status = child.wait()?;
@@ -1214,7 +1471,6 @@ pub fn stream_reader(
     args: &[&str],
     mut on_line: impl FnMut(&str),
 ) -> Result<Option<i32>> {
-    use std::io::BufRead;
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -1224,16 +1480,10 @@ pub fn stream_reader(
         .map_err(|e| PipelinekError::Spawn(format!("{bin}: {e}")))?;
     if let Some(stdout) = child.stdout.take() {
         let mut reader = std::io::BufReader::new(stdout);
-        loop {
-            let mut buf = String::new();
-            match reader.read_line(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let line = buf.trim_end_matches(['\n', '\r']);
-                    on_line(line);
-                }
-                Err(e) => return Err(PipelinekError::Io(e)),
-            }
+        // Cota antes de reservar (BEG-076): una línea excesiva
+        // llega vacía y el tracker la declara malformed.
+        while let Some(line) = read_line_capped(&mut reader, MAX_LINE_BYTES)? {
+            on_line(&line.text);
         }
     }
     let status = child.wait()?;
@@ -1603,6 +1853,132 @@ mod tests {
             None,
             "el cursor heredado no se aplica a otros pasos tras aceptar"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cursor_con_hueco_no_avanza_sobre_el_hueco() {
+        // BEG-076 AC#1: ordinales 0, 1, 3 — el 2 falta. El frame 3
+        // se entrega como nuevo, pero el cursor persistido se
+        // detiene en el último contiguo (1), nunca salta el hueco.
+        let mut t = Tracker::new(RUN_FAIL);
+        for n in [0u64, 1, 3] {
+            assert!(matches!(
+                t.feed_console_line(&frame_line("op-a", n, "a")),
+                ConsoleFeed::New(_)
+            ));
+        }
+        assert_eq!(t.console_cursor_for("op-a"), Some(1));
+        // La marca de lectura sí recuerda el 3 en este proceso:
+        // la paginación no lo pide de nuevo en esta invocación.
+        assert_eq!(t.console_read_cursor_for("op-a"), Some(3));
+    }
+
+    #[test]
+    fn constructor_frame_que_no_cabe_no_aporta_ni_acredita() {
+        // BEG-076 AC#2: el frame es la unidad de emisión. Con
+        // límite de 2 líneas, el frame de 2 líneas entra entero y
+        // el siguiente no aporta ninguna; el acreditado es el
+        // último contiguo emitido (0), no lo leído.
+        let mut builder = ExcerptBuilder::with_expected_first(2, 8192, Some(0));
+        builder.push_frame(&ConsoleFrame {
+            channel: "stdout".into(),
+            operation: None,
+            ordinal: 0,
+            text: "línea uno\nlínea dos\n".into(),
+        });
+        builder.push_frame(&ConsoleFrame {
+            channel: "stdout".into(),
+            operation: None,
+            ordinal: 1,
+            text: "error aquí\n".into(),
+        });
+        let excerpt = builder.finish();
+        assert_eq!(excerpt.lines, ["línea uno", "línea dos"]);
+        assert!(excerpt.truncated);
+        assert_eq!(excerpt.first_emitted, Some(0));
+        assert_eq!(excerpt.last_emitted, Some(0));
+        assert_eq!(
+            excerpt.contiguous_until,
+            Some(0),
+            "solo se acredita el contiguo emitido entero"
+        );
+    }
+
+    #[test]
+    fn constructor_hueco_desde_el_cursor_no_acredita_nada() {
+        // BEG-076 AC#1/3: con cursor persistido en 4, el productor
+        // salta al 7. Las líneas salen, pero nada contiguo se
+        // acredita: la reanudación pedirá desde el 4 y esos
+        // ordinales quedarán como pending/repetición incierta.
+        let mut builder = ExcerptBuilder::with_expected_first(50, 8192, Some(5));
+        for n in [7u64, 8] {
+            builder.push_frame(&ConsoleFrame {
+                channel: "stdout".into(),
+                operation: None,
+                ordinal: n,
+                text: format!("línea-{n}\n"),
+            });
+        }
+        let excerpt = builder.finish();
+        assert_eq!(excerpt.lines.len(), 2);
+        assert_eq!(excerpt.first_emitted, Some(7));
+        assert_eq!(excerpt.last_emitted, Some(8));
+        assert_eq!(excerpt.contiguous_until, None);
+    }
+
+    #[test]
+    fn lectura_acotada_descarta_la_excesiva_sin_reservarla() {
+        // BEG-076 AC#2: la cota se aplica antes de reservar la
+        // línea. Una línea de 5_000 bytes con cap 64 se declara
+        // oversize sin acumularla, y la siguiente se lee bien.
+        use std::io::BufRead;
+        let mut data = Vec::new();
+        data.extend_from_slice(b"ok\n");
+        data.extend(std::iter::repeat(b'x').take(5_000));
+        data.extend_from_slice(b"\nbuena");
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(data));
+        let first = read_line_capped(&mut reader, 64).unwrap().unwrap();
+        assert_eq!(first.text, "ok");
+        assert!(!first.oversize);
+        let huge = read_line_capped(&mut reader, 64).unwrap().unwrap();
+        assert!(huge.oversize);
+        assert_eq!(huge.text, "", "lo excesivo no se retiene");
+        let last = read_line_capped(&mut reader, 64).unwrap().unwrap();
+        assert_eq!(last.text, "buena");
+        assert!(read_line_capped(&mut reader, 64).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_persistido_se_reanuda_y_el_antiguo_no_lo_trae() {
+        // BEG-076 AC#3: el rango emitido sin confirmar sobrevive
+        // al reinicio para declararse repetición incierta; un
+        // estado de la versión anterior carga sin pending.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "begira-pipelinek-pending-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let mut t = Tracker::new(RUN_FAIL);
+        t.set_console_cursor_for("op-a", 49);
+        t.set_pending_console(Some(("op-a".to_string(), 0, 49)));
+        save_state(&path, &t).unwrap();
+        let resumed = load_state(&path, RUN_FAIL).unwrap();
+        assert_eq!(resumed.pending_console(), Some(("op-a", 0, 49)));
+        assert_eq!(resumed.console_cursor_for("op-a"), Some(49));
+
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"version\":1,\"run_id\":\"{RUN_FAIL}\",\"events_cursor\":0,\"console_cursor\":-1,\"last_event_id\":null,\"outcome_raw\":null,\"fs_stage\":null,\"fs_step\":-1,\"fs_name\":null,\"fs_type\":null,\"fs_kind\":null,\"fs_message\":null,\"fs_op\":null}}\n"
+            ),
+        )
+        .unwrap();
+        let antiguo = load_state(&path, RUN_FAIL).unwrap();
+        assert_eq!(antiguo.pending_console(), None);
         let _ = std::fs::remove_file(&path);
     }
 }
