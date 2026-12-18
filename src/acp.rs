@@ -84,6 +84,10 @@
 //! - `empty` sin garantía: el agente declaró explícitamente
 //!   ninguna capacidad externa, pero sin garantía verificada el
 //!   alcance sigue `unknown` (`…:no_verified_guarantee`).
+//! - `invalid` (BEG-085): la clave vino presente pero malformada
+//!   (no-lista o entradas no textuales/en blanco); prima sobre
+//!   los demás estados, bloquea la etiqueta estricta y su límite
+//!   es `…:declaration_invalid`.
 //! - `declared`: capacidades explícitas; el límite las identifica
 //!   una a una (`agent_external_capability_not_isolated:<cap>`) y
 //!   la alternativa de lectura de Begira (presentación de
@@ -98,6 +102,31 @@
 //!   contrastada en su forma por Begira; Begira no inspecciona
 //!   el interior del agente ni crea aislamiento de sistema
 //!   operativo (fuera de alcance).
+//!
+//! Capacidad declarada frente a comprobada (BEG-085, seguimiento
+//! de la auditoría 2026-12-18): la declaración externa se
+//! distingue en cuatro estados —`absent` (sin clave), `empty`
+//! (lista vacía válida), `invalid` (clave presente pero no es una
+//! lista de textos no vacíos: otro tipo JSON o entradas no
+//! textuales/en blanco; prima sobre el resto, bloquea la garantía
+//! estricta y jamás se confunde con ausencia ni con vacía válida)
+//! y `declared` (con capacidades)—. Una capacidad solo declarada
+//! no se presenta como comprobada: lleva la etiqueta
+//! `declared_external_capability:<cap>` en `observer_basis` y
+//! `capability_verification:"declared_unverified"` en la
+//! negociación, cada `permission_request` y el resumen final; los
+//! demás estados son `absent_unverified`,
+//! `declared_empty_unverified`, `invalid_unverified` y, solo con
+//! garantía contrastada en su forma, `declared_empty_form_checked`
+//! (declaración revisada en forma, no aislamiento comprobado).
+//! El sobre JSONL separa sin repetir claves (compatibilidad de la
+//! presentación): `class` es la clase de presentación, `kind` el
+//! tipo de evento y `tool_kind` la clase de la herramienta
+//! propuesta —antes la clase de la herramienta repetía `kind` y
+//! el JSON emitido llevaba la clave duplicada—; las claves del
+//! sobre (`seq`/`class`/`kind`) están además reservadas en el
+//! presentador. Los campos preexistentes no cambian de nombre ni
+//! de significado; `capability_verification` es aditivo.
 //!
 //! Códigos de salida de `begira acp`: 0 turno completado; 3 turno
 //! cancelado a petición (`stopReason:"cancelled"`, confirmado) o
@@ -243,10 +272,15 @@ pub struct Negotiation {
     /// Capacidades externas declaradas por el agente (fuente
     /// `_meta` y transportes MCP anunciados), sin duplicados.
     pub declared_external: Vec<String>,
-    /// La declaración `_meta."begira.externalCapabilities"` vino
-    /// presente como lista (aunque vacía): distingue ausencia de
-    /// «ninguna» explícito (BEG-054).
+    /// La clave `_meta."begira.externalCapabilities"` vino
+    /// presente (lista u otro tipo): distingue ausencia de
+    /// declaración explícita (BEG-054).
     pub external_declaration_present: bool,
+    /// La declaración presente es inválida (BEG-085): no es una
+    /// lista, o contiene entradas no textuales o en blanco. Jamás
+    /// se confunde con ausencia ni con lista vacía válida, y
+    /// bloquea la garantía estricta.
+    pub external_declaration_invalid: bool,
     /// Garantía `_meta."begira.strictObserverGuarantee": true`
     /// del agente. Solo cuenta con declaración explícita vacía.
     pub strict_guarantee_declared: bool,
@@ -259,12 +293,18 @@ impl Negotiation {
         self.protocol_got == Some(PROTOCOL_VERSION)
     }
 
-    /// Estado de la declaración de capacidades externas:
-    /// `absent` (sin declaración), `empty` (explícitamente
-    /// ninguna) o `declared` (con capacidades, incluidos los
-    /// transportes MCP anunciados).
+    /// Estado de la declaración de capacidades externas, en
+    /// cuatro clases separadas (BEG-085 AC1): `absent` (sin
+    /// declaración), `empty` (lista vacía válida: explícitamente
+    /// ninguna), `invalid` (declaración presente pero malformada:
+    /// no-lista o entradas no textuales/en blanco; prima sobre el
+    /// resto porque la declaración no es legible como lista) y
+    /// `declared` (con capacidades, incluidos los transportes MCP
+    /// anunciados).
     pub fn external_declaration_state(&self) -> &'static str {
-        if !self.declared_external.is_empty() {
+        if self.external_declaration_invalid {
+            "invalid"
+        } else if !self.declared_external.is_empty() {
             "declared"
         } else if self.external_declaration_present {
             "empty"
@@ -274,10 +314,12 @@ impl Negotiation {
     }
 
     /// Garantía verificada en su forma: declaración explícita
-    /// vacía + garantía declarada + ninguna capacidad anunciada
-    /// (los transportes MCP alimentan `declared_external`).
+    /// vacía y válida + garantía declarada + ninguna capacidad
+    /// anunciada (los transportes MCP alimentan
+    /// `declared_external`); una declaración inválida jamás basta.
     pub fn verified_strict_guarantee(&self) -> bool {
         self.external_declaration_present
+            && !self.external_declaration_invalid
             && self.declared_external.is_empty()
             && self.strict_guarantee_declared
     }
@@ -303,31 +345,76 @@ impl Negotiation {
 
     pub fn observer_limit(&self) -> Vec<String> {
         if self.strict_observer() {
-            Vec::new()
-        } else if !self.declared_external.is_empty() {
-            self.declared_external
-                .iter()
-                .map(|e| format!("agent_external_capability_not_isolated:{e}"))
-                .collect()
-        } else if self.external_declaration_present {
-            vec!["agent_external_capabilities_unknown:no_verified_guarantee".into()]
-        } else {
-            vec!["agent_external_capabilities_unknown:declaration_absent".into()]
+            return Vec::new();
         }
+        let mut limit: Vec<String> = self
+            .declared_external
+            .iter()
+            .map(|e| format!("agent_external_capability_not_isolated:{e}"))
+            .collect();
+        if self.external_declaration_invalid {
+            // Declaración presente pero ilegible como lista: el
+            // límite lo dice aparte (BEG-085), sin confundirla con
+            // ausencia ni con lista vacía válida.
+            limit.push("agent_external_capabilities_unknown:declaration_invalid".into());
+        } else if limit.is_empty() {
+            limit.push(
+                if self.external_declaration_present {
+                    "agent_external_capabilities_unknown:no_verified_guarantee"
+                } else {
+                    "agent_external_capabilities_unknown:declaration_absent"
+                }
+                .into(),
+            );
+        }
+        limit
     }
 
     /// Fundamento visible de la etiqueta (y de lo efectivamente
-    /// declarado): qué se verificó y cómo. Vacío si nada consta.
+    /// declarado): qué se verificó y cómo. Cada capacidad solo
+    /// declarada lleva su etiqueta `declared_external_capability:`
+    /// (BEG-085 AC2): declarada, no comprobada. Vacío si la
+    /// declaración está ausente.
     pub fn observer_basis(&self) -> Vec<String> {
         let mut basis = Vec::new();
-        if self.external_declaration_present && self.declared_external.is_empty() {
+        if self.external_declaration_present
+            && !self.external_declaration_invalid
+            && self.declared_external.is_empty()
+        {
             basis.push("agent_declared_no_external_capabilities".into());
+        }
+        if self.external_declaration_invalid {
+            basis.push("agent_declared_external_capabilities_invalid".into());
+        }
+        for capability in &self.declared_external {
+            basis.push(format!("declared_external_capability:{capability}"));
         }
         if self.strict_observer() {
             basis.push("agent_declared_strict_observer_guarantee".into());
             basis.push("begira_offers_no_filesystem_or_terminal_to_agent".into());
         }
         basis
+    }
+
+    /// Procedencia de lo declarado, en una etiqueta uniforme para
+    /// negociación, permiso y resumen (BEG-085 AC2): una
+    /// declaración por sí sola es `declared_unverified`; solo la
+    /// declaración vacía con garantía, contrastada en su forma,
+    /// es `declared_empty_form_checked` (declarado y revisado en
+    /// forma, nunca aislamiento comprobado). La invalidez y la
+    /// ausencia van igualmente sin verificar.
+    pub fn capability_verification(&self) -> &'static str {
+        if self.strict_observer() {
+            "declared_empty_form_checked"
+        } else if self.external_declaration_invalid {
+            "invalid_unverified"
+        } else if !self.declared_external.is_empty() {
+            "declared_unverified"
+        } else if self.external_declaration_present {
+            "declared_empty_unverified"
+        } else {
+            "absent_unverified"
+        }
     }
 
     /// Alternativa de lectura que Begira conserva y ofrece aun
@@ -415,6 +502,10 @@ impl Negotiation {
             (
                 "external_declaration".into(),
                 Json::Str(self.external_declaration_state().into()),
+            ),
+            (
+                "capability_verification".into(),
+                Json::Str(self.capability_verification().into()),
             ),
             (
                 "observer_scope".into(),
@@ -570,16 +661,26 @@ pub fn parse_negotiation(result: &[(String, Json)]) -> Negotiation {
     if let Some(meta) = obj_get(caps, "_meta").and_then(|v| v.as_object()) {
         n.agent_mcp_context_compatible = meta_mcp_context_compatible(meta);
         n.strict_guarantee_declared = meta_strict_guarantee_declared(meta);
-        if let Some(Json::Arr(items)) =
-            meta_value(meta, "begira.externalCapabilities", "externalCapabilities")
+        if let Some(value) = meta_value(meta, "begira.externalCapabilities", "externalCapabilities")
         {
-            // Lista presente (aunque vacía): declaración explícita,
-            // distinguible de la ausencia (BEG-054).
+            // Clave presente: declaración explícita, distinguible
+            // de la ausencia (BEG-054). Si no es una lista de
+            // textos no vacíos, queda inválida (BEG-085): jamás se
+            // lee como ausencia ni como lista vacía válida, aunque
+            // las entradas legibles se conserven como declaradas.
             n.external_declaration_present = true;
-            for item in items {
-                if let Json::Str(s) = item {
-                    push_unique(&mut n.declared_external, s.trim());
+            match value {
+                Json::Arr(items) => {
+                    for item in items {
+                        match item {
+                            Json::Str(s) if !s.trim().is_empty() => {
+                                push_unique(&mut n.declared_external, s.trim())
+                            }
+                            _ => n.external_declaration_invalid = true,
+                        }
+                    }
                 }
+                _ => n.external_declaration_invalid = true,
             }
         }
     }
@@ -751,18 +852,27 @@ pub fn classify_update(update: &[(String, Json)]) -> (&'static str, String, Vec<
             ("proposal", variant, fields)
         }
         "tool_call" => {
-            for key in ["title", "kind", "status"] {
+            for key in ["title", "status"] {
                 if let Some(v) = obj_get_str(update, key) {
                     fields.push((key.into(), Json::Str(v.to_string())));
                 }
             }
+            // La clase de la herramienta sale como `tool_kind`:
+            // repetir `kind` duplicaría la clave del sobre, que
+            // lleva el tipo de evento (BEG-085 AC3).
+            if let Some(v) = obj_get_str(update, "kind") {
+                fields.push(("tool_kind".into(), Json::Str(v.to_string())));
+            }
             ("proposal", variant, fields)
         }
         "tool_call_update" => {
-            for key in ["title", "kind", "status"] {
+            for key in ["title", "status"] {
                 if let Some(v) = obj_get_str(update, key) {
                     fields.push((key.into(), Json::Str(v.to_string())));
                 }
+            }
+            if let Some(v) = obj_get_str(update, "kind") {
+                fields.push(("tool_kind".into(), Json::Str(v.to_string())));
             }
             // `content` como array de bloques (resultado) o bloque.
             let text = match obj_get(update, "content") {
@@ -1113,7 +1223,16 @@ impl<'a> Presenter<'a> {
             ("class".into(), Json::Str(class.into())),
             ("kind".into(), Json::Str(kind.into())),
         ];
-        all.extend(fields);
+        // Las claves del sobre son suyas y están reservadas
+        // (BEG-085 AC3): un campo con el mismo nombre repetiría
+        // la clave en el JSON emitido. La clase de la herramienta
+        // se nombra aparte (`tool_kind`), el tipo de evento va en
+        // `kind` y la clase de presentación en `class`.
+        all.extend(
+            fields
+                .into_iter()
+                .filter(|(k, _)| k != "seq" && k != "class" && k != "kind"),
+        );
         let line = render(&Json::Obj(all));
         self.lines.push(line.clone());
         (self.live)(&line);
@@ -1186,23 +1305,31 @@ fn final_entry(
     // Alcance anunciado (BEG-054): sin negociación, desconocido;
     // con ella, el estado derivado de su declaración. La etiqueta
     // estricta exige garantía verificada y protocolo compatible.
-    let (strict, decl_state, scope, limit, basis): (bool, &str, &str, Vec<String>, Vec<String>) =
-        match negotiation {
-            Some(n) => (
-                n.strict_observer(),
-                n.external_declaration_state(),
-                n.observer_scope(),
-                n.observer_limit(),
-                n.observer_basis(),
-            ),
-            None => (
-                false,
-                "absent",
-                "unknown",
-                vec!["agent_external_capabilities_unknown:declaration_absent".into()],
-                Vec::new(),
-            ),
-        };
+    let (strict, decl_state, verification, scope, limit, basis): (
+        bool,
+        &str,
+        &str,
+        &str,
+        Vec<String>,
+        Vec<String>,
+    ) = match negotiation {
+        Some(n) => (
+            n.strict_observer(),
+            n.external_declaration_state(),
+            n.capability_verification(),
+            n.observer_scope(),
+            n.observer_limit(),
+            n.observer_basis(),
+        ),
+        None => (
+            false,
+            "absent",
+            "absent_unverified",
+            "unknown",
+            vec!["agent_external_capabilities_unknown:declaration_absent".into()],
+            Vec::new(),
+        ),
+    };
     let arr = |items: &[String]| Json::Arr(items.iter().map(|e| Json::Str(e.clone())).collect());
     let mut fields: Vec<(String, Json)> = vec![
         ("state".into(), Json::Str(state.into())),
@@ -1212,6 +1339,10 @@ fn final_entry(
         ),
         ("strict_observer".into(), Json::Bool(strict)),
         ("external_declaration".into(), Json::Str(decl_state.into())),
+        (
+            "capability_verification".into(),
+            Json::Str(verification.into()),
+        ),
         ("observer_scope".into(), Json::Str(scope.into())),
         ("observer_limit".into(), arr(&limit)),
         ("observer_basis".into(), arr(&basis)),
@@ -1821,7 +1952,10 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
                 if let Some(tc) = obj_get(&params, "toolCall").and_then(|v| v.as_object()) {
                     for key in ["toolCallId", "title", "kind"] {
                         if let Some(v) = obj_get_str(tc, key) {
-                            fields.push((key.to_string(), Json::Str(v.to_string())));
+                            // `tool_kind`: `kind` es el tipo de
+                            // evento del sobre (BEG-085 AC3).
+                            let out_key = if key == "kind" { "tool_kind" } else { key };
+                            fields.push((out_key.to_string(), Json::Str(v.to_string())));
                         }
                     }
                 }
@@ -1858,7 +1992,10 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
                 if let Some(tc) = obj_get(&params, "toolCall").and_then(|v| v.as_object()) {
                     for key in ["toolCallId", "title", "kind", "status"] {
                         if let Some(v) = obj_get_str(tc, key) {
-                            fields.push((key.to_string(), Json::Str(v.to_string())));
+                            // `tool_kind`: `kind` es el tipo de
+                            // evento del sobre (BEG-085 AC3).
+                            let out_key = if key == "kind" { "tool_kind" } else { key };
+                            fields.push((out_key.to_string(), Json::Str(v.to_string())));
                         }
                     }
                 }
@@ -1907,6 +2044,10 @@ pub fn run_turn(cfg: &AcpConfig, live: &mut dyn FnMut(&str)) -> AcpReport {
                 fields.push((
                     "external_declaration".into(),
                     Json::Str(negotiation.external_declaration_state().into()),
+                ));
+                fields.push((
+                    "capability_verification".into(),
+                    Json::Str(negotiation.capability_verification().into()),
                 ));
                 fields.push((
                     "observer_limit".into(),
@@ -2244,6 +2385,133 @@ mod tests {
     }
 
     #[test]
+    fn invalid_external_declaration_is_neither_absent_nor_empty() {
+        // BEG-085 AC1: cuatro estados separados (ausente, vacía
+        // válida, inválida, presente). Una declaración presente
+        // pero no-lista, o con entradas no textuales/en blanco,
+        // hoy se confunde con ausente o con vacía válida.
+        let non_list = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":\"terminal\"}",
+        ));
+        assert_eq!(non_list.external_declaration_state(), "invalid");
+        assert_eq!(non_list.observer_scope(), "unknown");
+        assert!(!non_list.strict_observer());
+        assert!(
+            non_list
+                .observer_limit()
+                .iter()
+                .any(|l| l.contains("declaration_invalid")),
+            "{:?}",
+            non_list.observer_limit()
+        );
+
+        let bad_entries = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[123,null,\"\",\"  \"]}",
+        ));
+        assert_eq!(bad_entries.external_declaration_state(), "invalid");
+        assert!(bad_entries.declared_external.is_empty());
+        assert!(!bad_entries.strict_observer());
+
+        let mixed = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[\"terminal\",123],\
+             \"begira.strictObserverGuarantee\":true}",
+        ));
+        assert_eq!(mixed.external_declaration_state(), "invalid");
+        assert_eq!(mixed.declared_external, vec!["terminal"]);
+        assert!(!mixed.strict_observer(), "inválida bloquea la garantía");
+        assert_eq!(mixed.observer_scope(), "declared_external_capabilities");
+        assert!(mixed
+            .observer_limit()
+            .iter()
+            .any(|l| l == "agent_external_capability_not_isolated:terminal"));
+        assert!(mixed
+            .observer_limit()
+            .iter()
+            .any(|l| l.contains("declaration_invalid")));
+
+        // Garantía con solo entradas inválidas: jamás estricto.
+        let contra = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[123],\
+             \"begira.strictObserverGuarantee\":true}",
+        ));
+        assert!(!contra.strict_observer());
+        assert_eq!(contra.external_declaration_state(), "invalid");
+    }
+
+    #[test]
+    fn declared_capabilities_carry_declared_label_in_basis() {
+        // BEG-085 AC2: una capacidad solo declarada se identifica
+        // como declarada (no comprobada) en el fundamento visible,
+        // que negociación, permiso y resumen comparten.
+        let n = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[\"terminal\",\"filesystem\"]}",
+        ));
+        assert_eq!(n.external_declaration_state(), "declared");
+        assert!(
+            n.observer_basis()
+                .iter()
+                .any(|b| b == "declared_external_capability:terminal"),
+            "{:?}",
+            n.observer_basis()
+        );
+        assert!(n
+            .observer_basis()
+            .iter()
+            .any(|b| b == "declared_external_capability:filesystem"));
+        // BEG-085 AC2: procedimiento uniforme y honesto por estado.
+        assert_eq!(n.capability_verification(), "declared_unverified");
+        let absent = parse_negotiation(&result_with(""));
+        assert_eq!(absent.capability_verification(), "absent_unverified");
+        let empty = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[]}",
+        ));
+        assert_eq!(empty.capability_verification(), "declared_empty_unverified");
+        let invalid = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[123]}",
+        ));
+        assert_eq!(invalid.capability_verification(), "invalid_unverified");
+        let strict = parse_negotiation(&result_with(
+            ",\"_meta\":{\"begira.externalCapabilities\":[],\
+             \"begira.strictObserverGuarantee\":true}",
+        ));
+        assert_eq!(
+            strict.capability_verification(),
+            "declared_empty_form_checked"
+        );
+    }
+
+    #[test]
+    fn classify_tool_call_separates_event_kind_from_tool_kind() {
+        // BEG-085 AC3: la clase de la herramienta no repite la
+        // clave `kind` del sobre (tipo de evento).
+        let (_, _, fields) = classify_update(&obj(
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\
+             \"title\":\"Probar\",\"kind\":\"execute\",\"status\":\"pending\"}",
+        ));
+        assert!(
+            fields
+                .iter()
+                .any(|(k, v)| k == "tool_kind" && v == &Json::Str("execute".into())),
+            "{fields:?}"
+        );
+        assert!(
+            !fields.iter().any(|(k, _)| k == "kind"),
+            "sin campo kind duplicado: {fields:?}"
+        );
+        let (_, _, fields) = classify_update(&obj(
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",\
+             \"kind\":\"read\",\"status\":\"completed\"}",
+        ));
+        assert!(
+            fields
+                .iter()
+                .any(|(k, v)| k == "tool_kind" && v == &Json::Str("read".into())),
+            "{fields:?}"
+        );
+        assert!(!fields.iter().any(|(k, _)| k == "kind"));
+    }
+
+    #[test]
     fn mcp_offer_requires_mutual_declaration() {
         assert_eq!(
             decide_mcp_offer(false, true, true).reason,
@@ -2420,6 +2688,32 @@ mod tests {
         assert_eq!(
             cancellation_state(requested, Some("cancelled")),
             "confirmed"
+        );
+    }
+
+    #[test]
+    fn presenter_reserves_envelope_keys_against_duplicate_json_keys() {
+        // BEG-085 AC3: ni un campo `kind`/`class`/`seq` repetido
+        // puede duplicar la clave del sobre en el JSON emitido.
+        let mut sink = |_: &str| {};
+        let mut presenter = Presenter::new(&mut sink);
+        presenter.push(
+            "proposal",
+            "tool_call",
+            vec![
+                ev_str("kind", "execute"),
+                ev_str("class", "otra"),
+                ev_str("seq", "99"),
+                ev_str("tool_kind", "execute"),
+            ],
+        );
+        let line = &presenter.lines[0];
+        assert_eq!(line.matches("\"kind\":").count(), 1, "{line}");
+        assert_eq!(line.matches("\"class\":").count(), 1, "{line}");
+        assert_eq!(line.matches("\"seq\":").count(), 1, "{line}");
+        assert!(
+            line.contains("\"kind\":\"tool_call\"") && line.contains("\"tool_kind\":\"execute\""),
+            "{line}"
         );
     }
 
