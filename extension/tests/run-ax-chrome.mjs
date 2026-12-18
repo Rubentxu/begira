@@ -358,6 +358,87 @@ check("AC3 panel: Enter activa sin mover foco", Array.isArray(activaciones) && a
 check("AC3 panel: su propio foco no se mueve", panelActiveAntes === "panel" && panelActiveDespues === "panel", `${panelActiveAntes}→${panelActiveDespues}`);
 check("AC3 panel: foco de la página observada intacto", observadoAntes === "abrir-ok" && observadoDespues === "abrir-ok", `${observadoAntes}→${observadoDespues}`);
 
+// ── BEG-093: identidad anónima ante reordenación con Tab real ──
+// Dos botones SIN id y SIN texto: rol y nombre coinciden (null),
+// así que solo la identidad del nodo en el documento puede decir
+// si la secuencia cambió al reordenarlos. Las referencias A/B se
+// guardan en window solo para observar el foco real por Tab.
+await ok.evaluate(`(() => {
+  const a = document.createElement("button"); a.type = "button";
+  const b = document.createElement("button"); b.type = "button";
+  document.body.appendChild(a); document.body.appendChild(b);
+  window.__beg093A = a; window.__beg093B = b;
+  return "creados";
+})()`);
+const QUIEN = `document.activeElement === window.__beg093A ? "A"
+  : document.activeElement === window.__beg093B ? "B" : "otro"`;
+const inspAnon = await ok.evaluate(
+  `window.__begiraAxFactory.inspectElement(document, window.__beg093A)`,
+);
+check("BEG-093: botones anónimos idénticos (sin nombre accesible)", inspAnon?.name === null && inspAnon?.id === "", JSON.stringify(inspAnon?.name));
+const ordenAnonAntes = await ok.evaluate(TAB_ORDER);
+const anonAntes = (ordenAnonAntes || []).filter((t) => String(t).startsWith("button#"));
+console.log("beg093-orden-antes=" + JSON.stringify(ordenAnonAntes));
+check("BEG-093: dos tokens propios y distintos para los anónimos", anonAntes.length === 2 && anonAntes[0] !== anonAntes[1], JSON.stringify(anonAntes));
+// Control sin cambios: recolectar otra vez conserva la secuencia.
+const ordenControl = await ok.evaluate(TAB_ORDER);
+check("BEG-093 control: sin cambios la secuencia se conserva", JSON.stringify(ordenControl) === JSON.stringify(ordenAnonAntes));
+// Tab real antes de reordenar: A -> B.
+await ok.evaluate(`window.__beg093A.focus()`);
+await keyTab(ok.sessionId);
+const tabAntesQui = await ok.evaluate(QUIEN);
+check("BEG-093: Tab real antes va de A a B", tabAntesQui === "B", tabAntesQui);
+// Reordenación real en el DOM: B pasa delante de A.
+await ok.evaluate(`document.body.insertBefore(window.__beg093B, window.__beg093A)`);
+const ordenAnonDespues = await ok.evaluate(TAB_ORDER);
+const anonDespues = (ordenAnonDespues || []).filter((t) => String(t).startsWith("button#"));
+console.log("beg093-orden-despues=" + JSON.stringify(ordenAnonDespues));
+check("BEG-093: reordenar altera la secuencia (tokens invertidos)", JSON.stringify(anonDespues) === JSON.stringify([anonAntes[1], anonAntes[0]]), JSON.stringify(anonDespues));
+// Tab real después de reordenar: B -> A.
+await ok.evaluate(`window.__beg093B.focus()`);
+await keyTab(ok.sessionId);
+const tabDespuesQui = await ok.evaluate(QUIEN);
+check("BEG-093: Tab real después va de B a A", tabDespuesQui === "A", tabDespuesQui);
+// Sustitución: un botón nuevo e idéntico recibe identidad nueva;
+// el de B se conserva.
+await ok.evaluate(`(() => {
+  const c = document.createElement("button"); c.type = "button";
+  window.__beg093A.remove(); document.body.appendChild(c);
+  window.__beg093C = c;
+  return "sustituido";
+})()`);
+const ordenSustituida = await ok.evaluate(TAB_ORDER);
+const anonSust = (ordenSustituida || []).filter((t) => String(t).startsWith("button#"));
+console.log("beg093-orden-sustituida=" + JSON.stringify(ordenSustituida));
+check(
+  "BEG-093: sustituir informa identidad nueva y conserva la otra",
+  anonSust.length === 2 && !anonAntes.includes(anonSust[1]) && anonSust.includes(anonAntes[1]),
+  JSON.stringify(anonSust),
+);
+// Navegación nueva: target nuevo con reinyección; ningún token heredado.
+const navegada = await openPage(`${base}/tests/pages/ax-dialog-ok.html`);
+await navegada.evaluate(`(() => {
+  const a = document.createElement("button"); a.type = "button";
+  const b = document.createElement("button"); b.type = "button";
+  document.body.appendChild(a); document.body.appendChild(b);
+  return "creados";
+})()`);
+const ordenNavegada = await navegada.evaluate(TAB_ORDER);
+const anonNavegada = (ordenNavegada || []).filter((t) => String(t).startsWith("button#"));
+console.log("beg093-orden-navegacion-nueva=" + JSON.stringify(ordenNavegada));
+check(
+  "BEG-093 AC3: la navegación nueva no hereda identidades anteriores",
+  anonNavegada.length === 2 && anonNavegada.every((t) => !anonAntes.includes(t) && !anonSust.includes(t)),
+  JSON.stringify(anonNavegada),
+);
+// Limpieza: la página observada vuelve a su estado (sin anónimos).
+await ok.evaluate(`(() => {
+  if (window.__beg093B) window.__beg093B.remove();
+  if (window.__beg093C) window.__beg093C.remove();
+  document.getElementById("abrir-ok").focus();
+  return "limpio";
+})()`);
+
 // ── Declaraciones de ausencia (nunca locución) ──
 if (withAx) {
   const axFinal = await axFocused(ok.sessionId);

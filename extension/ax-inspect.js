@@ -257,9 +257,50 @@
 
   var TABBABLE_SELECTOR = "a[href], button, input, select, textarea, [tabindex]";
 
+  // Identidad de un nodo sin id dentro de un documento (BEG-093):
+  // el par (documento, nodo) recibe un token único en cuanto se
+  // observa y lo conserva en ese documento, ocupe la posición que
+  // ocupe. Jamás el índice en la lista: con tag:índice, reordenar
+  // dos botones idénticos sin id dejaba la secuencia intacta
+  // ("button:0", "button:1") y la reordenación era invisible. El
+  // contador vive en el factory y nunca se reutiliza, así que un
+  // nodo sustituido recibe token nuevo y un documento nuevo
+  // (navegación) no hereda tokens del anterior, ni siquiera si un
+  // doble reutilizara los objetos. El epoch por inyección evita
+  // además que una reinyección tras navegar emita el primer token
+  // otra vez. Formato: tag#epoch-n (p. ej. button#k3f9a2-3). Sin
+  // WeakMap utilizable (no ocurre en Node ni en Chrome), el token
+  // es efímero por llamada: degradación declarada, nunca índice.
+  var anonSeq = 0;
+  var anonEpoch = Math.floor(Math.random() * 0xffffffff).toString(36);
+  var anonByDoc = typeof WeakMap === "function" ? new WeakMap() : null;
+
+  function anonymousIdentity(doc, el) {
+    var tag = String((el && el.tagName) || "other").toLowerCase();
+    function fresh() {
+      anonSeq += 1;
+      return tag + "#" + anonEpoch + "-" + anonSeq;
+    }
+    var usableDoc = !!doc && (typeof doc === "object" || typeof doc === "function");
+    var usableEl = !!el && (typeof el === "object" || typeof el === "function");
+    if (!anonByDoc || !usableDoc || !usableEl) return fresh();
+    var byNode = anonByDoc.get(doc);
+    if (!byNode) {
+      byNode = new WeakMap();
+      anonByDoc.set(doc, byNode);
+    }
+    var token = byNode.get(el);
+    if (!token) {
+      token = fresh();
+      byNode.set(el, token);
+    }
+    return token;
+  }
+
   // Orden de tabulación observable: tabindex>0 primero (ascendente),
   // después el orden del documento. Identificador: id si existe;
-  // si no, tag:índice-en-la-lista. Nunca valores.
+  // si no, la identidad del nodo en este documento (anonymousIdentity).
+  // Nunca valores.
   function collectTabbable(doc) {
     var els = [];
     try {
@@ -286,10 +327,10 @@
       if (a.ti !== b.ti) return a.ti - b.ti;
       return a.idx - b.idx;
     });
-    return decorated.map(function (d, i) {
+    return decorated.map(function (d) {
       return String(d.el.id || "").trim()
         ? String(d.el.id)
-        : String(d.el.tagName || "OTHER").toLowerCase() + ":" + i;
+        : anonymousIdentity(doc, d.el);
     });
   }
 

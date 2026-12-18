@@ -157,6 +157,70 @@ test("tabulación observable: tabindex>0 primero; -1, disabled y oculto fuera", 
   assert.deepEqual(plain(ax.collectTabbable(doc)), ["c", "b", "a"]);
 });
 
+test("BEG-093 AC1: identidad anónima estable y sin depender del índice", () => {
+  const ax = loadAx();
+  const a = makeEl({ tag: "button" });
+  const b = makeEl({ tag: "button" });
+  const lista = [a, b];
+  const doc = makeDoc(new Map(), lista);
+  const s1 = plain(ax.collectTabbable(doc));
+  assert.equal(s1.length, 2);
+  assert.notEqual(s1[0], s1[1], "dos nodos anónimos reciben identidades distintas");
+  // Control sin cambios: recolectar de nuevo no altera la secuencia.
+  assert.deepEqual(plain(ax.collectTabbable(doc)), s1);
+  // La identidad viaja con el nodo, no con la posición: al mover b
+  // delante, su token ocupa la primera posición.
+  lista.reverse();
+  assert.deepEqual(plain(ax.collectTabbable(doc)), [s1[1], s1[0]]);
+});
+
+test("BEG-093 AC2: reordenar anónimos altera la secuencia; sustituir informa identidad nueva", () => {
+  const ax = loadAx();
+  const a = makeEl({ tag: "button" });
+  const b = makeEl({ tag: "button" });
+  const lista = [a, b];
+  const doc = makeDoc(new Map(), lista);
+  const antes = plain(ax.collectTabbable(doc));
+  lista.reverse();
+  const reordenada = plain(ax.collectTabbable(doc));
+  assert.notDeepEqual(reordenada, antes, "reordenar dos anónimos idénticos no debe ser invisible");
+  assert.equal(ax.sameSequence(antes, reordenada), false);
+  // Sustitución: un botón nuevo e idéntico en el mismo lugar.
+  const c = makeEl({ tag: "button" });
+  lista[0] = c;
+  const sustituida = plain(ax.collectTabbable(doc));
+  assert.notDeepEqual(sustituida, reordenada);
+  assert.notEqual(sustituida[0], reordenada[0], "el nodo sustituido recibe identidad nueva");
+  assert.equal(sustituida[1], reordenada[1], "el nodo no sustituido conserva su identidad");
+});
+
+test("BEG-093 AC3: un documento nuevo no hereda la identidad del anterior", () => {
+  const ax = loadAx();
+  const a = makeEl({ tag: "button" });
+  const b = makeEl({ tag: "button" });
+  const docViejo = makeDoc(new Map(), [a, b]);
+  const antes = plain(ax.collectTabbable(docViejo));
+
+  // Navegación nueva con nodos nuevos: ningún token se hereda.
+  const c = makeEl({ tag: "button" });
+  const d = makeEl({ tag: "button" });
+  const docNuevo = makeDoc(new Map(), [c, d]);
+  const despues = plain(ax.collectTabbable(docNuevo));
+  for (const t of despues) {
+    assert.ok(!antes.includes(t), `token heredado de la navegación anterior: ${t}`);
+  }
+
+  // Incluso si el doble reutiliza los objetos, manda el documento:
+  // el par (documento, nodo) recibe identidad nueva en el documento nuevo.
+  const docReusado = makeDoc(new Map(), [a, b]);
+  const reusada = plain(ax.collectTabbable(docReusado));
+  for (const t of reusada) {
+    assert.ok(!antes.includes(t), `token heredado al reutilizar nodos: ${t}`);
+  }
+  // Y en el documento nuevo la identidad vuelve a ser estable.
+  assert.deepEqual(plain(ax.collectTabbable(docReusado)), reusada);
+});
+
 test("veredicto de retorno: vuelve/no vuelve y orden conservado", () => {
   const ax = loadAx();
   const ok = plain(ax.evaluateDialogReturn({
