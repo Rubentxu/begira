@@ -66,7 +66,10 @@ de las fuentes) compone cuatro eventos reales:
 2. **Recómputo por categoría** desde el payload embebido:
    - `puerta-corrida`: cada nivel en estado `ok`, sin fallo real, y
      las sumas por fichero (aprobadas/ejecutadas/planificadas)
-     igualan lo declarado, con 0 fallidas y 0 bloqueadas.
+     igualan lo declarado, con 0 fallidas y 0 bloqueadas. Además
+     (BEG-114 AC3) el cruce `aprobadas==ejecutadas==planificadas`
+     en declarados, sumas y por fichero: planificadas nunca
+     ejecutadas fallan aunque las sumas cuadren.
    - `hallazgo-exportado`: esquema `begira.finding/1`, versiones,
      identidad, paso, canal en vocabulario, reproducción no vacía
      y `hechos.outcome` presente.
@@ -87,6 +90,26 @@ de las fuentes) compone cuatro eventos reales:
 Salidas: `0` PASS, `1` DIVERGENCIA, `2` RECHAZADO_INCOMPLETO.
 Sin navegador real en ningún camino (`navegador_lanzado=false`).
 
+### Niveles de reproducción (BEG-114)
+
+Cada evento declara `nivel_alcanzado` y ningún artefacto coherente
+se presenta como comportamiento reproducido:
+
+| seq | evento | nivel alcanzado | criterio (declarado en la salida) |
+|---|---|---|---|
+| 1 | `puerta-pura-capturada` | `validacion_de_artefacto` | replay semántico no alcanzado: la regla vive inline en `ejecutarNivel()` de `lab/042-puertas/run-puertas.mjs` (sin exportar, acoplada a lanzar `node --test`/cargo); reutilizarla exigiría extraerla de producción |
+| 2 | `hallazgo-exportado-beg058` | `replay_semantico` | `gesto_observado()` de `lab/026-regresion/run_regression.py`, importada tal cual (espejo de `ObservedGesture::from_channel_str`, `src/uat.rs`); `validate_provenance_json` (Rust) no se invoca desde este arnés puro —vía existente `begira finding draft` (BEG-108)— y no se simula |
+| 3 | `escenario-vinculado-beg058` | `replay_semantico` | `validar_vinculo()` de `run_regression.py` (la misma función que su `main` ejecuta antes de lanzar navegador) |
+| 4 | `regresion-beg058` | `replay_semantico` | `validar_vinculo()` sobre el escenario embebido; los `checks`/PASS de las corridas son replay funcional (BEG-026/BEG-058) y no se alcanzan aquí |
+
+`replay_funcional` nunca se declara alcanzado por este arnés.
+La salida resume `resumen_niveles` (fixture actual:
+1 artefacto + 3 semántico + 0 funcional, 8 checks) y el primer
+divergente lleva su `nivel`. La verificación muta temporalmente
+`validar_vinculo()` en producción (identidad `!=`→`==`) y exige
+`DIVERGENCIA` semántica en seq 3 con el artefacto intacto; la
+regla se restaura siempre (trap + sha256) y se reverifica en PASS.
+
 ## Límites declarados
 
 - No hay exportación de sesión completa en el producto: el fixture
@@ -96,12 +119,15 @@ Sin navegador real en ningún camino (`navegador_lanzado=false`).
   exportación de sesión nativa, este formato deberá migrar a ella
   en vez de componer.
 - La reproducción es **del veredicto registrado sobre los payloads
-  capturados**, no una reejecución de las acciones originales: no
-  vuelve a correr la puerta como parte del replay (la corrida del
-  evento 1 es la captura real versionada y la verificación corre
-  la puerta pura actual como referencia separada) ni abre las
-  páginas de BEG-026. Que el comportamiento siga vivo es trabajo
-  del ejecutor con navegador de BEG-058, no de este replay puro.
+  capturados** (artefacto) más el replay semántico declarado por
+  categoría (BEG-114), no una reejecución de las acciones
+  originales: no vuelve a correr la puerta como parte del replay
+  (la corrida del evento 1 es la captura real versionada y la
+  verificación corre la puerta pura actual como referencia
+  separada) ni abre las páginas de BEG-026. Que el comportamiento
+  siga vivo es trabajo del ejecutor con navegador de BEG-058, no
+  de este replay puro; el replay funcional queda fuera de alcance
+  y etiquetado como no alcanzado en cada evento.
 - El hallazgo embebido es el artefacto sintético de laboratorio de
   BEG-058 (`locate-project`/`confirm-folder`, sin defecto de campo
   real), con su vínculo y su regresión ya versionados; lo que
