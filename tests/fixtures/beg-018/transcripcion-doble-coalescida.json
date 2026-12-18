@@ -1,0 +1,23 @@
+{
+  "expected": {
+    "instance": "beg018-qa",
+    "document": "nextdraw-embed",
+    "source": "onChange-embed",
+    "revision": "2",
+    "view": "100%"
+  },
+  "receipts": [
+    {
+      "kind": "saved",
+      "provenance": "autorizada",
+      "producer_revision": null,
+      "stamp": {
+        "instance": "beg018-qa",
+        "document": "nextdraw-embed",
+        "source": "onChange-embed",
+        "revision": "2",
+        "view": "100%"
+      }
+    }
+  ]
+}
