@@ -273,9 +273,9 @@ pub fn explain(
     };
     if !bridge.is_available() {
         let missing = match bridge {
-            BridgeStatus::Unsupported { missing } | BridgeStatus::Denied { missing } => {
-                missing.clone()
-            }
+            BridgeStatus::Unsupported { missing }
+            | BridgeStatus::Denied { missing }
+            | BridgeStatus::Unknown { missing } => missing.clone(),
             BridgeStatus::Available => MISSING_INTERNAL_MEASURE.to_string(),
         };
         report.missing = Some(format!("{missing}; {MISSING_INTERNAL_MEASURE}"));
@@ -470,7 +470,15 @@ fn parse_bridge(obj: &[(String, Json)]) -> Result<BridgeStatus, String> {
                       montaje: no llega ninguna medida interna"
                 .to_string(),
         }),
-        Some(_) => Err("bridge fuera del vocabulario available|unavailable|unsupported|denied".to_string()),
+        Some(Json::Str(s)) if s == "unknown" => Ok(BridgeStatus::Unknown {
+            missing: "disponibilidad del puente WebMCP desconocida en este \
+                      montaje: no llega ninguna medida interna"
+                .to_string(),
+        }),
+        Some(_) => Err(
+            "bridge fuera del vocabulario available|unavailable|unsupported|denied|unknown"
+                .to_string(),
+        ),
     }
 }
 
