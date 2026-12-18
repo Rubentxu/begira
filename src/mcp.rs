@@ -1097,6 +1097,11 @@ mod tests {
         assert_eq!(omitted, 72);
         assert_eq!(kept + omitted, 200);
         assert_eq!(obj_get(data, "gen"), Some(&Json::Num(42.0)));
+        // BEG-095: el identificador (gen) y el cursor viajan
+        // intactos tras parsear el texto emitido, sin alterarse.
+        let cursor = obj_get(data, "cursor").unwrap().as_object().unwrap();
+        assert_eq!(obj_get(cursor, "row"), Some(&Json::Num(3.0)));
+        assert_eq!(obj_get(cursor, "col"), Some(&Json::Num(7.0)));
         // El Unicode viaja intacto como dato, sin perderse al recortar.
         match &kept_lines[0] {
             Json::Str(s) => assert!(s.contains("🎉") && s.contains("ñandú")),
