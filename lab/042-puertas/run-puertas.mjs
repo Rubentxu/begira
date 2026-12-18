@@ -8,6 +8,9 @@
 //   node lab/042-puertas/run-puertas.mjs --veces 5          cinco corridas del mismo cambio
 //   node lab/042-puertas/run-puertas.mjs --sin-registro     no escribe en corridas.jsonl ni ultima
 //   node lab/042-puertas/run-puertas.mjs --coste <ruta.md>  además, informe Markdown del coste por prueba (BEG-106)
+//   node lab/042-puertas/run-puertas.mjs --diff <arg-git>   BEG-110: impacto sobre «git diff --name-only <arg-git>»
+//   node lab/042-puertas/run-puertas.mjs --ficheros <a,b>   BEG-110: impacto sobre ficheros explícitos (rutas del repo)
+//   node lab/042-puertas/run-puertas.mjs --ficheros <a> --solo-seleccion   BEG-110: solo listar, sin ejecutar
 //
 // Qué hace:
 // - Antes de ejecutar nada, DESCUBRE UNA SOLA VEZ por invocación los
@@ -73,6 +76,23 @@
 //   del nivel —los ficheros corren en paralelo—, así que ambos se
 //   declaran por separado.
 //
+// - Selección por impacto (BEG-110), solo con --diff o --ficheros:
+//   antes de ejecutar nada, resuelve los ficheros tocados («git diff
+//   --name-only <arg>» —una sola revisión compara el árbol de trabajo
+//   con ella y no ve los no rastreados; un rango «A..B» compara esos
+//   extremos— o la lista explícita de --ficheros), los cruza con el
+//   mapa versionado mapa-impacto.json (fichero→pruebas «fichero::nombre»,
+//   validado contra el manifiesto) e imprime las seleccionadas y las
+//   omitidas con su motivo. La puerta pura (53) se ejecuta SIEMPRE
+//   completa en este modo: es la red. De integración solo corren las
+//   pruebas mapeadas de los ficheros tocados/un contrato y sus
+//   consumidores; el descubrimiento y la deriva de contratos siguen
+//   comprobando la suite entera como siempre. Si un fichero tocado no
+//   tiene entrada en el mapa, se ejecuta la suite completa y se declara
+//   la ausencia de cobertura (nunca se omite en silencio). Sin --diff
+//   ni --ficheros, el comportamiento y los veredictos no cambian. No
+//   se combina con --nivel (es incompatible: exit 1 en voz alta).
+//
 // Códigos de salida: 0 = todo lo ejecutado aprueba; 1 = fallo real o
 // error de manifiesto/conteo; 2 = integración bloqueada por host ausente.
 //
@@ -104,6 +124,12 @@ const SIN_HOST = tiene("--sin-host");
 const SIN_REGISTRO = tiene("--sin-registro");
 const INFORME = flag("--informe", null);
 const COSTE = flag("--coste", null);
+const IMPACTO_DIFF = flag("--diff", null);
+const IMPACTO_FICHEROS = flag("--ficheros", null);
+const SOLO_SELECCION = tiene("--solo-seleccion");
+const IMPACTO_ACTIVO = IMPACTO_DIFF !== null || IMPACTO_FICHEROS !== null;
+
+let IMPACTO_SELECCION = null;
 
 let equipoCache = null;
 
@@ -420,6 +446,174 @@ function cargarManifiesto() {
   return m;
 }
 
+// ── Selección por impacto (BEG-110) ─────────────────────────────────
+// Mapa versionado fichero→pruebas junto a este runner. Solo se usa en
+// modo impacto; sin --diff/--ficheros ni se lee.
+const MAPA_IMPACTO = join(LAB, "mapa-impacto.json");
+const MAPA_IMPACTO_REL = "lab/042-puertas/mapa-impacto.json";
+
+// Ficheros tocados: unión de --ficheros (explícitos) y --diff («git
+// diff --name-only <arg>»). Cualquier error es excepción en voz alta:
+// en modo impacto nunca se aprueba por omisión silenciosa.
+function resolverFicherosImpacto() {
+  const tocados = [];
+  const vistos = new Set();
+  const añadir = (f) => {
+    if (f && !vistos.has(f)) { vistos.add(f); tocados.push(f); }
+  };
+  if (IMPACTO_FICHEROS !== null) {
+    for (const trozo of IMPACTO_FICHEROS.split(",")) {
+      const f = trozo.trim();
+      if (!f) continue;
+      if (f.startsWith("-") || f.startsWith("/") || f.split("/").includes("..")) {
+        throw new Error(`fichero inválido en --ficheros: ${JSON.stringify(f)} (rutas relativas del repo, sin «..»)`);
+      }
+      añadir(f);
+    }
+  }
+  if (IMPACTO_DIFF !== null) {
+    if (IMPACTO_DIFF.startsWith("-")) {
+      throw new Error(`argumento --diff inválido: ${JSON.stringify(IMPACTO_DIFF)}`);
+    }
+    const r = spawnSync("git", ["diff", "--name-only", IMPACTO_DIFF], {
+      cwd: ROOT, encoding: "utf8", timeout: 60000,
+    });
+    if (r.error) {
+      throw new Error(`no se pudo lanzar git diff --name-only ${IMPACTO_DIFF}: ${r.error.message}`);
+    }
+    if (r.status !== 0) {
+      throw new Error(`git diff --name-only ${IMPACTO_DIFF} terminó con código ${r.status}: ${(r.stderr ?? "").trim().slice(0, 300)}`);
+    }
+    for (const linea of r.stdout.split("\n")) añadir(linea.trim());
+  }
+  return tocados;
+}
+
+function cargarMapaImpacto(manifiesto) {
+  let doc;
+  try {
+    doc = JSON.parse(readFileSync(MAPA_IMPACTO, "utf8"));
+  } catch (e) {
+    throw new Error(`no se pudo leer el mapa de impacto ${MAPA_IMPACTO_REL}: ${e.message}`);
+  }
+  if (!doc || typeof doc !== "object" || !doc.ficheros || typeof doc.ficheros !== "object") {
+    throw new Error("mapa de impacto sin objeto «ficheros»");
+  }
+  const nivelPorClave = new Map();
+  for (const nivel of ["puro", "integracion"]) {
+    for (const [fichero, nombres] of Object.entries(manifiesto.niveles[nivel].ficheros)) {
+      for (const n of nombres) nivelPorClave.set(`${fichero}::${n}`, nivel);
+    }
+  }
+  for (const [fichero, entrada] of Object.entries(doc.ficheros)) {
+    if (!entrada || !Array.isArray(entrada.pruebas)) {
+      throw new Error(`mapa de impacto: la entrada ${fichero} no declara una lista «pruebas»`);
+    }
+    for (const clave of entrada.pruebas) {
+      if (!nivelPorClave.has(clave)) {
+        throw new Error(`mapa de impacto: la entrada ${fichero} cita una prueba inexistente en el manifiesto: ${clave}`);
+      }
+    }
+  }
+  return { doc, nivelPorClave };
+}
+
+// Selección: la puerta pura siempre completa (red); de integración,
+// la unión de lo mapeado para los ficheros tocados. Sin cobertura del
+// mapa para algún fichero tocado → «completa» (suite entera), con la
+// ausencia declarada. Las omitidas solo existen en modo «seleccion».
+function seleccionarImpacto(manifiesto, mapa, tocados) {
+  const sinCobertura = tocados.filter((f) => !(f in mapa.doc.ficheros));
+  const modo = sinCobertura.length > 0 ? "completa" : "seleccion";
+  const porFichero = new Map();
+  const selInteg = new Set();
+  for (const f of tocados) {
+    const lista = mapa.doc.ficheros[f]?.pruebas ?? [];
+    porFichero.set(f, lista);
+    if (modo === "seleccion") {
+      for (const clave of lista) {
+        if (mapa.nivelPorClave.get(clave) === "integracion") selInteg.add(clave);
+      }
+    }
+  }
+  const todasInteg = [];
+  for (const [f, nombres] of Object.entries(manifiesto.niveles.integracion.ficheros)) {
+    for (const n of nombres) todasInteg.push(`${f}::${n}`);
+  }
+  const seleccionadasIntegracion = modo === "seleccion"
+    ? todasInteg.filter((c) => selInteg.has(c))
+    : todasInteg;
+  const omitidas = [];
+  if (modo === "seleccion") {
+    const motivo = "omitida por impacto (BEG-110): sin relación con "
+      + `[${tocados.join(", ") || "sin ficheros tocados"}] según ${MAPA_IMPACTO_REL}; `
+      + "la puerta pura sí se ejecutó completa";
+    for (const [f, nombres] of Object.entries(manifiesto.niveles.integracion.ficheros)) {
+      for (const n of nombres) {
+        if (!selInteg.has(`${f}::${n}`)) {
+          omitidas.push({ nivel: "integracion", fichero: f, nombre: n, motivo });
+        }
+      }
+    }
+  }
+  let subsetPorFichero = null;
+  if (modo === "seleccion") {
+    subsetPorFichero = new Map();
+    for (const clave of seleccionadasIntegracion) {
+      const sep = clave.indexOf("::");
+      const f = clave.slice(0, sep);
+      if (!subsetPorFichero.has(f)) subsetPorFichero.set(f, new Set());
+      subsetPorFichero.get(f).add(clave.slice(sep + 2));
+    }
+  }
+  return {
+    modo, tocados, sinCobertura, porFichero, omitidas, subsetPorFichero,
+    totales: {
+      puro: manifiesto.niveles.puro.esperadas,
+      integracion: manifiesto.niveles.integracion.esperadas,
+    },
+    paraInforme: {
+      modo,
+      mapa: MAPA_IMPACTO_REL,
+      ficheros_tocados: tocados,
+      sin_cobertura: sinCobertura,
+      puro_siempre: true,
+      seleccionadas_integracion: seleccionadasIntegracion,
+      omitidas,
+    },
+  };
+}
+
+function imprimirImpacto(sel) {
+  console.log(
+    `impacto BEG-110: modo=${sel.modo} mapa=${MAPA_IMPACTO_REL} `
+    + `ficheros_tocados=[${sel.tocados.join(", ") || "ninguno"}]`,
+  );
+  for (const f of sel.tocados) {
+    const lista = sel.porFichero.get(f) ?? [];
+    console.log(
+      `  impacto fichero=${f} sin_cobertura=${sel.sinCobertura.includes(f)} pruebas_mapeadas=${lista.length}`,
+    );
+  }
+  if (sel.sinCobertura.length > 0) {
+    console.log(
+      `  impacto AC3: sin cobertura del mapa: [${sel.sinCobertura.join(", ")}] `
+      + "-> se ejecuta la suite completa",
+    );
+  }
+  console.log(
+    `  impacto seleccionadas: puro=${sel.totales.puro}/${sel.totales.puro} (puerta pura siempre) `
+    + `integracion=${sel.paraInforme.seleccionadas_integracion.length}/${sel.totales.integracion} `
+    + `omitidas_integracion=${sel.omitidas.length}`,
+  );
+  for (const clave of sel.paraInforme.seleccionadas_integracion) {
+    console.log(`  impacto seleccionada-integracion: ${clave}`);
+  }
+  for (const o of sel.omitidas) {
+    console.log(`  impacto omitida: fichero=${o.fichero} prueba=${o.nombre} motivo=${o.motivo}`);
+  }
+}
+
 function parsearTap(salida) {
   const resumen = {};
   for (const linea of salida.split("\n")) {
@@ -454,9 +648,18 @@ function parsearTap(salida) {
 // descubrimiento de nombres debe cuadrar con el manifiesto en todos
 // los ficheros de la suite (ver verificarDescubrimiento): si diverge,
 // el nivel queda fallida con 0 ejecutadas y no se lanza ningún caso.
-function ejecutarNivel(nivel, manifiesto, bin) {
+function ejecutarNivel(nivel, manifiesto, bin, subset = null) {
   const t0 = Date.now();
-  const ficheros = Object.entries(manifiesto.niveles[nivel].ficheros);
+  const ficherosDeclarados = Object.entries(manifiesto.niveles[nivel].ficheros);
+  // BEG-110: en modo impacto, el nivel de integración puede venir
+  // recortado a un subconjunto por fichero (Map fichero→Set nombres).
+  // El nivel puro siempre llega entero (subset null): es la red.
+  const ficheros = subset
+    ? ficherosDeclarados.map(([f, nombres]) => [f, nombres.filter((n) => subset.get(f)?.has(n))])
+    : ficherosDeclarados;
+  const planificadasNivel = subset
+    ? ficheros.reduce((acc, [, nombres]) => acc + nombres.length, 0)
+    : manifiesto.niveles[nivel].esperadas;
   const declarados = nombresDeclaradosPorFichero(manifiesto);
   // BEG-111: la deriva de contratos se comprueba en el nivel puro,
   // antes que nada; si difiere, no se ejecuta ningún caso del nivel.
@@ -466,7 +669,7 @@ function ejecutarNivel(nivel, manifiesto, bin) {
     if (falloContratos) {
       return {
         estado: "fallida",
-        pruebas_planificadas: manifiesto.niveles[nivel].esperadas,
+        pruebas_planificadas: planificadasNivel,
         pruebas_ejecutadas: 0,
         aprobadas: 0, fallidas: 0, bloqueadas: 0,
         duracion_ms: Date.now() - t0,
@@ -497,7 +700,7 @@ function ejecutarNivel(nivel, manifiesto, bin) {
   if (falloDescubrimiento) {
     return {
       estado: "fallida",
-      pruebas_planificadas: manifiesto.niveles[nivel].esperadas,
+      pruebas_planificadas: planificadasNivel,
       pruebas_ejecutadas: 0,
       aprobadas: 0, fallidas: 0, bloqueadas: 0,
       duracion_ms: Date.now() - t0,
@@ -513,6 +716,34 @@ function ejecutarNivel(nivel, manifiesto, bin) {
     };
   }
 
+  // BEG-110: subconjunto vacío (p. ej. un módulo solo puro): el
+  // descubrimiento ya verificó la suite entera; no hay cuerpos que
+  // ejecutar en este nivel y no se lanza ningún proceso.
+  if (subset && planificadasNivel === 0) {
+    return {
+      estado: "ok",
+      pruebas_planificadas: 0,
+      pruebas_ejecutadas: 0,
+      aprobadas: 0, fallidas: 0, bloqueadas: 0,
+      duracion_ms: Date.now() - t0,
+      costes_pruebas: [],
+      ficheros: ficheros.map(([fichero, nombres]) => ({
+        fichero, planificadas: nombres.length, ejecutadas: 0,
+        aprobadas: 0, fallidas: 0, duracion_ms: null,
+      })),
+      ...(infoContratos ? { contratos: infoContratos } : {}),
+      descubrimiento: {
+        verificado: true,
+        ficheros_comprobados: [...declarados.keys()],
+        casos_por_fichero: Object.fromEntries(
+          [...declarados].map(([f, nombres]) => [f, nombres.length]),
+        ),
+        duracion_ms: descubrimientoCache?.duracion_ms ?? null,
+        reutilizado: descubrimientoCache?.reutilizado ?? false,
+      },
+    };
+  }
+
   const nombresNivel = ficheros.flatMap(([, nombres]) => nombres);
   const patron = `^(?:${nombresNivel.map(escaparRegex).join("|")})$`;
   // BEG-106: captura de tiempos del preload de medición. Un JSONL
@@ -523,7 +754,11 @@ function ejecutarNivel(nivel, manifiesto, bin) {
   const r = spawnSync(process.execPath, [
     "--import", PRELOAD_MIDE,
     "--test", "--test-reporter=tap", `--test-name-pattern=${patron}`,
-    ...ficheros.map(([fichero]) => join("extension", "tests", fichero)),
+    // BEG-110: en modo impacto solo se lanzan los ficheros con casos
+    // seleccionados; lanzar uno sin coincidencias hace que Node emita
+    // una pseudo-prueba «ok» por el fichero y descuadre el conteo.
+    ...(subset ? ficheros.filter(([, nombres]) => nombres.length > 0) : ficheros)
+      .map(([fichero]) => join("extension", "tests", fichero)),
   ], {
     cwd: ROOT, encoding: "utf8", timeout: 180000, maxBuffer: 64 * 1024 * 1024,
     // BEGIRA_BIN siempre fijado (también si apunta a un ausente): los
@@ -548,7 +783,7 @@ function ejecutarNivel(nivel, manifiesto, bin) {
   const aprobadas = tap.aprobadas;
   const fallidasN = tap.fallidasN;
   const ejecutadas = aprobadas + fallidasN;
-  const planificadas = manifiesto.niveles[nivel].esperadas;
+  const planificadas = planificadasNivel;
 
   // Atribución por fichero de los resultados TAP: la salida agrupada
   // es plana (sin fichero), así que cada nombre ejecutado consume una
@@ -669,8 +904,8 @@ function ejecutarNivel(nivel, manifiesto, bin) {
   };
 }
 
-function nivelBloqueado(nivel, manifiesto, comp) {
-  const n = manifiesto.niveles[nivel].esperadas;
+function nivelBloqueado(nivel, manifiesto, comp, planificadasOverride = null) {
+  const n = planificadasOverride ?? manifiesto.niveles[nivel].esperadas;
   return {
     estado: "bloqueada",
     pruebas_planificadas: n,
@@ -731,6 +966,12 @@ function construirCoste(informe, manifiesto) {
       if (!porClave.has(clave)) porClave.set(clave, []);
       porClave.get(clave).push(r);
     }
+    // BEG-110: las omitidas por impacto mandan sobre el defecto del
+    // nivel (bloqueada/no-ejecutada): su motivo es la selección, no el host.
+    const omitidasPorClave = new Map();
+    for (const o of n?.impacto_omitidas ?? []) {
+      omitidasPorClave.set(`${o.fichero}::${o.nombre}`, o.motivo);
+    }
     let defecto;
     if (!n) {
       defecto = {
@@ -767,6 +1008,12 @@ function construirCoste(informe, manifiesto) {
             nivel, fichero, nombre,
             duracion_ms: r.duracion_ms, estado: r.estado,
             registrada: true, motivo: null,
+          });
+        } else if (omitidasPorClave.has(`${fichero}::${nombre}`)) {
+          entradas.push({
+            nivel, fichero, nombre,
+            duracion_ms: 0, estado: "omitida",
+            registrada: false, motivo: omitidasPorClave.get(`${fichero}::${nombre}`),
           });
         } else {
           entradas.push({
@@ -874,12 +1121,27 @@ function unaCorrida(manifiesto, comp, numCorrida) {
     if (niveles.puro.estado === "fallida") falloReal = niveles.puro.fallo ?? { nivel: "puro" };
   };
   const correrIntegracion = () => {
+    // BEG-110: en modo impacto «seleccion» solo corre el subconjunto
+    // mapeado; en «completa» (sin cobertura) y sin impacto, la suite
+    // entera de siempre. El puro nunca se recorta (ver correrPuro).
+    const impacto = IMPACTO_SELECCION;
+    const subset = impacto?.modo === "seleccion" ? impacto.subsetPorFichero : null;
+    const adjuntarOmitidas = () => {
+      if (impacto?.modo === "seleccion") {
+        niveles.integracion.impacto_omitidas = impacto.omitidas;
+      }
+    };
     if (!comp.disponible) {
-      niveles.integracion = nivelBloqueado("integracion", manifiesto, comp);
+      const nSubset = subset
+        ? [...subset.values()].reduce((acc, s) => acc + s.size, 0)
+        : null;
+      niveles.integracion = nivelBloqueado("integracion", manifiesto, comp, nSubset);
+      adjuntarOmitidas();
       bloqueada = true;
       return;
     }
-    niveles.integracion = ejecutarNivel("integracion", manifiesto, comp.bin);
+    niveles.integracion = ejecutarNivel("integracion", manifiesto, comp.bin, subset);
+    adjuntarOmitidas();
     if (niveles.integracion.estado === "fallida") {
       falloReal = niveles.integracion.fallo ?? { nivel: "integracion" };
     }
@@ -896,6 +1158,9 @@ function unaCorrida(manifiesto, comp, numCorrida) {
         "integracion", manifiesto,
         "no se ejecutó porque el nivel puro falló (la integración se detiene ante el primer fallo útil)",
       );
+      if (IMPACTO_SELECCION?.modo === "seleccion") {
+        niveles.integracion.impacto_omitidas = IMPACTO_SELECCION.omitidas;
+      }
     } else {
       correrIntegracion();
     }
@@ -922,6 +1187,7 @@ function unaCorrida(manifiesto, comp, numCorrida) {
     niveles,
     fallo_real: falloReal,
   };
+  if (IMPACTO_SELECCION) informe.impacto = IMPACTO_SELECCION.paraInforme;
   informe.coste = construirCoste(informe, manifiesto);
   const codigo = falloReal ? 1 : (bloqueada ? 2 : 0);
   return { informe, codigo };
@@ -930,6 +1196,14 @@ function unaCorrida(manifiesto, comp, numCorrida) {
 function imprimirResumen(informe) {
   const b = informe.binario;
   console.log(`BEG-042 corrida ${informe.corrida} — nivel=${informe.nivel_pedido} binario=${b.disponible ? "presente" : "AUSENTE"} (${b.ruta})`);
+  if (informe.impacto) {
+    console.log(
+      `  impacto BEG-110: modo=${informe.impacto.modo} `
+      + `integracion_seleccionadas=${informe.impacto.seleccionadas_integracion.length} `
+      + `omitidas=${informe.impacto.omitidas.length} `
+      + `sin_cobertura=[${informe.impacto.sin_cobertura.join(", ")}]`,
+    );
+  }
   for (const [nombre, n] of Object.entries(informe.niveles)) {
     console.log(
       `  ${nombre}: estado=${n.estado} planificadas=${n.pruebas_planificadas} `
@@ -964,6 +1238,32 @@ function main() {
   } catch (e) {
     console.error(`error de manifiesto: ${e.message}`);
     process.exit(1);
+  }
+  // BEG-110: la selección se resuelve y se imprime ANTES de ejecutar
+  // nada (ni siquiera la comprobación del binario). Una sola vez por
+  // invocación, también con --veces.
+  if (SOLO_SELECCION && !IMPACTO_ACTIVO) {
+    console.error("error de impacto: --solo-seleccion requiere --diff o --ficheros");
+    process.exit(1);
+  }
+  if (IMPACTO_ACTIVO) {
+    if (NIVEL !== "todo") {
+      console.error("error de impacto: --diff/--ficheros no se combinan con --nivel; quita --nivel o quita el impacto");
+      process.exit(1);
+    }
+    try {
+      const tocados = resolverFicherosImpacto();
+      const mapa = cargarMapaImpacto(manifiesto);
+      IMPACTO_SELECCION = seleccionarImpacto(manifiesto, mapa, tocados);
+    } catch (e) {
+      console.error(`error de impacto: ${e.message}`);
+      process.exit(1);
+    }
+    imprimirImpacto(IMPACTO_SELECCION);
+    if (SOLO_SELECCION) {
+      console.log("  solo-seleccion: no se ejecuta ninguna prueba");
+      process.exit(0);
+    }
   }
   const comp = comprobarBinarioUnaVez();
   let codigoFinal = 0;
