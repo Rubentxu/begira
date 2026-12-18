@@ -107,6 +107,16 @@
 //! campo digest) y viaja en ambos formatos y en el paquete; tras
 //! reiniciar, recargar y recalcular da el mismo digest, y un
 //! fichero cuyo campo digest no coincide se lee como corrupto.
+//!
+//! Actor, medio y gesto separados (BEG-088): la procedencia de
+//! cada hallazgo, su reproducción conservada y cada prueba de
+//! regresión nombran los tres ejes por separado. La terminal se
+//! conserva como medio —nunca como gesto—: un hallazgo de
+//! `operator` propone el gesto de teclado en la terminal, y sin
+//! gesto observado la prueba declara que queda pendiente de
+//! identificarlo. Los borradores anteriores sin los tres ejes
+//! cargan derivándolos del canal histórico y su digest grabado
+//! se contrasta sobre la forma anterior antes de regrabar.
 
 #![allow(dead_code)]
 
@@ -117,6 +127,7 @@ use crate::evidence::json_string;
 use crate::findings::{fragments_json, FindingFacts, MarkSummary, SavedFinding};
 use crate::repetition::FindingKey;
 use crate::jsonwire::{parse_json, Json};
+use crate::uat::{Gesture, Medium, ObservedGesture};
 
 /// Esquema del borrador persistido/exportado.
 pub const SCHEMA: &str = "begira.proposal/1";
@@ -223,7 +234,34 @@ pub struct FindingProvenance {
     pub journey: String,
     pub step_id: String,
     pub channel: String,
+    /// Actor del gesto observado del hallazgo (BEG-088).
+    pub actor: String,
+    /// Medio del gesto observado: `terminal` se conserva como
+    /// medio, nunca como gesto (BEG-088).
+    pub medio: String,
+    /// Gesto observado del hallazgo; `None` si no quedó probado
+    /// un gesto único (sin gesto no hay prueba que repetir).
+    pub gesto: Option<String>,
     pub mark_ids: Vec<u64>,
+}
+
+impl FindingProvenance {
+    fn from_finding(f: &SavedFinding) -> Self {
+        let obs = f.gesto_observado;
+        FindingProvenance {
+            finding_id: f.id.clone(),
+            build: f.build.clone(),
+            created_at_ms: f.created_at_ms,
+            instance: f.instance.clone(),
+            journey: f.journey.clone(),
+            step_id: f.step_id.clone(),
+            channel: f.channel.clone(),
+            actor: obs.actor.as_str().to_string(),
+            medio: obs.medio.as_str().to_string(),
+            gesto: obs.gesto.map(|g| g.as_str().to_string()),
+            mark_ids: f.mark_ids.clone(),
+        }
+    }
 }
 
 /// Evidencia depurada de un hallazgo: solo lo que el hallazgo
@@ -241,15 +279,24 @@ pub struct EvidenceSection {
     pub pantalla_autorizada: Option<Vec<String>>,
 }
 
-/// Prueba de regresión propuesta para un canal: la cita del
-/// escenario aislado de BEG-026 para el teclado, o la propuesta
-/// ejecutable del propio canal (BEG-059) cuando no hay arnés
-/// citado. El escenario se ejecuta en su lab; el borrador no lo
-/// duplica. `canal` nombra el canal fino de la prueba tal como
-/// consta en el borrador.
+/// Prueba de regresión propuesta para un gesto observado: la
+/// cita del escenario aislado de BEG-026 para el teclado en la
+/// web, o la propuesta ejecutable del propio gesto (BEG-059)
+/// cuando no hay arnés citado. El escenario se ejecuta en su
+/// lab; el borrador no lo duplica. `canal` conserva el nombre
+/// histórico de la prueba (el gesto, o el canal legado si no
+/// hubo gesto); actor, medio y gesto van separados (BEG-088):
+/// la terminal es el medio, nunca el gesto.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegressionProposal {
     pub canal: String,
+    /// Actor del gesto que la prueba repite (BEG-088).
+    pub actor: String,
+    /// Medio del gesto que la prueba repite (BEG-088).
+    pub medio: String,
+    /// Gesto que la prueba repite; `None` si el hallazgo no
+    /// conservó un gesto único observado.
+    pub gesto: Option<String>,
     pub referencia: String,
     pub tarea: String,
     pub descripcion: String,
@@ -264,6 +311,9 @@ pub struct RegressionProposal {
 pub fn regression_proposal_beg026() -> RegressionProposal {
     RegressionProposal {
         canal: "teclado".to_string(),
+        actor: "operator".to_string(),
+        medio: "web".to_string(),
+        gesto: Some("teclado".to_string()),
         referencia: REGRESSION_REFERENCE.to_string(),
         tarea: "BEG-026".to_string(),
         descripcion: "Mismo escenario en contexto limpio y aislado (perfil nuevo, sin cookies ni storage heredados) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE), por el mismo canal de teclado real (Tab hasta el control + Enter): la regresión solo cuenta si la corregida alcanza el control y lo activa por teclado (contador de teclado == 1 y estado «vía teclado»). Un atajo por DOM no es sustituto válido del teclado.".to_string(),
@@ -278,97 +328,89 @@ pub fn regression_proposal_beg026() -> RegressionProposal {
     }
 }
 
-/// La prueba de regresión propuesta para un canal concreto
-/// (BEG-059, AC#3): cada hallazgo propone la prueba de SU canal,
-/// ejercida por ese mismo canal real. El teclado cita el
-/// escenario BEG-026; los demás canales proponen su prueba
-/// ejecutable sin citar un arnés que no existe para ellos. El
-/// canal declarado `operator` (vocabulario de BEG-008/BEG-058)
-/// propone el gesto fino registrado en el hallazgo, porque sin
-/// canal fino no hay un único gesto que probar.
-pub fn regression_proposal_for_channel(canal: &str) -> RegressionProposal {
-    match canal {
-        "teclado" | "keyboard" => {
-            let mut p = regression_proposal_beg026();
-            p.canal = canal.to_string();
-            p
-        }
-        "terminal" => RegressionProposal {
-            canal: canal.to_string(),
-            referencia: String::new(),
-            tarea: String::new(),
-            descripcion: format!(
-                "Prueba del canal terminal por la terminal real, en contexto limpio y aislado (sesión nueva, sin estado heredado) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la misma secuencia escrita en la terminal alcanza el control y surte efecto en ambas. Un atajo que salte la terminal real (p. ej. invocar la API interna sin pasar por ella) no es sustituto válido."
-            ),
-            pasos: vec![
+/// La prueba de regresión propuesta para el gesto observado
+/// de un hallazgo (BEG-059, AC#3; BEG-088): cada hallazgo
+/// propone repetir SU gesto —mismo actor, mismo medio, mismo
+/// gesto material— ejercido de verdad. El teclado en la web
+/// cita el escenario BEG-026; la terminal se conserva como
+/// medio (gesto de teclado sobre la terminal real); ratón,
+/// agente y lector proponen su prueba ejecutable sin citar un
+/// arnés que no existe para ellos. Sin gesto observado
+/// (`gesto: None`) no hay un único gesto que probar: la prueba
+/// lo declara y queda pendiente de identificarlo, nunca verde
+/// por defecto.
+pub fn regression_proposal_for_gesture(obs: &ObservedGesture) -> RegressionProposal {
+    let actor = obs.actor.as_str().to_string();
+    let medio = obs.medio.as_str().to_string();
+    let gesto = obs.gesto.map(|g| g.as_str().to_string());
+    let canal = gesto
+        .clone()
+        .unwrap_or_else(|| obs.actor.as_str().to_string());
+    let base = |descripcion: String, pasos: Vec<String>| RegressionProposal {
+        canal: canal.clone(),
+        actor: actor.clone(),
+        medio: medio.clone(),
+        gesto: gesto.clone(),
+        referencia: String::new(),
+        tarea: String::new(),
+        descripcion,
+        pasos,
+        hallazgo_ensayo: String::new(),
+        informe: String::new(),
+    };
+    match (obs.medio, obs.gesto) {
+        (Medium::Web, Some(Gesture::Keyboard)) => regression_proposal_beg026(),
+        (Medium::Terminal, Some(Gesture::Keyboard)) => base(
+            "Prueba del gesto de teclado por la terminal real (medio terminal, actor persona), en contexto limpio y aislado (sesión nueva, sin estado heredado) sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la misma secuencia escrita en la terminal alcanza el control y surte efecto en ambas. Un atajo que salte la terminal real (p. ej. invocar la API interna sin pasar por ella) no es sustituto válido.".to_string(),
+            vec![
                 "Reproducir la variante defectuosa por terminal real (PTY) y comprobar ROJO: escribir en la terminal la secuencia o comando que ejerce la acción y contrastar la salida/estado con lo observado en el hallazgo (la acción no surte efecto).".to_string(),
                 "Aplicar la corrección y repetir exactamente la misma secuencia por la misma terminal real: comprobar VERDE (la terminal alcanza el control y la acción se completa con la salida esperada).".to_string(),
                 "Declarar inválido cualquier atajo sin la terminal real (p. ej. llamar la función interna directamente): no cuenta como regresión superada.".to_string(),
             ],
-            hallazgo_ensayo: String::new(),
-            informe: String::new(),
-        },
-        "raton" | "mouse" => RegressionProposal {
-            canal: canal.to_string(),
-            referencia: String::new(),
-            tarea: String::new(),
-            descripcion: format!(
-                "Prueba del canal ratón con puntero real, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si el mismo gesto de puntero alcanza el control y lo activa en ambas. Un atajo por DOM (click programático) no es sustituto válido del puntero."
-            ),
-            pasos: vec![
+        ),
+        (_, Some(Gesture::Mouse)) => base(
+            "Prueba del gesto de ratón con puntero real, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si el mismo gesto de puntero alcanza el control y lo activa en ambas. Un atajo por DOM (click programático) no es sustituto válido del puntero.".to_string(),
+            vec![
                 "Reproducir la variante defectuosa con puntero real y comprobar ROJO: mover el puntero hasta el control y hacer clic; contrastar el resultado con lo observado en el hallazgo (el control no se alcanza o no se activa).".to_string(),
                 "Aplicar la corrección y repetir el mismo gesto de puntero real: comprobar VERDE (el control se alcanza y se activa con el mismo clic).".to_string(),
                 "Declarar inválido cualquier atajo sin puntero real (p. ej. click programático por DOM): no cuenta como regresión superada.".to_string(),
             ],
-            hallazgo_ensayo: String::new(),
-            informe: String::new(),
-        },
-        "agente" | "agent" => RegressionProposal {
-            canal: canal.to_string(),
-            referencia: String::new(),
-            tarea: String::new(),
-            descripcion: format!(
-                "Prueba del canal agente ejecutando de verdad la acción anunciada por su herramienta, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la acción anunciada se ejecuta y alcanza el control en ambas. Anunciar sin ejecutar no cuenta como prueba del canal."
-            ),
-            pasos: vec![
-                "Reproducir la variante defectuosa por el canal agente y comprobar ROJO: que la herramienta anuncie y ejecute la misma acción del hallazgo; contrastar el resultado (el control no se alcanza o la acción no surte efecto).".to_string(),
+        ),
+        (_, Some(Gesture::AgentTool)) => base(
+            "Prueba del gesto agente ejecutando de verdad la acción anunciada por su herramienta, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la acción anunciada se ejecuta y alcanza el control en ambas. Anunciar sin ejecutar no cuenta como prueba del gesto.".to_string(),
+            vec![
+                "Reproducir la variante defectuosa por el gesto agente y comprobar ROJO: que la herramienta anuncie y ejecute la misma acción del hallazgo; contrastar el resultado (el control no se alcanza o la acción no surte efecto).".to_string(),
                 "Aplicar la corrección y repetir la misma acción ejecutada por el agente: comprobar VERDE (la acción alcanza el control y se completa).".to_string(),
                 "Declarar inválido un anuncio sin ejecución: no cuenta como regresión superada.".to_string(),
             ],
-            hallazgo_ensayo: String::new(),
-            informe: String::new(),
-        },
-        "operator" => RegressionProposal {
-            canal: canal.to_string(),
-            referencia: String::new(),
-            tarea: String::new(),
-            descripcion: format!(
-                "Prueba del canal declarado operator con el gesto fino registrado en el hallazgo (ratón o teclado real, según el canal fino conservado en el borrador), en contexto limpio y aislado sobre la variante defectuosa (ROJO) y la corregida (VERDE): el canal declarado agrupa ratón y teclado, así que la regresión se ejerce con el gesto fino del hallazgo, sin sustituirlo por un atajo."
-            ),
-            pasos: vec![
-                "Identificar el gesto fino del hallazgo (ratón o teclado) en los canales y procedencias de este borrador.".to_string(),
+        ),
+        (_, Some(Gesture::ScreenReader)) => base(
+            "Prueba del gesto lector por ese mismo gesto real, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la misma acción ejercida por el lector alcanza el control en ambas variantes. Un atajo que salte el gesto real no es sustituto válido.".to_string(),
+            vec![
+                "Reproducir la variante defectuosa ejerciendo la acción por el gesto lector real y comprobar ROJO, contrastando con lo observado en el hallazgo.".to_string(),
+                "Aplicar la corrección y repetir la misma acción por el gesto lector real: comprobar VERDE.".to_string(),
+                "Declarar inválido cualquier atajo sin el gesto real: no cuenta como regresión superada.".to_string(),
+            ],
+        ),
+        (_, None) => base(
+            "Sin gesto observado en el hallazgo no hay un único gesto que repetir: esta prueba queda pendiente de identificar actor, medio y gesto del hallazgo antes de poder contrastar la variante defectuosa (ROJO) y la corregida (VERDE). Ningún atajo sin el gesto real cuenta como regresión superada.".to_string(),
+            vec![
+                "Identificar el actor, el medio y el gesto observados del hallazgo en la procedencia de este borrador.".to_string(),
                 "Reproducir la variante defectuosa con ese gesto real y comprobar ROJO; aplicar la corrección, repetir el mismo gesto y comprobar VERDE.".to_string(),
-                "Declarar inválido cualquier atajo sin el gesto fino real: no cuenta como regresión superada.".to_string(),
+                "Declarar inválido cualquier atajo sin el gesto real: no cuenta como regresión superada.".to_string(),
             ],
-            hallazgo_ensayo: String::new(),
-            informe: String::new(),
-        },
-        otro => RegressionProposal {
-            canal: otro.to_string(),
-            referencia: String::new(),
-            tarea: String::new(),
-            descripcion: format!(
-                "Prueba del canal {otro} por ese mismo canal real, en contexto limpio y aislado sobre la variante defectuosa (ROJO esperado) y la corregida (VERDE): la regresión solo cuenta si la misma acción ejercida por el canal {otro} alcanza el control en ambas variantes. Un atajo que salte el canal real no es sustituto válido."
-            ),
-            pasos: vec![
-                format!("Reproducir la variante defectuosa ejerciendo la acción por el canal {otro} real y comprobar ROJO, contrastando con lo observado en el hallazgo."),
-                format!("Aplicar la corrección y repetir la misma acción por el canal {otro} real: comprobar VERDE."),
-                "Declarar inválido cualquier atajo sin el canal real: no cuenta como regresión superada.".to_string(),
-            ],
-            hallazgo_ensayo: String::new(),
-            informe: String::new(),
-        },
+        ),
     }
+}
+
+/// Compatibilidad con la entrada histórica por cadena de canal
+/// (BEG-059): deriva actor/medio/gesto con la regla única de
+/// [`ObservedGesture::from_channel_str`] —en particular, el
+/// canal declarado `operator` propone el gesto de teclado en la
+/// terminal y la cadena `terminal` se lee como medio— y delega
+/// en [`regression_proposal_for_gesture`].
+pub fn regression_proposal_for_channel(canal: &str) -> RegressionProposal {
+    regression_proposal_for_gesture(&ObservedGesture::from_channel_str(canal))
 }
 
 /// Reproducción conservada de un hallazgo dentro del borrador
@@ -380,6 +422,11 @@ pub fn regression_proposal_for_channel(canal: &str) -> RegressionProposal {
 pub struct ReproductionSection {
     pub finding_id: String,
     pub canal: String,
+    /// Actor, medio y gesto observados del hallazgo (BEG-088),
+    /// separados junto a la cadena histórica de canal.
+    pub actor: String,
+    pub medio: String,
+    pub gesto: Option<String>,
     pub pasos: Vec<String>,
 }
 
@@ -604,16 +651,7 @@ fn make_draft(
     }
     let hallazgos: Vec<FindingProvenance> = ordered
         .iter()
-        .map(|f| FindingProvenance {
-            finding_id: f.id.clone(),
-            build: f.build.clone(),
-            created_at_ms: f.created_at_ms,
-            instance: f.instance.clone(),
-            journey: f.journey.clone(),
-            step_id: f.step_id.clone(),
-            channel: f.channel.clone(),
-            mark_ids: f.mark_ids.clone(),
-        })
+        .map(FindingProvenance::from_finding)
         .collect();
     let evidencia_depurada: Vec<EvidenceSection> = ordered
         .iter()
@@ -634,15 +672,38 @@ fn make_draft(
             f.reproduccion.clone().map(|pasos| ReproductionSection {
                 finding_id: f.id.clone(),
                 canal: f.channel.clone(),
+                actor: f.gesto_observado.actor.as_str().to_string(),
+                medio: f.gesto_observado.medio.as_str().to_string(),
+                gesto: f
+                    .gesto_observado
+                    .gesto
+                    .map(|g| g.as_str().to_string()),
                 pasos,
             })
         })
         .collect();
-    // Una prueba por canal presente (BEG-059, AC#3); la principal
-    // es la del primer canal, como citaba el formato BEG-027.
-    let pruebas_por_canal: Vec<RegressionProposal> = canales
+    // Una prueba por gesto observado presente (BEG-059, AC#3;
+    // BEG-088): distinta triple actor/medio/gesto, distinta
+    // prueba —un teclado en la web y un teclado en la terminal
+    // no son el mismo gesto—. La principal es la del primer
+    // gesto, como citaba el formato BEG-027. El canal de los
+    // hechos observados solo aporta su prueba si ningún
+    // hallazgo la traía ya.
+    let mut triples: Vec<ObservedGesture> = Vec::new();
+    for f in &ordered {
+        if !triples.contains(&f.gesto_observado) {
+            triples.push(f.gesto_observado);
+        }
+    }
+    if let Some(h) = &observado {
+        let obs = ObservedGesture::from_channel_str(&h.channel);
+        if !triples.contains(&obs) {
+            triples.push(obs);
+        }
+    }
+    let pruebas_por_canal: Vec<RegressionProposal> = triples
         .iter()
-        .map(|c| regression_proposal_for_channel(c))
+        .map(regression_proposal_for_gesture)
         .collect();
     let prueba_regresion = pruebas_por_canal
         .first()
@@ -800,7 +861,15 @@ impl DraftProposal {
     /// recalcular da el mismo digest; cualquier cambio en la
     /// selección lo cambia y exige una revisión nueva.
     pub fn digest(&self) -> String {
-        fnv1a_hex(&self.render_json(""))
+        fnv1a_hex(&self.render_json("", true))
+    }
+
+    /// Digest sobre la forma anterior a BEG-088 (sin los ejes
+    /// actor/medio/gesto): solo lo usa la lectura de un fichero
+    /// legado para comprobar su digest grabado antes de
+    /// regrabarlo ya con los tres ejes.
+    fn digest_legado(&self) -> String {
+        fnv1a_hex(&self.render_json("", false))
     }
 
     /// JSON único del borrador: es a la vez el formato persistido
@@ -811,10 +880,10 @@ impl DraftProposal {
     /// permiso explícito y digest aprobado; no ocurre aquí.
     pub fn to_json(&self) -> String {
         let digest = self.digest();
-        self.render_json(&format!(",\"digest\":{}", json_string(&digest)))
+        self.render_json(&format!(",\"digest\":{}", json_string(&digest)), true)
     }
 
-    fn render_json(&self, digest_field: &str) -> String {
+    fn render_json(&self, digest_field: &str, con_gesto: bool) -> String {
         let esperado = match &self.comportamiento_esperado {
             Some(c) => json_string(c),
             None => "null".to_string(),
@@ -860,11 +929,28 @@ impl DraftProposal {
                 )
             })
             .collect();
-        fn regresion_json(p: &RegressionProposal) -> String {
+        fn gesto_opt_json(gesto: &Option<String>) -> String {
+            match gesto {
+                Some(g) => json_string(g),
+                None => "null".to_string(),
+            }
+        }
+        let regresion_json = |p: &RegressionProposal| -> String {
             let pasos: Vec<String> = p.pasos.iter().map(|s| json_string(s)).collect();
+            let ejes = if con_gesto {
+                format!(
+                    ",\"actor\":{},\"medio\":{},\"gesto\":{}",
+                    json_string(&p.actor),
+                    json_string(&p.medio),
+                    gesto_opt_json(&p.gesto)
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "{{\"canal\":{},\"referencia\":{},\"tarea\":{},\"descripcion\":{},\"pasos\":[{}],\"hallazgo_ensayo\":{},\"informe\":{}}}",
+                "{{\"canal\":{}{},\"referencia\":{},\"tarea\":{},\"descripcion\":{},\"pasos\":[{}],\"hallazgo_ensayo\":{},\"informe\":{}}}",
                 json_string(&p.canal),
+                ejes,
                 json_string(&p.referencia),
                 json_string(&p.tarea),
                 json_string(&p.descripcion),
@@ -872,7 +958,7 @@ impl DraftProposal {
                 json_string(&p.hallazgo_ensayo),
                 json_string(&p.informe),
             )
-        }
+        };
         let regresion = regresion_json(&self.prueba_regresion);
         let pruebas: Vec<String> = self
             .pruebas_por_canal
@@ -891,10 +977,21 @@ impl DraftProposal {
             .reproducciones
             .iter()
             .map(|r| {
+                let ejes = if con_gesto {
+                    format!(
+                        ",\"actor\":{},\"medio\":{},\"gesto\":{}",
+                        json_string(&r.actor),
+                        json_string(&r.medio),
+                        gesto_opt_json(&r.gesto)
+                    )
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{{\"finding_id\":{},\"canal\":{},\"pasos\":{}}}",
+                    "{{\"finding_id\":{},\"canal\":{}{},\"pasos\":{}}}",
                     json_string(&r.finding_id),
                     json_string(&r.canal),
+                    ejes,
                     strings_json(&r.pasos)
                 )
             })
@@ -930,8 +1027,18 @@ impl DraftProposal {
             .hallazgos
             .iter()
             .map(|h| {
+                let ejes = if con_gesto {
+                    format!(
+                        ",\"actor\":{},\"medio\":{},\"gesto\":{}",
+                        json_string(&h.actor),
+                        json_string(&h.medio),
+                        gesto_opt_json(&h.gesto)
+                    )
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{{\"finding_id\":{},\"build\":{},\"created_at_ms\":{},\"instance\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"mark_ids\":{}}}",
+                    "{{\"finding_id\":{},\"build\":{},\"created_at_ms\":{},\"instance\":{},\"journey\":{},\"step_id\":{},\"channel\":{}{},\"mark_ids\":{}}}",
                     json_string(&h.finding_id),
                     json_string(&h.build),
                     h.created_at_ms,
@@ -939,6 +1046,7 @@ impl DraftProposal {
                     json_string(&h.journey),
                     json_string(&h.step_id),
                     json_string(&h.channel),
+                    ejes,
                     u64s_json(&h.mark_ids),
                 )
             })
@@ -1028,7 +1136,14 @@ impl DraftProposal {
             out.push_str("Ningún hallazgo autorizó su reproducción: ninguna sección.\n");
         } else {
             for r in &self.reproducciones {
-                out.push_str(&format!("### Hallazgo {} (canal {})\n\n", r.finding_id, r.canal));
+                out.push_str(&format!(
+                    "### Hallazgo {} (canal {}, actor {}, medio {}, gesto {})\n\n",
+                    r.finding_id,
+                    r.canal,
+                    r.actor,
+                    r.medio,
+                    r.gesto.as_deref().unwrap_or("sin_gesto_observado")
+                ));
                 for (i, s) in r.pasos.iter().enumerate() {
                     out.push_str(&format!("{}. {}\n", i + 1, s));
                 }
@@ -1093,7 +1208,13 @@ impl DraftProposal {
         ));
         out.push_str("\n### Pruebas por canal\n\n");
         for p in &self.pruebas_por_canal {
-            out.push_str(&format!("#### Canal {}\n\n", p.canal));
+            out.push_str(&format!(
+                "#### Canal {} (actor {}, medio {}, gesto {})\n\n",
+                p.canal,
+                p.actor,
+                p.medio,
+                p.gesto.as_deref().unwrap_or("sin_gesto_observado")
+            ));
             out.push_str(&format!("{}\n\n", p.descripcion));
             for (i, s) in p.pasos.iter().enumerate() {
                 out.push_str(&format!("{}. {}\n", i + 1, s));
@@ -1126,8 +1247,16 @@ impl DraftProposal {
         out.push_str("\n## Procedencia de los hallazgos\n\n");
         for h in &self.hallazgos {
             out.push_str(&format!(
-                "- {} (build {}, caso {}, paso {}, canal {}, creado {} ms, instancia {})\n",
-                h.finding_id, h.build, h.journey, h.step_id, h.channel, h.created_at_ms,
+                "- {} (build {}, caso {}, paso {}, canal {}, actor {}, medio {}, gesto {}, creado {} ms, instancia {})\n",
+                h.finding_id,
+                h.build,
+                h.journey,
+                h.step_id,
+                h.channel,
+                h.actor,
+                h.medio,
+                h.gesto.as_deref().unwrap_or("sin_gesto_observado"),
+                h.created_at_ms,
                 h.instance
             ));
         }
@@ -1179,7 +1308,8 @@ impl DraftProposal {
         let regresion_obj = jget(obj, "prueba_regresion")
             .and_then(|v| v.as_object())
             .ok_or_else(corrupt)?;
-        let prueba_regresion = jregresion(regresion_obj)?;
+        let (prueba_regresion, legado_principal) = jregresion(regresion_obj)?;
+        let mut legado = legado_principal;
         // BEG-059 tolerante con ficheros anteriores: sin
         // `pruebas_por_canal` la principal hace de única; sin
         // `reproducciones` ni `versiones_app`, listas vacías.
@@ -1187,13 +1317,20 @@ impl DraftProposal {
             Some(Json::Arr(items)) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(jregresion(item.as_object().ok_or_else(corrupt)?)?);
+                    let (prueba, es_legado) =
+                        jregresion(item.as_object().ok_or_else(corrupt)?)?;
+                    legado = legado || es_legado;
+                    out.push(prueba);
                 }
                 out
             }
             Some(_) => return Err(ProposalError::Corrupt),
             None => vec![prueba_regresion.clone()],
         };
+        let (reproducciones, legado_repro) = jreproducciones(obj)?;
+        legado = legado || legado_repro;
+        let (hallazgos, legado_hallazgos) = jhallazgos(obj)?;
+        legado = legado || legado_hallazgos;
         let draft = DraftProposal {
             id,
             titulo: jstr(obj, "titulo").ok_or_else(corrupt)?,
@@ -1205,23 +1342,28 @@ impl DraftProposal {
             pasos_minimos: jstrs(obj, "pasos_minimos").ok_or_else(corrupt)?,
             pasos_minimos_origen: pasos_origen,
             evidencia_depurada: jevidencia(obj)?,
-            reproducciones: jreproducciones(obj)?,
+            reproducciones,
             prueba_regresion,
             pruebas_por_canal,
             referencias_codigo: jmostradas(obj)?,
             referencias_codigo_omitidas: jomitidas(obj)?,
             causa_clase,
             causa_clave,
-            hallazgos: jhallazgos(obj)?,
+            hallazgos,
             requiere_revision: jbool(obj, "requiere_revision").ok_or_else(corrupt)?,
             motivos_revision: jstrs(obj, "motivos_revision").ok_or_else(corrupt)?,
         };
         // BEG-079: el digest persistido, si lo hay, debe ser el
         // de esta selección; sin digest (fichero anterior) se
-        // acepta y se acuña al regrabar.
+        // acepta y se acuña al regrabar. BEG-088: un fichero
+        // legado sin los tres ejes se contrasta contra su digest
+        // sobre la forma anterior (`digest_legado`), nunca contra
+        // una aceptación libre: si tampoco coincide, es corrupto.
         match jget(obj, "digest") {
             Some(Json::Str(grabado)) => {
-                if *grabado != draft.digest() {
+                if *grabado != draft.digest()
+                    && !(legado && *grabado == draft.digest_legado())
+                {
                     return Err(ProposalError::Corrupt);
                 }
             }
@@ -1435,27 +1577,82 @@ fn jomitidas(obj: &[(String, Json)]) -> Result<Vec<CodeRefOmitted>, ProposalErro
     Ok(out)
 }
 
-/// Parsea una prueba de regresión (principal o por canal). Los
+/// Parsea los tres ejes actor/medio/gesto de un objeto (BEG-088).
+/// Devuelve la triple y si es legado (los tres ejes ausentes, a
+/// derivar de la cadena histórica indicada). Un eje presente
+/// pero fuera del vocabulario —o solo algunos ejes— es corrupto.
+fn jejes(
+    obj: &[(String, Json)],
+    canal_legado: &str,
+) -> Result<(ObservedGesture, bool), ProposalError> {
+    let corrupt = || ProposalError::Corrupt;
+    match (jget(obj, "actor"), jget(obj, "medio"), jget(obj, "gesto")) {
+        (None, None, None) => {
+            Ok((ObservedGesture::from_channel_str(canal_legado), true))
+        }
+        (Some(Json::Str(a)), Some(Json::Str(m)), g) => {
+            let actor =
+                crate::uat::Channel::parse_actor(a).ok_or_else(corrupt)?;
+            let medio = Medium::parse(m).ok_or_else(corrupt)?;
+            let gesto = match g {
+                Some(Json::Null) => None,
+                Some(Json::Str(s)) => {
+                    Some(Gesture::parse(s).ok_or_else(corrupt)?)
+                }
+                _ => return Err(ProposalError::Corrupt),
+            };
+            Ok((
+                ObservedGesture {
+                    actor,
+                    medio,
+                    gesto,
+                },
+                false,
+            ))
+        }
+        _ => Err(ProposalError::Corrupt),
+    }
+}
+
+fn gesto_str(obs: &ObservedGesture) -> Option<String> {
+    obs.gesto.map(|g| g.as_str().to_string())
+}
+
+/// Parsea una prueba de regresión (principal o por gesto). Los
 /// ficheros anteriores a BEG-059 no llevan `canal`: se entiende
-/// teclado, y su referencia debe ser la del escenario BEG-026,
-/// como exigía el formato BEG-027. Un canal sin arnés citado
-/// lleva referencia vacía declarada.
-fn jregresion(obj: &[(String, Json)]) -> Result<RegressionProposal, ProposalError> {
+/// teclado en la web, y su referencia debe ser la del escenario
+/// BEG-026, como exigía el formato BEG-027. Un gesto sin arnés
+/// citado lleva referencia vacía declarada. Los anteriores a
+/// BEG-088 no llevan los tres ejes (`legado = true`): se derivan
+/// de `canal`.
+fn jregresion(
+    obj: &[(String, Json)],
+) -> Result<(RegressionProposal, bool), ProposalError> {
     let corrupt = || ProposalError::Corrupt;
     let canal = jstr(obj, "canal").unwrap_or_else(|| "teclado".to_string());
     let referencia = jstr(obj, "referencia").ok_or_else(corrupt)?;
-    if canal == "teclado" && referencia != REGRESSION_REFERENCE {
+    let (obs, legado) = jejes(obj, &canal)?;
+    if obs.medio == Medium::Web
+        && obs.gesto == Some(Gesture::Keyboard)
+        && referencia != REGRESSION_REFERENCE
+    {
         return Err(ProposalError::Corrupt);
     }
-    Ok(RegressionProposal {
-        canal,
-        referencia,
-        tarea: jstr(obj, "tarea").ok_or_else(corrupt)?,
-        descripcion: jstr(obj, "descripcion").ok_or_else(corrupt)?,
-        pasos: jstrs(obj, "pasos").ok_or_else(corrupt)?,
-        hallazgo_ensayo: jstr(obj, "hallazgo_ensayo").unwrap_or_default(),
-        informe: jstr(obj, "informe").unwrap_or_default(),
-    })
+    Ok((
+        RegressionProposal {
+            canal,
+            actor: obs.actor.as_str().to_string(),
+            medio: obs.medio.as_str().to_string(),
+            gesto: gesto_str(&obs),
+            referencia,
+            tarea: jstr(obj, "tarea").ok_or_else(corrupt)?,
+            descripcion: jstr(obj, "descripcion").ok_or_else(corrupt)?,
+            pasos: jstrs(obj, "pasos").ok_or_else(corrupt)?,
+            hallazgo_ensayo: jstr(obj, "hallazgo_ensayo").unwrap_or_default(),
+            informe: jstr(obj, "informe").unwrap_or_default(),
+        },
+        legado,
+    ))
 }
 
 fn jversiones_app(obj: &[(String, Json)]) -> Result<Vec<Option<String>>, ProposalError> {
@@ -1476,35 +1673,50 @@ fn jversiones_app(obj: &[(String, Json)]) -> Result<Vec<Option<String>>, Proposa
     }
 }
 
-fn jreproducciones(obj: &[(String, Json)]) -> Result<Vec<ReproductionSection>, ProposalError> {
+fn jreproducciones(
+    obj: &[(String, Json)],
+) -> Result<(Vec<ReproductionSection>, bool), ProposalError> {
     let corrupt = || ProposalError::Corrupt;
     match jget(obj, "reproducciones") {
         Some(Json::Arr(items)) => {
             let mut out = Vec::with_capacity(items.len());
+            let mut legado = false;
             for item in items {
                 let r = item.as_object().ok_or_else(corrupt)?;
+                let canal = jstr(r, "canal").unwrap_or_default();
+                let (obs, es_legado) = jejes(r, &canal)?;
+                legado = legado || es_legado;
                 out.push(ReproductionSection {
                     finding_id: jstr(r, "finding_id").ok_or_else(corrupt)?,
-                    canal: jstr(r, "canal").unwrap_or_default(),
+                    canal,
+                    actor: obs.actor.as_str().to_string(),
+                    medio: obs.medio.as_str().to_string(),
+                    gesto: gesto_str(&obs),
                     pasos: jstrs(r, "pasos").ok_or_else(corrupt)?,
                 });
             }
-            Ok(out)
+            Ok((out, legado))
         }
         Some(_) => Err(ProposalError::Corrupt),
-        None => Ok(Vec::new()),
+        None => Ok((Vec::new(), false)),
     }
 }
 
-fn jhallazgos(obj: &[(String, Json)]) -> Result<Vec<FindingProvenance>, ProposalError> {
+fn jhallazgos(
+    obj: &[(String, Json)],
+) -> Result<(Vec<FindingProvenance>, bool), ProposalError> {
     let corrupt = || ProposalError::Corrupt;
     let items = match jget(obj, "hallazgos") {
         Some(Json::Arr(items)) => items,
         _ => return Err(ProposalError::Corrupt),
     };
     let mut out = Vec::with_capacity(items.len());
+    let mut legado = false;
     for item in items {
         let h = item.as_object().ok_or_else(corrupt)?;
+        let channel = jstr(h, "channel").ok_or_else(corrupt)?;
+        let (obs, es_legado) = jejes(h, &channel)?;
+        legado = legado || es_legado;
         out.push(FindingProvenance {
             finding_id: jstr(h, "finding_id").ok_or_else(corrupt)?,
             build: jstr(h, "build").ok_or_else(corrupt)?,
@@ -1512,11 +1724,14 @@ fn jhallazgos(obj: &[(String, Json)]) -> Result<Vec<FindingProvenance>, Proposal
             instance: jstr(h, "instance").ok_or_else(corrupt)?,
             journey: jstr(h, "journey").ok_or_else(corrupt)?,
             step_id: jstr(h, "step_id").ok_or_else(corrupt)?,
-            channel: jstr(h, "channel").ok_or_else(corrupt)?,
+            channel,
+            actor: obs.actor.as_str().to_string(),
+            medio: obs.medio.as_str().to_string(),
+            gesto: gesto_str(&obs),
             mark_ids: ju64s(h, "mark_ids").ok_or_else(corrupt)?,
         });
     }
-    Ok(out)
+    Ok((out, legado))
 }
 
 /// Error del almacén local de borradores y de la entrega.
@@ -1636,7 +1851,15 @@ fn merge_draft_into(existing: &mut DraftProposal, incoming: &DraftProposal) {
         existing.pasos_minimos_origen = incoming.pasos_minimos_origen;
     }
     for p in &incoming.pruebas_por_canal {
-        if !existing.pruebas_por_canal.iter().any(|x| x.canal == p.canal) {
+        // BEG-088: la identidad de una prueba es su triple
+        // actor/medio/gesto, no solo la cadena `canal`: un
+        // teclado en la web y un teclado en la terminal coexisten.
+        if !existing.pruebas_por_canal.iter().any(|x| {
+            x.canal == p.canal
+                && x.actor == p.actor
+                && x.medio == p.medio
+                && x.gesto == p.gesto
+        }) {
             existing.pruebas_por_canal.push(p.clone());
         }
     }
@@ -1964,6 +2187,7 @@ mod tests {
             journey: "locate-project".to_string(),
             step_id: step_id.to_string(),
             channel: channel.to_string(),
+            gesto_observado: ObservedGesture::from_channel_str(channel),
             silent: false,
             mark_ids: vec![7],
             authorized_fragments: authorized.to_vec(),
@@ -2849,9 +3073,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // BEG-059 (AC#3): cada hallazgo propone la prueba de SU canal
-    // —terminal propone una de terminal real, teclado la de
-    // teclado de BEG-026— incluida en el borrador sin publicar.
+    // BEG-059 (AC#3) + BEG-088: cada hallazgo propone la prueba
+    // de SU gesto observado —terminal se conserva como medio
+    // (gesto de teclado en la terminal real), teclado en la web
+    // cita el escenario BEG-026— incluida sin publicar.
     #[test]
     fn each_channel_proposes_its_own_regression_test_without_publishing() {
         let term = full("finding-222-2-0", "0.1.0", "terminal", "exportar", 200);
@@ -2865,7 +3090,10 @@ mod tests {
         );
         let json = d.to_json();
         assert!(json.contains("\"pruebas_por_canal\":[{"), "lista por canal: {json}");
-        assert!(json.contains("\"canal\":\"terminal\""), "prueba de terminal: {json}");
+        assert!(
+            json.contains("\"prueba_regresion\":{\"canal\":\"teclado\",\"actor\":\"operator\",\"medio\":\"terminal\",\"gesto\":\"teclado\""),
+            "la prueba repite el gesto, con la terminal de medio: {json}"
+        );
         assert!(
             json.contains("terminal real"),
             "ejercida por la terminal real: {json}"
@@ -2909,10 +3137,88 @@ mod tests {
             None,
         );
         assert_eq!(both.len(), 1, "un solo borrador mixto");
+        // Mismo gesto (teclado), distinto medio: dos pruebas, no
+        // una sola —el medio forma parte del gesto repetido—.
+        assert_eq!(both[0].pruebas_por_canal.len(), 2, "una prueba por triple");
         let j = both[0].to_json();
         assert!(
-            j.contains("\"canal\":\"teclado\"") && j.contains("\"canal\":\"terminal\""),
-            "ambas pruebas por canal en el borrador único: {j}"
+            j.contains("\"medio\":\"web\"") && j.contains("\"medio\":\"terminal\""),
+            "ambas pruebas por gesto en el borrador único: {j}"
+        );
+    }
+
+    // BEG-088 (AC#1/AC#2): un hallazgo `operator` (el de la
+    // exportación real del laboratorio) propone repetir el
+    // gesto de teclado en la terminal —ya no una prueba de un
+    // canal agregado `operator`—; sin gesto observado la prueba
+    // declara que no hay gesto único que probar. Un borrador
+    // anterior a BEG-088 carga derivando los ejes y su digest
+    // grabado se contrasta sobre la forma anterior.
+    #[test]
+    fn operator_proposes_keyboard_in_terminal_and_legacy_draft_loads() {
+        let op = full("finding-333-3-0", "0.1.0", "operator", "exportar", 300);
+        let d = one(
+            &[ProposalInput {
+                finding: op,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        assert_eq!(d.prueba_regresion.actor, "operator");
+        assert_eq!(d.prueba_regresion.medio, "terminal");
+        assert_eq!(d.prueba_regresion.gesto.as_deref(), Some("teclado"));
+        assert_eq!(d.prueba_regresion.canal, "teclado");
+        assert_eq!(d.hallazgos[0].actor, "operator");
+        assert_eq!(d.hallazgos[0].medio, "terminal");
+        assert_eq!(d.hallazgos[0].gesto.as_deref(), Some("teclado"));
+        assert_eq!(d.reproducciones[0].medio, "terminal");
+        assert_eq!(d.reproducciones[0].gesto.as_deref(), Some("teclado"));
+
+        let incierto = full("finding-444-4-0", "0.1.0", "uncertain", "exportar", 400);
+        let d2 = one(
+            &[ProposalInput {
+                finding: incierto,
+                cause: confirmed(),
+            }],
+            &[],
+            None,
+        );
+        assert_eq!(d2.prueba_regresion.gesto, None, "sin gesto observado");
+        assert!(
+            d2.prueba_regresion.descripcion.contains("Sin gesto observado"),
+            "pendiente declarado: {}",
+            d2.prueba_regresion.descripcion
+        );
+
+        // Legado: mismo borrador en la forma anterior a BEG-088
+        // —sin los tres ejes y con el canal histórico `terminal`
+        // en las pruebas— y con su digest sobre esa forma. Carga
+        // derivando los ejes; si se toca el contenido, el digest
+        // no cuadra en ninguna de las dos formas y es corrupto.
+        let mut forma_legada = d.clone();
+        forma_legada.prueba_regresion.canal = "terminal".to_string();
+        for p in &mut forma_legada.pruebas_por_canal {
+            p.canal = "terminal".to_string();
+        }
+        let nueva = d.to_json();
+        let legado = nueva
+            .replace(",\"actor\":\"operator\",\"medio\":\"terminal\",\"gesto\":\"teclado\"", "")
+            .replace("\"canal\":\"teclado\"", "\"canal\":\"terminal\"")
+            .replace(
+                &format!(",\"digest\":\"{}\"", d.digest()),
+                &format!(",\"digest\":\"{}\"", forma_legada.digest_legado()),
+            );
+        assert!(!legado.contains("\"actor\":"), "sin ejes: {legado}");
+        let cargado = DraftProposal::from_json(&legado).unwrap();
+        assert_eq!(cargado.prueba_regresion.medio, "terminal");
+        assert_eq!(cargado.prueba_regresion.gesto.as_deref(), Some("teclado"));
+        assert_eq!(cargado.hallazgos[0].gesto.as_deref(), Some("teclado"));
+        let tocado = legado.replace("paso exportar", "paso alterado");
+        assert_eq!(
+            DraftProposal::from_json(&tocado).unwrap_err(),
+            ProposalError::Corrupt,
+            "contenido tocado con digest legado no coincide"
         );
     }
 

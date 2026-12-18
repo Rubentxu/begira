@@ -1,9 +1,12 @@
 {
   "schema": "begira.escenario-regresion/1",
-  "nota": "Escenario de prueba aprobado por separado del hallazgo (BEG-058): el ejecutor lo consume junto a la exportación real sin escribir nada dentro del JSON del hallazgo. La revisión efímera de la preview (BEG-053) no persiste en la exportación; el vínculo es identidad + canal.",
+  "nota": "Escenario de prueba aprobado por separado del hallazgo (BEG-058): el ejecutor lo consume junto a la exportación real sin escribir nada dentro del JSON del hallazgo. BEG-088: el vínculo separa actor, medio y gesto y fija el paso; los tres ejes igualan a los observados en el hallazgo exportado (operator/terminal/teclado).",
   "vinculo": {
-    "hallazgo_id": "finding-2632576-1797551696863196554-0",
-    "canal": "teclado"
+    "hallazgo_id": "finding-658820-1797583944292619291-0",
+    "actor": "operator",
+    "medio": "terminal",
+    "gesto": "teclado",
+    "step_id": "confirm-folder"
   },
   "pagina_defectuosa": "tests/pages/channel-form-bloqueado.html",
   "pagina_corregida": "tests/pages/channel-form-corregido.html",

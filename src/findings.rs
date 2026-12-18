@@ -51,6 +51,12 @@
 //! persiste (es efímera, por diseño): persiste el hallazgo ya
 //! guardado, con su selección y con la versión de Begira y la de
 //! la aplicación distinguidas.
+//!
+//! BEG-088: la procedencia exportada separa actor, medio y gesto
+//! del paso ([`ObservedGesture`]) junto al `channel` histórico,
+//! para que la regresión repita el mismo gesto observado en
+//! lugar de re-derivarlo de una sola cadena. Los ficheros
+//! anteriores sin los tres ejes cargan derivándolos de `channel`.
 
 #![allow(dead_code)]
 
@@ -59,7 +65,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::evidence::{json_string, Mark};
 use crate::jsonwire::{parse_json, Json};
-use crate::uat::{OutcomeKind, UatReport};
+use crate::uat::{Channel, Gesture, Medium, ObservedGesture, OutcomeKind, UatReport};
 
 /// Versión (build) del binario que acuña los hallazgos: la misma
 /// que imprime `begira version`. En los informes se emite como
@@ -289,6 +295,9 @@ impl PreviewError {
 pub struct FindingPreview {
     pub step_id: String,
     pub channel: String,
+    /// Gesto observado separado en actor/medio/gesto (BEG-088),
+    /// tomado del paso del informe UAT al construir la vista.
+    pub gesto_observado: ObservedGesture,
     pub build: String,
     /// Versión de Begira que acuña la previsualización (== `build`).
     pub begira_version: String,
@@ -331,10 +340,14 @@ impl FindingPreview {
             Some(v) => json_string(v),
             None => "null".to_string(),
         };
+        let (actor, medio, gesto) = self.gesto_observado.fields_json();
         format!(
-            "{{\"step_id\":{},\"channel\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"revision\":{},\"criterio\":{},\"hechos\":{},\"hipotesis_pendientes\":{},\"reproduccion\":{},\"journey\":{},\"silent\":{},\"marcas_disponibles\":{},\"lineas_pantalla_disponibles\":{},\"fragmentos_disponibles\":{},\"guardado\":\"requiere_eleccion_explicita\"}}",
+            "{{\"step_id\":{},\"channel\":{},\"actor\":{},\"medio\":{},\"gesto\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"revision\":{},\"criterio\":{},\"hechos\":{},\"hipotesis_pendientes\":{},\"reproduccion\":{},\"journey\":{},\"silent\":{},\"marcas_disponibles\":{},\"lineas_pantalla_disponibles\":{},\"fragmentos_disponibles\":{},\"guardado\":\"requiere_eleccion_explicita\"}}",
             json_string(&self.step_id),
             json_string(&self.channel),
+            actor,
+            medio,
+            gesto,
             json_string(&self.build),
             json_string(&self.begira_version),
             app_version,
@@ -489,6 +502,16 @@ pub fn build_preview(
     let mut canonical: Vec<String> = vec![
         step_id.to_string(),
         hechos.channel.clone(),
+        // BEG-088: la revisión efímera también liga los tres ejes
+        // del gesto observado (actor/medio/gesto) aprobados.
+        outcome.gesto_observado.actor.as_str().to_string(),
+        outcome.gesto_observado.medio.as_str().to_string(),
+        outcome
+            .gesto_observado
+            .gesto
+            .map(|g| g.as_str())
+            .unwrap_or("")
+            .to_string(),
         build.to_string(),
         app_version.unwrap_or("").to_string(),
         case_step.condition.clone(),
@@ -510,6 +533,7 @@ pub fn build_preview(
     Ok(FindingPreview {
         step_id: step_id.to_string(),
         channel: hechos.channel.clone(),
+        gesto_observado: outcome.gesto_observado,
         build: build.to_string(),
         begira_version: build.to_string(),
         app_version: app_version.map(str::to_string),
@@ -617,6 +641,11 @@ pub struct SavedFinding {
     pub journey: String,
     pub step_id: String,
     pub channel: String,
+    /// Actor, medio y gesto observados, separados (BEG-088):
+    /// viajan siempre en la procedencia exportada —no son un
+    /// fragmento autorizable—, para que la regresión pueda
+    /// repetir el mismo gesto sin re-derivar de `channel`.
+    pub gesto_observado: ObservedGesture,
     pub silent: bool,
     /// Ids de marcas de evidencia presentes al guardar (procedencia;
     /// solo números, nunca su contenido).
@@ -676,6 +705,7 @@ pub fn assemble_finding(
         journey: preview.journey.clone(),
         step_id: preview.step_id.clone(),
         channel: preview.channel.clone(),
+        gesto_observado: preview.gesto_observado,
         silent: preview.silent,
         mark_ids: marks.iter().map(|m| m.mark_id).collect(),
         authorized_fragments: authorized.to_vec(),
@@ -746,8 +776,9 @@ impl SavedFinding {
             Some(v) => json_string(v),
             None => "null".to_string(),
         };
+        let (actor, medio, gesto) = self.gesto_observado.fields_json();
         format!(
-            "{{\"schema\":{},\"id\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"created_at_ms\":{},\"instance\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"silent\":{},\"mark_ids\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"pantalla_lineas_no_guardadas\":{},\"criterio\":{},\"hechos\":{},\"hipotesis\":{},\"reproduccion\":{},\"marcas\":{},\"pantalla\":{},\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}",
+            "{{\"schema\":{},\"id\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"created_at_ms\":{},\"instance\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"actor\":{},\"medio\":{},\"gesto\":{},\"silent\":{},\"mark_ids\":{},\"authorized_fragments\":{},\"omitted_fragments\":{},\"pantalla_lineas_no_guardadas\":{},\"criterio\":{},\"hechos\":{},\"hipotesis\":{},\"reproduccion\":{},\"marcas\":{},\"pantalla\":{},\"informe_local\":true,\"publicado\":false,\"tareas_abiertas\":false}}",
             json_string(SCHEMA),
             json_string(&self.id),
             json_string(&self.build),
@@ -758,6 +789,9 @@ impl SavedFinding {
             json_string(&self.journey),
             json_string(&self.step_id),
             json_string(&self.channel),
+            actor,
+            medio,
+            gesto,
             self.silent,
             u64s_json(&self.mark_ids),
             fragments_json(&self.authorized_fragments),
@@ -779,8 +813,9 @@ impl SavedFinding {
             Some(v) => json_string(v),
             None => "null".to_string(),
         };
+        let (actor, medio, gesto) = self.gesto_observado.fields_json();
         format!(
-            "{{\"id\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"created_at_ms\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"authorized_fragments\":{},\"con_pantalla_autorizada\":{}}}",
+            "{{\"id\":{},\"build\":{},\"begira_version\":{},\"app_version\":{},\"created_at_ms\":{},\"journey\":{},\"step_id\":{},\"channel\":{},\"actor\":{},\"medio\":{},\"gesto\":{},\"authorized_fragments\":{},\"con_pantalla_autorizada\":{}}}",
             json_string(&self.id),
             json_string(&self.build),
             json_string(&self.build),
@@ -789,6 +824,9 @@ impl SavedFinding {
             json_string(&self.journey),
             json_string(&self.step_id),
             json_string(&self.channel),
+            actor,
+            medio,
+            gesto,
             fragments_json(&self.authorized_fragments),
             self.con_pantalla_autorizada(),
         )
@@ -815,6 +853,21 @@ impl SavedFinding {
         out.push_str(&format!("- Caso: {}\n", self.journey));
         out.push_str(&format!("- Paso: {}\n", self.step_id));
         out.push_str(&format!("- Canal: {}\n", self.channel));
+        out.push_str(&format!(
+            "- Actor del gesto observado: {}\n",
+            self.gesto_observado.actor.as_str()
+        ));
+        out.push_str(&format!(
+            "- Medio del gesto observado: {}\n",
+            self.gesto_observado.medio.as_str()
+        ));
+        out.push_str(&format!(
+            "- Gesto observado: {}\n",
+            self.gesto_observado
+                .gesto
+                .map(|g| g.as_str())
+                .unwrap_or("sin_gesto_observado")
+        ));
         out.push_str(&format!("- Creado (ms unix): {}\n", self.created_at_ms));
         out.push_str(&format!("- Instancia: {}\n", self.instance));
         if self.mark_ids.is_empty() {
@@ -933,6 +986,34 @@ impl SavedFinding {
             Some((lines, truncada)) => (Some(lines), truncada),
             None => (None, false),
         };
+        let channel = jstr(obj, "channel").ok_or(FindingError::Corrupt)?;
+        // BEG-088: los tres ejes del gesto observado viajan
+        // explícitos en los ficheros nuevos. Los anteriores a
+        // BEG-088 no los traen y se derivan de `channel` con la
+        // regla única de [`ObservedGesture::from_channel_str`];
+        // un eje presente pero fuera del vocabulario es corrupto.
+        let gesto_observado = match (jget(obj, "actor"), jget(obj, "medio"), jget(obj, "gesto")) {
+            (None, None, None) => ObservedGesture::from_channel_str(&channel),
+            (Some(Json::Str(a)), Some(Json::Str(m)), g) => {
+                let actor =
+                    Channel::parse_actor(a).ok_or(FindingError::Corrupt)?;
+                let medio =
+                    Medium::parse(m).ok_or(FindingError::Corrupt)?;
+                let gesto = match g {
+                    Some(Json::Null) => None,
+                    Some(Json::Str(s)) => {
+                        Some(Gesture::parse(s).ok_or(FindingError::Corrupt)?)
+                    }
+                    _ => return Err(FindingError::Corrupt),
+                };
+                ObservedGesture {
+                    actor,
+                    medio,
+                    gesto,
+                }
+            }
+            _ => return Err(FindingError::Corrupt),
+        };
         Ok(SavedFinding {
             id,
             build: jstr(obj, "build").ok_or(FindingError::Corrupt)?,
@@ -944,7 +1025,8 @@ impl SavedFinding {
             instance: jstr(obj, "instance").ok_or(FindingError::Corrupt)?,
             journey: jstr(obj, "journey").ok_or(FindingError::Corrupt)?,
             step_id: jstr(obj, "step_id").ok_or(FindingError::Corrupt)?,
-            channel: jstr(obj, "channel").ok_or(FindingError::Corrupt)?,
+            channel,
+            gesto_observado,
             silent: jbool(obj, "silent").ok_or(FindingError::Corrupt)?,
             mark_ids: ju64s(obj, "mark_ids").ok_or(FindingError::Corrupt)?,
             authorized_fragments: authorized,
@@ -1247,6 +1329,7 @@ mod tests {
                     outcome: OutcomeKind::Failure,
                     attribution: Some(Attribution::Autonomous),
                     reason: "screen_contradicts_condition".to_string(),
+                    gesto_observado: ObservedGesture::from_uat_channel(Channel::Operator),
                 },
                 StepOutcome {
                     step_id: "confirm-manifest",
@@ -1254,6 +1337,7 @@ mod tests {
                     outcome: OutcomeKind::NoEvidence,
                     attribution: None,
                     reason: "no_evidence".to_string(),
+                    gesto_observado: ObservedGesture::from_uat_channel(Channel::Operator),
                 },
             ],
             records: vec![UatRecord {
@@ -1562,6 +1646,48 @@ mod tests {
         let old = SavedFinding::from_json(&legacy).unwrap();
         assert_eq!(old.app_version, None);
         assert!(old.to_markdown().contains("Versión de la aplicación: sin declarar"));
+    }
+
+    // BEG-088 (AC#1/AC#3): la exportación lleva actor, medio y
+    // gesto separados; un fichero anterior sin los tres ejes se
+    // deriva de `channel` y uno con un eje fuera del vocabulario
+    // es corrupto, nunca un gesto inventado.
+    #[test]
+    fn export_carries_actor_medium_and_gesture_separately() {
+        let p = build_preview(&report(), Some("confirm-folder"), BUILD, None, &marks(), &screen_lines()).unwrap();
+        assert_eq!(
+            p.gesto_observado,
+            ObservedGesture::from_uat_channel(Channel::Operator)
+        );
+        let auth = select(&[Fragment::Hechos, Fragment::Reproduccion]);
+        let f = assemble_finding(&p, &auth, "inst-1", &marks(), &screen_lines(), 1_700_000_000_000).unwrap();
+        let json = f.to_json();
+        assert!(
+            json.contains("\"actor\":\"operator\"")
+                && json.contains("\"medio\":\"terminal\"")
+                && json.contains("\"gesto\":\"teclado\""),
+            "tres ejes en la exportación: {json}"
+        );
+        assert_eq!(
+            SavedFinding::from_json(&json).unwrap().gesto_observado,
+            f.gesto_observado
+        );
+        // Anterior a BEG-088: sin los tres ejes, se derivan.
+        let legacy = json
+            .replace("\"actor\":\"operator\",", "")
+            .replace("\"medio\":\"terminal\",", "")
+            .replace("\"gesto\":\"teclado\",", "");
+        assert_eq!(
+            SavedFinding::from_json(&legacy).unwrap().gesto_observado,
+            f.gesto_observado,
+            "legado derivado de channel: {legacy}"
+        );
+        // Eje presente pero fuera del vocabulario: corrupto.
+        let roto = json.replace("\"medio\":\"terminal\"", "\"medio\":\"canal-secreto\"");
+        assert_eq!(
+            SavedFinding::from_json(&roto).unwrap_err(),
+            FindingError::Corrupt
+        );
     }
 
     #[test]

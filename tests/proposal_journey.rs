@@ -520,7 +520,8 @@ fn successive_cli_drafts_keep_one_proposal_with_per_channel_tests() {
         "pasos-A-teclado",
         "pasos-B-terminal",
         "\"canal\":\"teclado\"",
-        "\"canal\":\"terminal\"",
+        "\"medio\":\"terminal\"",
+        "\"gesto\":\"teclado\"",
         "\"publicado\":false",
         "\"tareas_abiertas\":false",
     ] {
