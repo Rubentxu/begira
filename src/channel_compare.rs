@@ -12,19 +12,24 @@
 //! **realizada** (contador de ejecuciones observado); anunciada
 //! sin ejecutar jamás cuenta como éxito del canal.
 //!
-//! Comparación ([`compare`]): por operación produce el resultado
-//! de cada canal esperado —incluidos los canales sin prueba, que
-//! quedan `pendiente` aunque los demás funcionen— y discrepancias
+//! Comparación ([`compare`]): por operación **y versión**
+//! (BEG-096) produce el resultado de cada canal esperado
+//! —incluidos los canales sin prueba en esa versión, que quedan
+//! `pendiente` aunque los demás funcionen— y discrepancias
 //! tipadas: un teclado que no alcanza la operación mientras
 //! ratón/agente sí es `teclado_inalcanzable`, no un fallo global
-//! ni un éxito enmascarado. El `veredicto` es solo un resumen; la
-//! autoridad es el estado por canal. La paridad completa (BEG-039)
-//! exige todos los canales esperados acreditados en una misma
-//! versión: un conjunto sin éxitos conserva el fallo o la
-//! incertidumbre y la mezcla de versiones se declara, sin afirmar
-//! paridad. Un intento sin evidencia queda pendiente
-//! (`sin_evidencia`), distinto del fallo demostrado y del canal
-//! omitido sin intento.
+//! ni un éxito enmascarado. Cada grupo `(operacion, version)`
+//! es un [`OperationComparison`] en orden de primera aparición;
+//! dos versiones completas de la misma operación emiten dos
+//! grupos separados y un fallo en v2 nunca se presenta como un
+//! conjunto homogéneo con éxitos de v1. El `veredicto` es solo un
+//! resumen; la autoridad es el estado por canal. La paridad
+//! completa (BEG-039) exige todos los canales esperados
+//! acreditados en una misma versión —ahora por construcción del
+//! grupo—: un conjunto sin éxitos conserva el fallo o la
+//! incertidumbre, sin afirmar paridad. Un intento sin evidencia
+//! queda pendiente (`sin_evidencia`), distinto del fallo
+//! demostrado y del canal omitido sin intento.
 //!
 //! Silencio (BEG-008): con `silent=true` el canal agente nunca se
 //! acredita —aunque un intento declare ejecuciones, en sesión
@@ -339,11 +344,14 @@ impl ChannelResult {
     }
 }
 
-/// Comparación de una operación: todos los canales esperados, en
-/// el orden declarado, más sus discrepancias tipadas.
+/// Comparación de una operación en una versión (BEG-096): todos
+/// los canales esperados, en el orden declarado, más sus
+/// discrepancias tipadas. La misma operación comparada en dos
+/// versiones completas aparece como dos grupos, uno por versión.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationComparison {
     pub operacion: String,
+    pub version: String,
     pub canales: Vec<ChannelResult>,
     pub discrepancias: Vec<Discrepancy>,
     /// Resumen: `paridad_completa` (solo todos acreditados en una
@@ -373,8 +381,9 @@ impl OperationComparison {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"operacion\":{},\"veredicto\":{},\"canales\":[{}],\"discrepancias\":[{}]}}",
+            "{{\"operacion\":{},\"version\":{},\"veredicto\":{},\"canales\":[{}],\"discrepancias\":[{}]}}",
             json_string(&self.operacion),
+            json_string(&self.version),
             json_string(&self.veredicto),
             canales,
             discrepancias,
@@ -391,8 +400,22 @@ pub struct ComparisonReport {
 }
 
 impl ComparisonReport {
+    /// Primer grupo de la operación en orden de presentación
+    /// (BEG-096): si la operación se comparó en varias versiones,
+    /// hay un grupo por versión; este acceso devuelve el primero.
     pub fn operation(&self, operacion: &str) -> Option<&OperationComparison> {
         self.operaciones.iter().find(|o| o.operacion == operacion)
+    }
+
+    /// Grupo de una operación en una versión concreta (BEG-096).
+    pub fn operation_in_version(
+        &self,
+        operacion: &str,
+        version: &str,
+    ) -> Option<&OperationComparison> {
+        self.operaciones
+            .iter()
+            .find(|o| o.operacion == operacion && o.version == version)
     }
 
     pub fn to_json(&self) -> String {
@@ -426,21 +449,47 @@ pub fn default_channels() -> Vec<ChannelKind> {
     ]
 }
 
-fn validate(attempts: &[ChannelAttempt], expected: &[ChannelKind]) -> Result<(), CompareError> {
+/// Índice único por `(operacion, version, canal)` (BEG-096) y
+/// grupos `(operacion, version)` en orden de primera aparición.
+type IndiceConstruido<'a> = Result<
+    (
+        HashMap<(&'a str, &'a str, ChannelKind), &'a ChannelAttempt>,
+        Vec<(&'a str, &'a str)>,
+    ),
+    CompareError,
+>;
+
+/// Índice único por `(operacion, version, canal)` construido en
+/// una sola pasada (BEG-096), validando en la misma pasada:
+/// campos vacíos, coherencia de evidencia de herramienta y los
+/// duplicados reales (mismo intento, o mismo canal para la misma
+/// operación **y versión**). Devuelve el índice sin copiar las
+/// cadenas de los intentos y los grupos `(operacion, version)` en
+/// orden de primera aparición. El defecto de canal no esperado se
+/// difiere hasta el fin de la pasada para conservar la precedencia
+/// histórica: cualquier error de validación gana sobre él.
+fn build_index<'a>(
+    attempts: &'a [ChannelAttempt],
+    expected: &[ChannelKind],
+) -> IndiceConstruido<'a> {
     if attempts.is_empty() {
         return Err(CompareError::EmptyAttempts);
     }
     if expected.is_empty() {
         return Err(CompareError::EmptyExpected);
     }
-    let mut seen_expected = HashSet::new();
+    let mut expected_set: HashSet<ChannelKind> = HashSet::with_capacity(expected.len());
     for canal in expected {
-        if !seen_expected.insert(*canal) {
+        if !expected_set.insert(*canal) {
             return Err(CompareError::DuplicateExpectedChannel);
         }
     }
-    let mut intentos = HashSet::new();
-    let mut por_operacion: HashSet<(String, ChannelKind)> = HashSet::new();
+    let mut intentos: HashSet<&str> = HashSet::with_capacity(attempts.len());
+    let mut indice: HashMap<(&str, &str, ChannelKind), &ChannelAttempt> =
+        HashMap::with_capacity(attempts.len());
+    let mut orden: Vec<(&str, &str)> = Vec::new();
+    let mut grupo: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut intento_en_canal_no_esperado: Option<CompareError> = None;
     for a in attempts {
         if a.operacion.trim().is_empty() {
             return Err(CompareError::EmptyField("operacion_vacia"));
@@ -463,14 +512,27 @@ fn validate(attempts: &[ChannelAttempt], expected: &[ChannelKind]) -> Result<(),
             (_, Some(_)) => return Err(CompareError::ToolEvidenceOnNonAgent),
             (_, None) => {}
         }
-        if !intentos.insert(a.intento.clone()) {
+        if !intentos.insert(a.intento.as_str()) {
             return Err(CompareError::DuplicateAttempt);
         }
-        if !por_operacion.insert((a.operacion.clone(), a.canal)) {
+        let clave = (a.operacion.as_str(), a.version.as_str(), a.canal);
+        if indice.insert(clave, a).is_some() {
             return Err(CompareError::DuplicateChannelForOperation);
         }
+        if !expected_set.contains(&a.canal) && intento_en_canal_no_esperado.is_none() {
+            intento_en_canal_no_esperado =
+                Some(CompareError::EmptyField("intento_en_canal_no_esperado"));
+        }
+        let grupo_clave = (a.operacion.as_str(), a.version.as_str());
+        if let std::collections::hash_map::Entry::Vacant(entrada) = grupo.entry(grupo_clave) {
+            entrada.insert(orden.len());
+            orden.push(grupo_clave);
+        }
     }
-    Ok(())
+    if let Some(error) = intento_en_canal_no_esperado {
+        return Err(error);
+    }
+    Ok((indice, orden))
 }
 
 fn channel_result(
@@ -568,7 +630,9 @@ fn verdict(canales: &[ChannelResult], discrepancias: &[Discrepancy]) -> String {
     }
 }
 
-/// Compara los intentos por operación y canal esperado. Un
+/// Compara los intentos por operación, versión y canal esperado
+/// (BEG-096): un índice único construido en una pasada resuelve
+/// cada canal en tiempo constante, sin rebuscar por grupo. Un
 /// intento en un canal no esperado es un defecto de la petición:
 /// se declara (`intento_en_canal_no_esperado`), no se ignora.
 pub fn compare(
@@ -576,27 +640,15 @@ pub fn compare(
     expected: &[ChannelKind],
     silent: bool,
 ) -> Result<ComparisonReport, CompareError> {
-    validate(attempts, expected)?;
-    // Operaciones en orden de primera aparición; intentos de un
-    // canal no esperado abortan (nada se pierde en silencio).
-    let mut orden: Vec<String> = Vec::new();
-    let mut indice: HashMap<String, usize> = HashMap::new();
-    for a in attempts {
-        if !expected.contains(&a.canal) {
-            return Err(CompareError::EmptyField("intento_en_canal_no_esperado"));
-        }
-        if !indice.contains_key(&a.operacion) {
-            indice.insert(a.operacion.clone(), orden.len());
-            orden.push(a.operacion.clone());
-        }
-    }
+    // Grupos `(operacion, version)` en orden de primera aparición;
+    // intentos de un canal no esperado abortan (nada se pierde en
+    // silencio).
+    let (indice, orden) = build_index(attempts, expected)?;
     let mut operaciones = Vec::with_capacity(orden.len());
-    for operacion in &orden {
+    for &(operacion, version) in &orden {
         let mut canales: Vec<ChannelResult> = Vec::with_capacity(expected.len());
         for canal in expected {
-            let intento = attempts
-                .iter()
-                .find(|a| a.operacion == *operacion && a.canal == *canal);
+            let intento = indice.get(&(operacion, version, *canal)).copied();
             canales.push(channel_result(*canal, intento, silent));
         }
         let mut discrepancias: Vec<Discrepancy> = Vec::new();
@@ -614,7 +666,7 @@ pub fn compare(
                 ChannelState::Pendiente => discrepancias.push(Discrepancy {
                     tipo: DiscrepancyKind::CanalPendiente,
                     canal: c.canal,
-                    operacion: operacion.clone(),
+                    operacion: operacion.to_string(),
                     detalle: detalle(
                         "sin intento en este canal; pendiente aunque otros canales funcionen",
                     ),
@@ -623,7 +675,7 @@ pub fn compare(
                     discrepancias.push(Discrepancy {
                         tipo: DiscrepancyKind::AgentePendientePorSilencio,
                         canal: c.canal,
-                        operacion: operacion.clone(),
+                        operacion: operacion.to_string(),
                         detalle: detalle(
                             "sesion silenciosa: herramienta no invocada ni acreditada",
                         ),
@@ -633,7 +685,7 @@ pub fn compare(
                     discrepancias.push(Discrepancy {
                         tipo: DiscrepancyKind::AgenteAnunciadoNoEjecutado,
                         canal: c.canal,
-                        operacion: operacion.clone(),
+                        operacion: operacion.to_string(),
                         detalle: detalle(
                             "herramienta anunciada sin ejecucion realizada acreditada; no cuenta como exito",
                         ),
@@ -649,7 +701,7 @@ pub fn compare(
                     discrepancias.push(Discrepancy {
                         tipo,
                         canal: c.canal,
-                        operacion: operacion.clone(),
+                        operacion: operacion.to_string(),
                         detalle: detalle(
                             "fallo demostrado en este canal; la operacion no se acredita aqui",
                         ),
@@ -658,7 +710,7 @@ pub fn compare(
                 ChannelState::SinEvidencia => discrepancias.push(Discrepancy {
                     tipo: DiscrepancyKind::CanalSinEvidencia,
                     canal: c.canal,
-                    operacion: operacion.clone(),
+                    operacion: operacion.to_string(),
                     detalle: detalle(
                         "intento presente sin evidencia acreditada; pendiente, no fallo demostrado ni canal omitido",
                     ),
@@ -666,11 +718,13 @@ pub fn compare(
                 _ => {}
             }
         }
-        // Mezcla de versiones (BEG-039): con todos los canales
-        // acreditados, la paridad exige una misma versión; si las
-        // versiones difieren, la mezcla es la discrepancia. En
-        // cualquier caso cada canal conserva su versión propia en
-        // su resultado.
+        // Diario de mezcla de versiones (BEG-039): con todos los
+        // canales acreditados, la paridad exige una misma versión.
+        // Desde BEG-096 el grupo es por `(operacion, version)`, así
+        // que los canales presentes comparten versión por
+        // construcción y esta comprobación queda como diario
+        // defensivo: si alguna vez difirieran, la mezcla se
+        // declararía aquí en vez de afirmar paridad.
         if canales.iter().all(|c| c.estado == ChannelState::ProbadoOk) {
             if let Some(referencia) = canales.iter().find_map(|c| c.version.as_ref()) {
                 let mut distintas: Vec<String> =
@@ -683,7 +737,7 @@ pub fn compare(
                             discrepancias.push(Discrepancy {
                                 tipo: DiscrepancyKind::VersionesDistintas,
                                 canal: c.canal,
-                                operacion: operacion.clone(),
+                                operacion: operacion.to_string(),
                                 detalle: format!(
                                     "operacion={} canal={} estado={} version={} mezcla de versiones en la operacion: {}",
                                     operacion,
@@ -700,7 +754,8 @@ pub fn compare(
         }
         let veredicto = verdict(&canales, &discrepancias);
         operaciones.push(OperationComparison {
-            operacion: operacion.clone(),
+            operacion: operacion.to_string(),
+            version: version.to_string(),
             canales,
             discrepancias,
             veredicto,
@@ -724,12 +779,15 @@ mod tests {
         resultado: OutcomeKind,
         herramienta: Option<AgentToolEvidence>,
     ) -> ChannelAttempt {
+        // Misma versión por defecto (BEG-096): el grupo se forma
+        // por `(operacion, version)`; quien necesite otra versión
+        // la fija explícitamente sobre el intento devuelto.
         ChannelAttempt {
             operacion: "exportar-png".to_string(),
             canal,
             intento: id.to_string(),
             actor: format!("actor-{id}"),
-            version: format!("version-{id}"),
+            version: "v1".to_string(),
             resultado,
             evidencia: format!("evidencia-{id}"),
             herramienta,
@@ -778,15 +836,14 @@ mod tests {
         assert!(op.discrepancias.iter().any(|d| {
             d.tipo == DiscrepancyKind::TecladoInalcanzable && d.canal == ChannelKind::Keyboard
         }));
-        // Cada canal conserva intento, actor y versión propios.
+        // Cada canal conserva intento, actor y evidencia propios;
+        // la versión es la del grupo (BEG-096).
         let json = report.to_json();
         for needle in [
             "\"intento\":\"raton-1\"",
             "teclado-1",
             "agente-1",
-            "version-raton-1",
-            "version-teclado-1",
-            "version-agente-1",
+            "\"version\":\"v1\"",
             "actor-raton-1",
             "\"herramienta_anunciada\":true",
             "\"ejecuciones_herramienta\":1",
@@ -1106,8 +1163,71 @@ mod tests {
 
     #[test]
     fn mezcla_versiones_no_es_paridad_aunque_todo_ok() {
-        // intento() da a cada canal una versión propia distinta:
-        // acreditados pero en versiones distintas no hay paridad.
+        // BEG-096: canales acreditados pero repartidos entre v1 y
+        // v2 ya no forman un solo conjunto: se emiten dos grupos
+        // `(operacion, version)`, ninguno con paridad completa.
+        // Se conserva el invariante BEG-039 (sin paridad); cambia
+        // la representación, de un grupo `versiones_distintas` a
+        // dos grupos `incompleta_pendiente` separados por versión.
+        let mut teclado_v2 = intento(
+            ChannelKind::Keyboard,
+            "teclado-1",
+            OutcomeKind::Success,
+            None,
+        );
+        teclado_v2.version = "v2".to_string();
+        let attempts = vec![
+            intento(ChannelKind::Mouse, "raton-1", OutcomeKind::Success, None),
+            teclado_v2,
+            agente_ok(),
+        ];
+        let report = compare(&attempts, &default_channels(), false).unwrap();
+        assert_eq!(report.operaciones.len(), 2);
+        let v1 = report.operation_in_version("exportar-png", "v1").unwrap();
+        let v2 = report.operation_in_version("exportar-png", "v2").unwrap();
+        assert_ne!(v1.veredicto, "paridad_completa");
+        assert_ne!(v2.veredicto, "paridad_completa");
+        assert_eq!(v1.veredicto, "incompleta_pendiente");
+        assert_eq!(v2.veredicto, "incompleta_pendiente");
+        assert_eq!(
+            v1.channel(ChannelKind::Keyboard).unwrap().estado,
+            ChannelState::Pendiente
+        );
+        assert_eq!(
+            v2.channel(ChannelKind::Keyboard).unwrap().estado,
+            ChannelState::ProbadoOk
+        );
+        assert_eq!(
+            v2.channel(ChannelKind::Mouse).unwrap().estado,
+            ChannelState::Pendiente
+        );
+    }
+
+    #[test]
+    fn dos_versiones_completas_emiten_dos_grupos() {
+        // AC2/BEG-096: v1 completa en éxito y v2 completa con el
+        // teclado en fallo son dos grupos; el índice por
+        // (operacion, version, canal) no los mezcla ni los
+        // rechaza como duplicados.
+        let mut raton_v2 = intento(ChannelKind::Mouse, "raton-2", OutcomeKind::Success, None);
+        let mut teclado_v2 = intento(
+            ChannelKind::Keyboard,
+            "teclado-2",
+            OutcomeKind::Failure,
+            None,
+        );
+        let mut agente_v2 = intento(
+            ChannelKind::Agent,
+            "agente-2",
+            OutcomeKind::Success,
+            Some(AgentToolEvidence {
+                anunciada: true,
+                ejecuciones: 1,
+            }),
+        );
+        for attempt in [&mut raton_v2, &mut teclado_v2, &mut agente_v2] {
+            attempt.version = "v2".to_string();
+        }
         let attempts = vec![
             intento(ChannelKind::Mouse, "raton-1", OutcomeKind::Success, None),
             intento(
@@ -1117,17 +1237,207 @@ mod tests {
                 None,
             ),
             agente_ok(),
+            raton_v2,
+            teclado_v2,
+            agente_v2,
         ];
         let report = compare(&attempts, &default_channels(), false).unwrap();
-        let op = report.operation("exportar-png").unwrap();
-        assert_eq!(op.veredicto, "versiones_distintas");
-        assert!(op
+        assert_eq!(report.operaciones.len(), 2);
+        let orden: Vec<(&str, &str)> = report
+            .operaciones
+            .iter()
+            .map(|o| (o.operacion.as_str(), o.version.as_str()))
+            .collect();
+        assert_eq!(orden, vec![("exportar-png", "v1"), ("exportar-png", "v2")]);
+        let v1 = report.operation_in_version("exportar-png", "v1").unwrap();
+        let v2 = report.operation_in_version("exportar-png", "v2").unwrap();
+        assert_eq!(v1.veredicto, "paridad_completa");
+        assert!(v1.discrepancias.is_empty());
+        assert_eq!(v2.veredicto, "discrepancia_teclado");
+        assert_eq!(
+            v2.channel(ChannelKind::Keyboard)
+                .unwrap()
+                .intento
+                .as_deref(),
+            Some("teclado-2")
+        );
+        assert_eq!(
+            v2.channel(ChannelKind::Keyboard).unwrap().estado,
+            ChannelState::ProbadoFallo
+        );
+        // `operation` devuelve el primer grupo en orden de
+        // presentación; el segundo se alcanza por versión.
+        assert_eq!(report.operation("exportar-png").unwrap().version, "v1");
+        let json = report.to_json();
+        assert_eq!(json.matches(r#""veredicto":"paridad_completa""#).count(), 1);
+        assert_eq!(
+            json.matches(r#""veredicto":"discrepancia_teclado""#)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn fallo_en_v2_junto_a_exitos_de_v1_no_es_conjunto_homogeneo() {
+        // AC2/BEG-096: el fallo de teclado es de v2; en v1 el
+        // teclado queda pendiente (sin intento en v1), no fallido.
+        let mut teclado_v2 = intento(
+            ChannelKind::Keyboard,
+            "teclado-v2",
+            OutcomeKind::Failure,
+            None,
+        );
+        teclado_v2.version = "v2".to_string();
+        let attempts = vec![
+            intento(ChannelKind::Mouse, "raton-1", OutcomeKind::Success, None),
+            agente_ok(),
+            teclado_v2,
+        ];
+        let report = compare(&attempts, &default_channels(), false).unwrap();
+        assert_eq!(report.operaciones.len(), 2);
+        let v1 = report.operation_in_version("exportar-png", "v1").unwrap();
+        let v2 = report.operation_in_version("exportar-png", "v2").unwrap();
+        assert_eq!(
+            v1.channel(ChannelKind::Keyboard).unwrap().estado,
+            ChannelState::Pendiente
+        );
+        assert!(!v1
             .discrepancias
             .iter()
-            .any(|d| d.tipo == DiscrepancyKind::VersionesDistintas));
-        assert!(op
-            .canales
+            .any(|d| d.tipo == DiscrepancyKind::TecladoInalcanzable));
+        assert_eq!(v1.veredicto, "incompleta_pendiente");
+        assert_eq!(
+            v2.channel(ChannelKind::Keyboard).unwrap().estado,
+            ChannelState::ProbadoFallo
+        );
+        assert!(v2
+            .discrepancias
             .iter()
-            .all(|c| c.estado == ChannelState::ProbadoOk));
+            .any(|d| d.tipo == DiscrepancyKind::TecladoInalcanzable));
+        assert_eq!(v2.veredicto, "fallo_sin_exitos");
+        assert_ne!(v1.veredicto, "paridad_completa");
+        assert_ne!(v2.veredicto, "paridad_completa");
+    }
+
+    #[test]
+    fn duplicado_real_misma_version_sigue_siendo_error() {
+        // BEG-096: el duplicado real (misma operación, versión y
+        // canal) se mantiene; el mismo canal en otra versión no
+        // es duplicado (verificado en los tests de dos versiones).
+        let duplicado = vec![
+            intento(ChannelKind::Mouse, "raton-1", OutcomeKind::Success, None),
+            intento(ChannelKind::Mouse, "raton-2", OutcomeKind::Failure, None),
+        ];
+        assert_eq!(
+            compare(&duplicado, &default_channels(), false),
+            Err(CompareError::DuplicateChannelForOperation)
+        );
+        let mut otra_version = intento(ChannelKind::Mouse, "raton-2", OutcomeKind::Failure, None);
+        otra_version.version = "v2".to_string();
+        let dos_versiones = vec![
+            intento(ChannelKind::Mouse, "raton-1", OutcomeKind::Success, None),
+            otra_version,
+        ];
+        let report = compare(&dos_versiones, &default_channels(), false).unwrap();
+        assert_eq!(report.operaciones.len(), 2);
+    }
+
+    #[test]
+    fn orden_de_presentacion_es_por_grupo_y_canales_por_declaracion() {
+        // AC1/BEG-096: el orden de grupos es el de primera
+        // aparición de cada (operacion, version) entrelazada, y
+        // los canales de cada grupo siguen el orden declarado
+        // aunque los intentos lleguen en otro orden.
+        fn intento_en(op: &str, version: &str, canal: ChannelKind, id: &str) -> ChannelAttempt {
+            let mut a = intento(
+                canal,
+                id,
+                OutcomeKind::Success,
+                (canal == ChannelKind::Agent).then_some(AgentToolEvidence {
+                    anunciada: true,
+                    ejecuciones: 1,
+                }),
+            );
+            a.operacion = op.to_string();
+            a.version = version.to_string();
+            a
+        }
+        let attempts = vec![
+            intento_en("op-a", "v2", ChannelKind::Agent, "a2-agente"),
+            intento_en("op-b", "v1", ChannelKind::Mouse, "b1-raton"),
+            intento_en("op-a", "v2", ChannelKind::Mouse, "a2-raton"),
+            intento_en("op-a", "v1", ChannelKind::Keyboard, "a1-teclado"),
+            intento_en("op-a", "v2", ChannelKind::Keyboard, "a2-teclado"),
+        ];
+        let report = compare(&attempts, &default_channels(), false).unwrap();
+        let orden: Vec<(&str, &str)> = report
+            .operaciones
+            .iter()
+            .map(|o| (o.operacion.as_str(), o.version.as_str()))
+            .collect();
+        assert_eq!(orden, vec![("op-a", "v2"), ("op-b", "v1"), ("op-a", "v1")]);
+        let grupo_a2 = report.operation_in_version("op-a", "v2").unwrap();
+        let canales: Vec<ChannelKind> = grupo_a2.canales.iter().map(|c| c.canal).collect();
+        assert_eq!(canales, default_channels());
+        assert_eq!(
+            grupo_a2
+                .channel(ChannelKind::Mouse)
+                .unwrap()
+                .intento
+                .as_deref(),
+            Some("a2-raton")
+        );
+        assert_eq!(
+            grupo_a2
+                .channel(ChannelKind::Agent)
+                .unwrap()
+                .intento
+                .as_deref(),
+            Some("a2-agente")
+        );
+    }
+
+    #[test]
+    fn muchos_grupos_se_indexan_sin_mezclar() {
+        // Escala funcional (AC1): 500 operaciones x 2 versiones
+        // completas = 1000 grupos resueltos por el índice único.
+        let mut attempts = Vec::with_capacity(500 * 2 * 3);
+        for i in 0..500 {
+            for version in ["v1", "v2"] {
+                for (canal, sufijo) in [
+                    (ChannelKind::Mouse, "raton"),
+                    (ChannelKind::Keyboard, "teclado"),
+                    (ChannelKind::Agent, "agente"),
+                ] {
+                    let mut a = intento(
+                        canal,
+                        &format!("op-{i}-{sufijo}-{version}"),
+                        OutcomeKind::Success,
+                        (canal == ChannelKind::Agent).then_some(AgentToolEvidence {
+                            anunciada: true,
+                            ejecuciones: 1,
+                        }),
+                    );
+                    a.operacion = format!("op-{i}");
+                    a.version = version.to_string();
+                    attempts.push(a);
+                }
+            }
+        }
+        let report = compare(&attempts, &default_channels(), false).unwrap();
+        assert_eq!(report.operaciones.len(), 1000);
+        assert!(report
+            .operaciones
+            .iter()
+            .all(|o| o.veredicto == "paridad_completa"));
+        let ultimo = report.operation_in_version("op-499", "v2").unwrap();
+        assert_eq!(
+            ultimo
+                .channel(ChannelKind::Keyboard)
+                .unwrap()
+                .intento
+                .as_deref(),
+            Some("op-499-teclado-v2")
+        );
     }
 }

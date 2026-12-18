@@ -5,7 +5,8 @@
 //! misma versión; sin éxitos el veredicto conserva el fallo o la
 //! incertidumbre; sin evidencia (intento presente, `sin_evidencia`)
 //! se distingue del fallo demostrado (`probado_fallo`) y del canal
-//! omitido (`pendiente` sin intento).
+//! omitido (`pendiente` sin intento). BEG-096: la mezcla de
+//! versiones emite un grupo por versión, ninguno con paridad.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -50,9 +51,7 @@ fn linea(canal: &str, letra: char, version: &str) -> String {
     let (resultado, _) = libro(letra);
     let extra = if canal == "agente" {
         let ejecuciones = if letra == 'O' { 1 } else { 0 };
-        format!(
-            ",\"herramienta_anunciada\":true,\"ejecuciones_herramienta\":{ejecuciones}"
-        )
+        format!(",\"herramienta_anunciada\":true,\"ejecuciones_herramienta\":{ejecuciones}")
     } else {
         String::new()
     };
@@ -154,7 +153,10 @@ fn sin_evidencia_fallo_y_omision_son_tres_estados_distintos() {
     assert!(s.contains(r#""tipo":"canal_sin_evidencia""#), "{s}");
     assert!(!s.contains("inalcanzable"), "{s}");
     assert!(!s.contains("canal_pendiente"), "{s}");
-    assert!(s.contains(r#""veredicto":"sin_evidencia_sin_exitos""#), "{s}");
+    assert!(
+        s.contains(r#""veredicto":"sin_evidencia_sin_exitos""#),
+        "{s}"
+    );
 
     // Todo fallo demostrado: discrepancias de canal, sin paridad.
     let out = compare(&terna('F', 'F', 'F'));
@@ -166,7 +168,11 @@ fn sin_evidencia_fallo_y_omision_son_tres_estados_distintos() {
     assert!(s.contains(r#""veredicto":"fallo_sin_exitos""#), "{s}");
 
     // Canal omitido: pendiente sin intento, distinto de sin evidencia.
-    let stdin = format!("{}{}", linea("raton", 'O', "v1"), linea("agente", 'O', "v1"));
+    let stdin = format!(
+        "{}{}",
+        linea("raton", 'O', "v1"),
+        linea("agente", 'O', "v1")
+    );
     let out = compare(&stdin);
     assert_eq!(out.status.code(), Some(0));
     let s = stdout_of(&out);
@@ -183,6 +189,10 @@ fn sin_evidencia_fallo_y_omision_son_tres_estados_distintos() {
 fn mezcla_versiones_no_comparte_paridad() {
     // Los tres canales acreditados, pero teclado en otra versión:
     // no hay paridad satisfactoria porque no es la misma versión.
+    // BEG-096: la mezcla se emite como dos grupos por versión
+    // (v1 sin teclado, v2 solo teclado), ambos incompletos; se
+    // conserva el invariante «sin paridad» con la nueva
+    // representación separada, sin un conjunto homogéneo.
     let stdin = format!(
         "{}{}{}",
         linea("raton", 'O', "v1"),
@@ -197,9 +207,28 @@ fn mezcla_versiones_no_comparte_paridad() {
         String::from_utf8_lossy(&out.stderr)
     );
     let s = stdout_of(&out);
-    assert!(s.contains(r#""veredicto":"versiones_distintas""#), "{s}");
-    assert!(s.contains(r#""tipo":"versiones_distintas""#), "{s}");
+    assert_eq!(
+        s.matches(r#""veredicto":"incompleta_pendiente""#).count(),
+        2,
+        "{s}"
+    );
+    assert!(
+        s.contains(r#""operacion":"exportar-png","version":"v1""#),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#""operacion":"exportar-png","version":"v2""#),
+        "{s}"
+    );
     assert!(!s.contains("paridad_completa"), "{s}");
-    assert!(s.contains(r#""canal":"teclado","estado":"probado_ok""#), "{s}");
+    assert!(
+        s.contains(r#""canal":"teclado","estado":"probado_ok""#),
+        "{s}"
+    );
     assert!(s.contains(r#""version":"v2""#), "{s}");
+    // En el grupo v1 el teclado queda pendiente, no acreditado.
+    assert!(
+        s.contains(r#""canal":"teclado","estado":"pendiente","intento":null"#),
+        "{s}"
+    );
 }
