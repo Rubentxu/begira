@@ -1,0 +1,134 @@
+{
+  "schema_resultado": "begira.sesion-reproduccion/1",
+  "modo": "puro-sin-navegador",
+  "navegador_lanzado": false,
+  "declaracion": "reproducción pura desde el fixture versionado: sin navegador, sin red y sin subprocesos; se recomputa el veredicto de cada evento desde su payload y se contrasta con el registrado",
+  "fixture": {
+    "fichero": "sesion-fixture.json",
+    "ruta": "lab/105-sesion-fixture/sesion-fixture.json",
+    "sha256_fichero_antes": "b5189e516be029b90287198f16b1e515fd71ce75410d9538b2ab65e222430bfa",
+    "fixture_id": "beg105-sesion-puerta-026-058-1",
+    "sha256_fichero_despues": "b5189e516be029b90287198f16b1e515fd71ce75410d9538b2ab65e222430bfa",
+    "sin_cambios": true
+  },
+  "veredicto": "PASS",
+  "validacion_previa": {
+    "ok": true,
+    "motivos": []
+  },
+  "eventos_ejecutados": 4,
+  "eventos": [
+    {
+      "seq": 1,
+      "id": "puerta-pura-capturada",
+      "categoria": "puerta-corrida",
+      "canal": {
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado",
+        "historico": "operator"
+      },
+      "veredicto_registrado": "PASS",
+      "veredicto_reproducido": "PASS",
+      "coincide": true,
+      "campo": null,
+      "detalle": {
+        "puro": {
+          "estado": "ok",
+          "aprobadas_declaradas": 53,
+          "suma_ficheros_aprobadas": 53,
+          "fallidas_declaradas": 0,
+          "suma_ficheros_fallidas": 0
+        }
+      }
+    },
+    {
+      "seq": 2,
+      "id": "hallazgo-exportado-beg058",
+      "categoria": "hallazgo-exportado",
+      "canal": {
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado",
+        "historico": "operator"
+      },
+      "veredicto_registrado": "VALIDO",
+      "veredicto_reproducido": "VALIDO",
+      "coincide": true,
+      "campo": null,
+      "detalle": {
+        "id": "finding-658820-1797583944292619291-0",
+        "outcome": "no_evidence",
+        "step_id": "confirm-folder"
+      }
+    },
+    {
+      "seq": 3,
+      "id": "escenario-vinculado-beg058",
+      "categoria": "escenario-regresion",
+      "canal": {
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado"
+      },
+      "veredicto_registrado": "VALIDO",
+      "veredicto_reproducido": "VALIDO",
+      "coincide": true,
+      "campo": null,
+      "detalle": {
+        "vinculo": {
+          "hallazgo_id": "finding-658820-1797583944292619291-0",
+          "actor": "operator",
+          "medio": "terminal",
+          "gesto": "teclado",
+          "step_id": "confirm-folder"
+        }
+      }
+    },
+    {
+      "seq": 4,
+      "id": "regresion-beg058",
+      "categoria": "regresion-resultado",
+      "canal": {
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado",
+        "historico": "operator"
+      },
+      "veredicto_registrado": "PASS",
+      "veredicto_reproducido": "PASS",
+      "coincide": true,
+      "campo": null,
+      "detalle": {
+        "veredicto_fuente": "PASS",
+        "checks": 11,
+        "checks_ok": 11
+      }
+    }
+  ],
+  "primer_evento_divergente": null,
+  "veredicto_registrado_global": "PASS",
+  "veredicto_reproducido_global": "PASS",
+  "checks": [
+    {
+      "check": "evento 1 (puerta-pura-capturada): veredicto reproducido == registrado",
+      "ok": true,
+      "detalle": "registrado=PASS reproducido=PASS"
+    },
+    {
+      "check": "evento 2 (hallazgo-exportado-beg058): veredicto reproducido == registrado",
+      "ok": true,
+      "detalle": "registrado=VALIDO reproducido=VALIDO"
+    },
+    {
+      "check": "evento 3 (escenario-vinculado-beg058): veredicto reproducido == registrado",
+      "ok": true,
+      "detalle": "registrado=VALIDO reproducido=VALIDO"
+    },
+    {
+      "check": "evento 4 (regresion-beg058): veredicto reproducido == registrado",
+      "ok": true,
+      "detalle": "registrado=PASS reproducido=PASS"
+    }
+  ]
+}

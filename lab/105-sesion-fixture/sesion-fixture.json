@@ -1,0 +1,610 @@
+{
+  "schema": "begira.sesion-fixture/1",
+  "fixture_id": "beg105-sesion-puerta-026-058-1",
+  "nota": "Fixture de sesión BEG-105: composición ordenada de categorías ya exportadas y versionadas (puerta BEG-042, hallazgo y regresión BEG-058). El producto no exporta aún una sesión completa como tal; ver limitaciones en lab/105-sesion-fixture/README.md.",
+  "origen_sesion": {
+    "descripcion": "Sesión compuesta al capturar: corrida pura real de hoy (capturas/puerta-pura-capturada.json) seguida de la pareja hallazgo exportado/escenario vinculado y su resultado de regresión de lab/026-regresion (BEG-058), enlazados por identidad del hallazgo, paso y actor/medio/gesto.",
+    "fuentes": [
+      "lab/105-sesion-fixture/capturas/puerta-pura-capturada.json",
+      "lab/026-regresion/hallazgo-exportado.json",
+      "lab/026-regresion/escenario.json",
+      "lab/026-regresion/resultado.json"
+    ],
+    "limitaciones": [
+      "no existe exportación de sesión completa en el producto: el fixture compone categorías exportadas por separado",
+      "el hallazgo de BEG-058 es un artefacto sintético de laboratorio (locate-project/confirm-folder), no un defecto de campo",
+      "la reproducción es pura sobre los payloads: no reejecuta la puerta ni el navegador de BEG-026/BEG-058"
+    ]
+  },
+  "veredicto_registrado_global": "PASS",
+  "eventos": [
+    {
+      "seq": 1,
+      "id": "puerta-pura-capturada",
+      "categoria": "puerta-corrida",
+      "origen": {
+        "ruta": "lab/105-sesion-fixture/capturas/puerta-pura-capturada.json",
+        "selector": "informe completo de la corrida (nivel_pedido=puro)",
+        "sha256_fichero_fuente": "5d411745c7f8141cb31b93b86d3f051ed07d0e336f8c35530a866ee870e63205",
+        "comando_captura": "node lab/042-puertas/run-puertas.mjs --nivel puro --sin-registro --informe lab/105-sesion-fixture/capturas/puerta-pura-capturada.json"
+      },
+      "version": "BEG-042 corrida 1 generado_en=2026-12-18T15:11:22.730Z node=v25.9.0 nivel=puro union_puro=53",
+      "canal": {
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado",
+        "historico": "operator"
+      },
+      "payload": {
+        "tarea": "BEG-042",
+        "corrida": 1,
+        "generado_en": "2026-12-18T15:11:22.730Z",
+        "nivel_pedido": "puro",
+        "veces_pedidas": 1,
+        "equipo": {
+          "anfitrion": "bazzite-rubentxu",
+          "cpu": "Intel(R) Xeon(R) CPU E5-2682 v4 @ 2.50GHz",
+          "nucleos": 64,
+          "node": "v25.9.0",
+          "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+          "declaracion": "Mediciones de este equipo en esta corrida; no son tiempos de referencia de otra máquina."
+        },
+        "binario": {
+          "ruta": "/var/mnt/DiscoChino2-fast/cargo-targets/debug/begira",
+          "disponible": true,
+          "motivo": null,
+          "origen_ruta": "target-dir de cargo metadata (resuelto una vez)",
+          "comprobacion": "una vez al inicio de la corrida",
+          "duracion_comprobacion_ms": 42,
+          "sin_host_forzado": false
+        },
+        "union": {
+          "casos_node_unicos": 72,
+          "puro_planificados": 53,
+          "integracion_planificados": 19
+        },
+        "niveles": {
+          "puro": {
+            "estado": "ok",
+            "pruebas_planificadas": 53,
+            "pruebas_ejecutadas": 53,
+            "aprobadas": 53,
+            "fallidas": 0,
+            "bloqueadas": 0,
+            "duracion_ms": 432,
+            "ficheros": [
+              {
+                "fichero": "atspi-guide.test.mjs",
+                "planificadas": 6,
+                "ejecutadas": 6,
+                "aprobadas": 6,
+                "fallidas": 0,
+                "duracion_ms": null
+              },
+              {
+                "fichero": "ax-inspect.test.mjs",
+                "planificadas": 14,
+                "ejecutadas": 14,
+                "aprobadas": 14,
+                "fallidas": 0,
+                "duracion_ms": null
+              },
+              {
+                "fichero": "background.test.mjs",
+                "planificadas": 2,
+                "ejecutadas": 2,
+                "aprobadas": 2,
+                "fallidas": 0,
+                "duracion_ms": null
+              },
+              {
+                "fichero": "content.test.mjs",
+                "planificadas": 4,
+                "ejecutadas": 4,
+                "aprobadas": 4,
+                "fallidas": 0,
+                "duracion_ms": null
+              },
+              {
+                "fichero": "style-inspect.test.mjs",
+                "planificadas": 17,
+                "ejecutadas": 17,
+                "aprobadas": 17,
+                "fallidas": 0,
+                "duracion_ms": null
+              },
+              {
+                "fichero": "web-delegate.test.mjs",
+                "planificadas": 3,
+                "ejecutadas": 3,
+                "aprobadas": 3,
+                "fallidas": 0,
+                "duracion_ms": null
+              },
+              {
+                "fichero": "webmcp-content.test.mjs",
+                "planificadas": 6,
+                "ejecutadas": 6,
+                "aprobadas": 6,
+                "fallidas": 0,
+                "duracion_ms": null
+              },
+              {
+                "fichero": "webmcp.test.mjs",
+                "planificadas": 1,
+                "ejecutadas": 1,
+                "aprobadas": 1,
+                "fallidas": 0,
+                "duracion_ms": null
+              }
+            ],
+            "descubrimiento": {
+              "verificado": true,
+              "ficheros_comprobados": [
+                "atspi-guide.test.mjs",
+                "ax-inspect.test.mjs",
+                "background.test.mjs",
+                "content.test.mjs",
+                "style-inspect.test.mjs",
+                "web-delegate.test.mjs",
+                "webmcp-content.test.mjs",
+                "webmcp.test.mjs"
+              ],
+              "casos_por_fichero": {
+                "atspi-guide.test.mjs": 6,
+                "ax-inspect.test.mjs": 14,
+                "background.test.mjs": 12,
+                "content.test.mjs": 4,
+                "style-inspect.test.mjs": 17,
+                "web-delegate.test.mjs": 8,
+                "webmcp-content.test.mjs": 6,
+                "webmcp.test.mjs": 5
+              },
+              "duracion_ms": 188,
+              "reutilizado": false
+            }
+          }
+        },
+        "fallo_real": null
+      },
+      "huella_payload": "b9877b04029da2b441b787aa99ab3201f33b2ce40c6d52747c20ecfb8f0b55a0",
+      "veredicto_registrado": {
+        "veredicto": "PASS",
+        "detalle_fuente": {
+          "niveles": {
+            "puro": {
+              "estado": "ok",
+              "aprobadas": 53,
+              "fallidas": 0,
+              "bloqueadas": 0
+            }
+          },
+          "fallo_real": null
+        }
+      }
+    },
+    {
+      "seq": 2,
+      "id": "hallazgo-exportado-beg058",
+      "categoria": "hallazgo-exportado",
+      "origen": {
+        "ruta": "lab/026-regresion/hallazgo-exportado.json",
+        "selector": "JSON completo (finding show --format json, BEG-058)",
+        "sha256_fichero_fuente": "abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c"
+      },
+      "version": "schema=begira.finding/1 begira_version=0.1.0 app_version=ensayo-beg058-1.0 build=0.1.0",
+      "canal": {
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado",
+        "historico": "operator"
+      },
+      "payload": {
+        "schema": "begira.finding/1",
+        "id": "finding-658820-1797583944292619291-0",
+        "build": "0.1.0",
+        "begira_version": "0.1.0",
+        "app_version": "ensayo-beg058-1.0",
+        "created_at_ms": 1797583944292,
+        "instance": "begira-658820-1797583944207772840-0",
+        "journey": "locate-project",
+        "step_id": "confirm-folder",
+        "channel": "operator",
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado",
+        "silent": false,
+        "mark_ids": [],
+        "authorized_fragments": [
+          "hechos",
+          "hipotesis",
+          "reproduccion",
+          "marcas"
+        ],
+        "omitted_fragments": [
+          "criterio",
+          "pantalla"
+        ],
+        "pantalla_lineas_no_guardadas": 24,
+        "criterio": null,
+        "hechos": {
+          "channel": "operator",
+          "outcome": "no_evidence",
+          "attribution": null,
+          "reason": "awaiting_command",
+          "evidence_present": [],
+          "evidence_satisfied": null,
+          "hints_emitted_before": null,
+          "hints_emitted": 0,
+          "actions_emitted": 0,
+          "blocked_help_requests": 0,
+          "minimum_evidence_met": false
+        },
+        "hipotesis": [
+          "no_evidence_unconfirmed"
+        ],
+        "reproduccion": [
+          "Iniciar el caso «locate-project» en el canal operator (begira uat --start)",
+          "Recorrer los pasos en orden hasta «confirm-folder»: confirm-folder",
+          "Comprobar en pantalla la condición del paso «confirm-folder»",
+          "Contrastar el resultado con los hechos registrados de este hallazgo"
+        ],
+        "marcas": [],
+        "pantalla": null,
+        "informe_local": true,
+        "publicado": false,
+        "tareas_abiertas": false
+      },
+      "huella_payload": "bfa0151d6b351bff4fd8bfcba5748df69072025b8323bf39274c3258a7705d8b",
+      "veredicto_registrado": {
+        "veredicto": "VALIDO",
+        "detalle_fuente": {
+          "id": "finding-658820-1797583944292619291-0",
+          "outcome": "no_evidence",
+          "journey": "locate-project",
+          "step_id": "confirm-folder"
+        }
+      }
+    },
+    {
+      "seq": 3,
+      "id": "escenario-vinculado-beg058",
+      "categoria": "escenario-regresion",
+      "origen": {
+        "ruta": "lab/026-regresion/escenario.json",
+        "selector": "JSON completo (escenario aprobado por separado, BEG-058)",
+        "sha256_fichero_fuente": "5fb497bf5c568ca81c3f98a35faac434f34f012b5b78d818545b44b989d5c30c"
+      },
+      "version": "schema=begira.escenario-regresion/1",
+      "canal": {
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado"
+      },
+      "payload": {
+        "schema": "begira.escenario-regresion/1",
+        "nota": "Escenario de prueba aprobado por separado del hallazgo (BEG-058): el ejecutor lo consume junto a la exportación real sin escribir nada dentro del JSON del hallazgo. BEG-088: el vínculo separa actor, medio y gesto y fija el paso; los tres ejes igualan a los observados en el hallazgo exportado (operator/terminal/teclado).",
+        "vinculo": {
+          "hallazgo_id": "finding-658820-1797583944292619291-0",
+          "actor": "operator",
+          "medio": "terminal",
+          "gesto": "teclado",
+          "step_id": "confirm-folder"
+        },
+        "pagina_defectuosa": "tests/pages/channel-form-bloqueado.html",
+        "pagina_corregida": "tests/pages/channel-form-corregido.html",
+        "control": "exportar-png",
+        "campo_inicial": "nombre",
+        "max_tab": 8,
+        "aserto": "contador-teclado==1 y estado contiene «vía teclado»"
+      },
+      "huella_payload": "36b918e8843151085bfbc3126e70d385d83fa34f1b062ea2623f3d73ded3f9b2",
+      "veredicto_registrado": {
+        "veredicto": "VALIDO",
+        "detalle_fuente": {
+          "vinculo": {
+            "hallazgo_id": "finding-658820-1797583944292619291-0",
+            "actor": "operator",
+            "medio": "terminal",
+            "gesto": "teclado",
+            "step_id": "confirm-folder"
+          }
+        }
+      }
+    },
+    {
+      "seq": 4,
+      "id": "regresion-beg058",
+      "categoria": "regresion-resultado",
+      "origen": {
+        "ruta": "lab/026-regresion/resultado.json",
+        "selector": "JSON completo (resultado de la regresión BEG-058)",
+        "sha256_fichero_fuente": "2bfc13d37a53ae6d7c114f508cf3a0006ffdd7fe461184d9dc5b3f2f68d9a45d"
+      },
+      "version": "schema_resultado=begira.regresion/1 revision_git=b85c5aa39a6316ca9b39d3a418b3efd202a8f83c rama=fix/beg-088-gesto",
+      "canal": {
+        "actor": "operator",
+        "medio": "terminal",
+        "gesto": "teclado",
+        "historico": "operator"
+      },
+      "payload": {
+        "schema_resultado": "begira.regresion/1",
+        "veredicto": "PASS",
+        "via": "Playwright real (Python, sync API)",
+        "navegador_lanzado": true,
+        "vinculo_validado": {
+          "identidad": "finding-658820-1797583944292619291-0",
+          "paso": "confirm-folder",
+          "actor": "operator",
+          "medio": "terminal",
+          "gesto": "teclado",
+          "canal_declarado": "operator"
+        },
+        "hallazgo": {
+          "id": "finding-658820-1797583944292619291-0",
+          "schema": "begira.finding/1",
+          "build": "0.1.0",
+          "begira_version": "0.1.0",
+          "app_version": "ensayo-beg058-1.0",
+          "journey": "locate-project",
+          "step_id": "confirm-folder",
+          "channel": "operator",
+          "actor": "operator",
+          "medio": "terminal",
+          "gesto": "teclado",
+          "fichero": "hallazgo-exportado.json",
+          "huella_sha256_antes": "abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c",
+          "huella_sha256_despues": "abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c",
+          "sin_cambios": true,
+          "atribucion_humana": null,
+          "atribucion_humana_reescrita": false
+        },
+        "revision": {
+          "git": "b85c5aa39a6316ca9b39d3a418b3efd202a8f83c",
+          "rama": "fix/beg-088-gesto"
+        },
+        "entorno": {
+          "playwright_python": "1.66.0",
+          "navegador": "Chromium 160.0.8195.19 (headless shell de Playwright)",
+          "playwright_browsers_path": "/tmp/beg026-pw-browsers",
+          "canal": "teclado real page.keyboard (Tab/Enter); click solo para el foco inicial en el campo y en el adverso de atajo, nunca sobre el control bajo regresión",
+          "perfil": "un browser.new_context() nuevo por corrida (vacío: sin cookies ni storage heredados)",
+          "origen": "http://127.0.0.1:41925 (servidor local efímero del arnés)",
+          "datos": "100 % sintéticos de ensayo; sin credenciales ni producción"
+        },
+        "escenario": {
+          "schema": "begira.escenario-regresion/1",
+          "nota": "Escenario de prueba aprobado por separado del hallazgo (BEG-058): el ejecutor lo consume junto a la exportación real sin escribir nada dentro del JSON del hallazgo. BEG-088: el vínculo separa actor, medio y gesto y fija el paso; los tres ejes igualan a los observados en el hallazgo exportado (operator/terminal/teclado).",
+          "vinculo": {
+            "hallazgo_id": "finding-658820-1797583944292619291-0",
+            "actor": "operator",
+            "medio": "terminal",
+            "gesto": "teclado",
+            "step_id": "confirm-folder"
+          },
+          "pagina_defectuosa": "tests/pages/channel-form-bloqueado.html",
+          "pagina_corregida": "tests/pages/channel-form-corregido.html",
+          "control": "exportar-png",
+          "campo_inicial": "nombre",
+          "max_tab": 8,
+          "aserto": "contador-teclado==1 y estado contiene «vía teclado»"
+        },
+        "diferencias_variantes": {
+          "lineas_diferentes": 21,
+          "clave": "defectuosa: <button id=\"exportar-png\" tabindex=\"-1\"> (fuera de la tabulación); corregida: sin tabindex (en el orden natural tras Nombre)",
+          "diff_resumen": [
+            "-<title>BEG-011 · Formulario con bloqueo de tabulación (ensayo)</title>",
+            "+<title>BEG-011 · Formulario corregido (ensayo)</title>",
+            "-  <h1>Ensayo BEG-011 — formulario con bloqueo de tabulación</h1>",
+            "-  <p>Versión de ensayo: <strong id=\"version-pagina\">formulario-bloqueo-v1</strong>.",
+            "-     El botón «Exportar PNG» es alcanzable por ratón y por la",
+            "-     herramienta del agente, pero está <strong>fuera del orden de",
+            "-     tabulación</strong> (tabindex=-1): el teclado jamás lo enfoca.</p>",
+            "+  <h1>Ensayo BEG-011 — formulario corregido</h1>",
+            "+  <p>Versión de ensayo: <strong id=\"version-pagina\">formulario-corregido-v1</strong>.",
+            "+     Copia corregida del ensayo bloqueado: el botón «Exportar PNG»",
+            "+     está <strong>en el orden de tabulación</strong>, tras el campo",
+            "+     Nombre, y el teclado puede enfocarlo y activarlo.</p>"
+          ]
+        },
+        "intento_humano": {
+          "atribucion": null,
+          "hechos_del_hallazgo": {
+            "channel": "operator",
+            "outcome": "no_evidence",
+            "attribution": null,
+            "reason": "awaiting_command",
+            "evidence_present": [],
+            "evidence_satisfied": null,
+            "hints_emitted_before": null,
+            "hints_emitted": 0,
+            "actions_emitted": 0,
+            "blocked_help_requests": 0,
+            "minimum_evidence_met": false
+          },
+          "nota": "Intento original de la persona, conservado tal cual; la corrida automática no lo reescribe ni lo reatribuye."
+        },
+        "intento_automatico": {
+          "defectuosa": {
+            "perfil": "limpio-1",
+            "huella_documento_inicial_sha256": "cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c",
+            "version_pagina": "formulario-bloqueo-v1",
+            "cookies_al_inicio": [],
+            "centinela_cookie_ausente": true,
+            "localstorage_al_inicio": 0,
+            "centinela_ls_ausente": true,
+            "secuencia_tab": [
+              "limpiar",
+              "BODY",
+              "nombre",
+              "limpiar",
+              "BODY",
+              "nombre",
+              "limpiar",
+              "BODY"
+            ],
+            "control_alcanzado_por_tab": false,
+            "contador_teclado_dom": "0",
+            "estado_dom": "Sin exportar",
+            "counts_pagina": {
+              "raton": 0,
+              "teclado": 0,
+              "agente": 0,
+              "desconocido": 0
+            },
+            "veredicto": "ROJO",
+            "aserto_fallido": "exportar-png inalcanzable por tabulación: la secuencia de Tab (limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY) jamás enfocó el control; contador_teclado=0"
+          },
+          "defectuosa_perfil2": {
+            "perfil": "limpio-2",
+            "huella_documento_inicial_sha256": "cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c",
+            "version_pagina": "formulario-bloqueo-v1",
+            "cookies_al_inicio": [],
+            "centinela_cookie_ausente": true,
+            "localstorage_al_inicio": 0,
+            "centinela_ls_ausente": true,
+            "secuencia_tab": [
+              "limpiar",
+              "BODY",
+              "nombre",
+              "limpiar",
+              "BODY",
+              "nombre",
+              "limpiar",
+              "BODY"
+            ],
+            "control_alcanzado_por_tab": false,
+            "contador_teclado_dom": "0",
+            "estado_dom": "Sin exportar",
+            "counts_pagina": {
+              "raton": 0,
+              "teclado": 0,
+              "agente": 0,
+              "desconocido": 0
+            },
+            "veredicto": "ROJO",
+            "aserto_fallido": "exportar-png inalcanzable por tabulación: la secuencia de Tab (limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY) jamás enfocó el control; contador_teclado=0"
+          },
+          "corregida": {
+            "perfil": "limpio-1",
+            "huella_documento_inicial_sha256": "cc3de01c154a72132e7b2cf01be7ca0772432332290ccf11ff599505806e3b0a",
+            "version_pagina": "formulario-corregido-v1",
+            "cookies_al_inicio": [],
+            "centinela_cookie_ausente": true,
+            "localstorage_al_inicio": 0,
+            "centinela_ls_ausente": true,
+            "secuencia_tab": [
+              "exportar-png"
+            ],
+            "control_alcanzado_por_tab": true,
+            "contador_teclado_dom": "1",
+            "estado_dom": "Exportado PNG vía teclado (total=1)",
+            "counts_pagina": {
+              "raton": 0,
+              "teclado": 1,
+              "agente": 0,
+              "desconocido": 0
+            },
+            "veredicto": "VERDE",
+            "aserto_fallido": null
+          },
+          "atajo_dom": {
+            "counts_pagina": {
+              "raton": 0,
+              "teclado": 0,
+              "agente": 0,
+              "desconocido": 1
+            },
+            "contador_teclado_dom": "0",
+            "valido_como_regresion": false,
+            "declaracion": "INVÁLIDO como sustituto del teclado: exportó por atajo DOM sin Tab/Enter (contador_teclado==0)"
+          }
+        },
+        "aislamiento": {
+          "cookie_centinela": "centinela_humana_beg026",
+          "localstorage_centinela": "centinela_ls_beg026",
+          "snapshot_humano_antes": {
+            "url": "http://127.0.0.1:41925/tests/pages/channel-form-corregido.html",
+            "nombre": "persona-sintetica",
+            "contador_teclado": "0",
+            "estado": "Sin exportar"
+          },
+          "snapshot_humano_despues": {
+            "url": "http://127.0.0.1:41925/tests/pages/channel-form-corregido.html",
+            "nombre": "persona-sintetica",
+            "contador_teclado": "0",
+            "estado": "Sin exportar"
+          },
+          "pestana_humana_intacta": true
+        },
+        "checks": [
+          {
+            "check": "centinela presente en el perfil humano (control positivo)",
+            "ok": true,
+            "detalle": "centinela_humana_beg026"
+          },
+          {
+            "check": "defectuosa ROJO por teclado (Tab jamás enfoca el control)",
+            "ok": true,
+            "detalle": "secuencia=limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY aserto=exportar-png inalcanzable por tabulación: la secuencia de Tab (limpiar,BODY,nombre,limpiar,BODY,nombre,limpiar,BODY) jamás enfocó el control; contador_teclado=0"
+          },
+          {
+            "check": "defectuosa ROJO también en el segundo perfil limpio",
+            "ok": true,
+            "detalle": "huella2=cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c"
+          },
+          {
+            "check": "huella del documento inicial idéntica en dos perfiles limpios",
+            "ok": true,
+            "detalle": "limpio-1=cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c limpio-2=cff2c044cc13a6808ef4a3ecaf4f9b8e804ba573d059dcb786d30e3a2e79f41c"
+          },
+          {
+            "check": "corregida VERDE por el mismo teclado (Tab+Enter real)",
+            "ok": true,
+            "detalle": "secuencia=exportar-png contador_teclado=1 estado=Exportado PNG vía teclado (total=1)"
+          },
+          {
+            "check": "defectuosa: contexto limpio (sin centinelas heredadas)",
+            "ok": true,
+            "detalle": "cookies=[] localStorage=0"
+          },
+          {
+            "check": "defectuosa2: contexto limpio (sin centinelas heredadas)",
+            "ok": true,
+            "detalle": "cookies=[] localStorage=0"
+          },
+          {
+            "check": "corregida: contexto limpio (sin centinelas heredadas)",
+            "ok": true,
+            "detalle": "cookies=[] localStorage=0"
+          },
+          {
+            "check": "atajo DOM declarado inválido como sustituto del teclado",
+            "ok": true,
+            "detalle": "INVÁLIDO como sustituto del teclado: exportó por atajo DOM sin Tab/Enter (contador_teclado==0) counts={'raton': 0, 'teclado': 0, 'agente': 0, 'desconocido': 1}"
+          },
+          {
+            "check": "pestaña humana intacta tras ambas corridas",
+            "ok": true,
+            "detalle": "antes={'url': 'http://127.0.0.1:41925/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'} despues={'url': 'http://127.0.0.1:41925/tests/pages/channel-form-corregido.html', 'nombre': 'persona-sintetica', 'contador_teclado': '0', 'estado': 'Sin exportar'}"
+          },
+          {
+            "check": "fichero del hallazgo sin cambios tras las corridas (huella sha256)",
+            "ok": true,
+            "detalle": "antes=abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c despues=abd4b6ecb3f4d13499fbdd4b4eea17ef309a928efdd587d3f63fcdd3c080006c"
+          }
+        ]
+      },
+      "huella_payload": "0f2364c3d912d7811fddbe394dbd683bf7215e7c7905e9abf1ade4977724dfd6",
+      "veredicto_registrado": {
+        "veredicto": "PASS",
+        "detalle_fuente": {
+          "checks": 11,
+          "checks_ok": 11,
+          "hallazgo_sin_cambios": true
+        }
+      }
+    }
+  ]
+}
