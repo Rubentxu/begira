@@ -51,6 +51,15 @@
 //! espera declarado se compara como hecho; sin criterio externo
 //! no hay nota (`puntuacion_calidad: null` siempre).
 //!
+//! Coste en recorridos largos (BEG-067): los intentos se leen de
+//! forma incremental ([`read_attempts_streaming`], línea a línea,
+//! comunicando la línea errónea con su número), las operaciones
+//! confirmadas y las pantallas de hallazgo se deduplican con
+//! conjuntos conservando el orden de primera aparición, y la
+//! evaluación por valor ([`evaluate_attempts_owned`]) mueve los
+//! intentos a sus grupos sin clonarlos. El informe observable no
+//! cambia para datos equivalentes.
+//!
 //! Límites declarados: este módulo no certifica recorridos
 //! humanos (como BEG-008) ni decide defectos; ordena hechos y
 //! deja la decisión en la comprobación que falta por hipótesis.
@@ -61,7 +70,8 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 
 use crate::correlation::DomainKind;
 use crate::evidence::json_string;
@@ -265,11 +275,63 @@ impl RepetitionError {
     }
 }
 
+/// Error de la lectura incremental de intentos (BEG-067): nombra
+/// la línea física (1-based, contando las líneas en blanco) que
+/// falló y el motivo, para comunicarlo sin abortar en silencio
+/// ni tragarse la línea errónea.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptReadError {
+    /// Línea física donde falló la lectura o el análisis.
+    pub line: usize,
+    /// Motivo: causa que devuelve el analizador de la línea o el
+    /// error de lectura subyacente.
+    pub reason: String,
+}
+
+/// Lee intentos de forma incremental, línea a línea, desde un
+/// lector con búfer (BEG-067): nunca carga el recorrido completo
+/// en memoria como texto; solo retiene los intentos ya analizados
+/// (que el informe necesita conservar por separado). Las líneas
+/// en blanco se saltan pero cuentan para la numeración. Ante una
+/// línea errónea o un error de lectura devuelve
+/// [`AttemptReadError`] con su número de línea; nada parcial se
+/// presenta como evaluación válida.
+pub fn read_attempts_streaming<R, F>(
+    reader: R,
+    mut parse_line: F,
+) -> Result<Vec<AttemptObservation>, AttemptReadError>
+where
+    R: BufRead,
+    F: FnMut(&str) -> Result<AttemptObservation, String>,
+{
+    let mut attempts = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line_number = index + 1;
+        let line = line.map_err(|e| AttemptReadError {
+            line: line_number,
+            reason: format!("error_de_lectura:{e}"),
+        })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_line(&line) {
+            Ok(attempt) => attempts.push(attempt),
+            Err(reason) => {
+                return Err(AttemptReadError {
+                    line: line_number,
+                    reason,
+                });
+            }
+        }
+    }
+    Ok(attempts)
+}
+
 fn validate(attempts: &[AttemptObservation]) -> Result<(), RepetitionError> {
     if attempts.is_empty() {
         return Err(RepetitionError::Empty);
     }
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for a in attempts {
         for (field, value) in [
             ("id", a.id.as_str()),
@@ -463,17 +525,32 @@ impl RepetitionGroup {
     }
 
     fn to_json(&self) -> String {
-        let attempts: Vec<String> = self.attempts.iter().map(|a| a.to_json()).collect();
-        let hypotheses: Vec<String> = self.hypotheses.iter().map(|h| h.to_json()).collect();
-        format!(
-            "{{\"intencion\":{},\"paso\":{},\"clasificacion\":{},\"intentos\":[{}],\"hechos\":{},\"hipotesis\":[{}]}}",
+        // BEG-067: se escribe directo en el búfer de salida, sin
+        // recoger cada intento/hipótesis como String intermedio
+        // para volver a unirlos (otra copia completa del grupo).
+        let mut out = format!(
+            "{{\"intencion\":{},\"paso\":{},\"clasificacion\":{},\"intentos\":[",
             json_string(&self.intention),
             json_string(&self.step_id),
             json_string(self.classification),
-            attempts.join(","),
-            self.facts.to_json(),
-            hypotheses.join(","),
-        )
+        );
+        for (i, attempt) in self.attempts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&attempt.to_json());
+        }
+        out.push_str("],\"hechos\":");
+        out.push_str(&self.facts.to_json());
+        out.push_str(",\"hipotesis\":[");
+        for (i, hypothesis) in self.hypotheses.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&hypothesis.to_json());
+        }
+        out.push_str("]}");
+        out
     }
 }
 
@@ -481,7 +558,7 @@ impl RepetitionGroup {
 /// `(regla, componente confirmado, variante)` que alimenta un
 /// único hallazgo de BEG-025. Sin componente confirmado la clave
 /// es única por intento y jamás fusiona.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FindingKey {
     /// Misma regla + mismo componente confirmado + misma variante:
     /// mismo hallazgo en todas las pantallas que la comparten.
@@ -580,8 +657,9 @@ impl EvaluationReport {
     }
 
     pub fn to_json(&self) -> String {
-        let groups: Vec<String> = self.groups.iter().map(|g| g.to_json()).collect();
-        let findings: Vec<String> = self.findings.iter().map(|f| f.to_json()).collect();
+        // BEG-067: escritura directa en el búfer final, sin recoger
+        // cada grupo/hallazgo como String para volver a unirlos
+        // (esa unión era otra copia completa del informe).
         let criterion = match &self.external_criterion {
             Some(c) => {
                 let max_wait = match c.max_wait_ms {
@@ -596,18 +674,36 @@ impl EvaluationReport {
             }
             None => "null".to_string(),
         };
-        format!(
-            "{{\"clasificacion_por_defecto\":{},\"puntuacion_calidad\":null,\"criterio_externo\":{},\"grupos\":[{}],\"hallazgos\":[{}]}}",
+        let mut out = format!(
+            "{{\"clasificacion_por_defecto\":{},\"puntuacion_calidad\":null,\"criterio_externo\":{},\"grupos\":[",
             json_string(DEFAULT_CLASSIFICATION),
             criterion,
-            groups.join(","),
-            findings.join(","),
-        )
+        );
+        for (i, group) in self.groups.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&group.to_json());
+        }
+        out.push_str("],\"hallazgos\":[");
+        for (i, finding) in self.findings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&finding.to_json());
+        }
+        out.push_str("]}");
+        out
     }
 }
 
 fn group_facts(attempts: &[AttemptObservation]) -> GroupFacts {
+    // Deduplicación de operaciones confirmadas con conjunto
+    // (BEG-067): búsqueda en O(1) por intento, sin barrer la lista
+    // en cada confirmación; el vector conserva el orden observable
+    // de primera aparición, igual que la búsqueda lineal anterior.
     let mut confirmed_operations: Vec<String> = Vec::new();
+    let mut seen_operations: HashSet<&str> = HashSet::new();
     let mut confirmations_without_operation = 0usize;
     let mut no_response_attempts = Vec::new();
     let mut accepted_attempts = Vec::new();
@@ -615,7 +711,7 @@ fn group_facts(attempts: &[AttemptObservation]) -> GroupFacts {
         match a.response {
             Some(DomainKind::Confirmed) => match &a.operation {
                 Some(op) => {
-                    if !confirmed_operations.contains(op) {
+                    if seen_operations.insert(op.as_str()) {
                         confirmed_operations.push(op.clone());
                     }
                 }
@@ -670,17 +766,24 @@ fn assess_group(
     criterion: Option<&ExternalCriterion>,
 ) -> Vec<HypothesisAssessment> {
     let n = attempts.len();
+    // BEG-067: cada unión de ids se calcula una sola vez y se
+    // reutiliza en todas las hipótesis; antes se concatenaba de
+    // nuevo en cada formato (copias intermedias repetidas en
+    // recorridos largos con un solo grupo).
     let ids: Vec<&str> = attempts.iter().map(|a| a.id.as_str()).collect();
-    let with_response = attempts
+    let ids_joined = ids.join(", ");
+    let with_response: Vec<&str> = attempts
         .iter()
         .filter(|a| a.response.is_some())
-        .map(|a| a.id.clone())
-        .collect::<Vec<_>>();
+        .map(|a| a.id.as_str())
+        .collect();
+    let with_response_joined = with_response.join(", ");
     let help_ids: Vec<&str> = attempts
         .iter()
         .filter(|a| a.help.is_some())
         .map(|a| a.id.as_str())
         .collect();
+    let help_joined = help_ids.join(", ");
     let mut criterion_facts: Vec<String> = Vec::new();
     if let Some(note) = criterion_note(criterion, facts) {
         criterion_facts.push(note);
@@ -693,7 +796,7 @@ fn assess_group(
             Vec::new(),
             vec![format!(
                 "El grupo tiene un único intento ({}): no hay gesto repetido que explicar.",
-                ids.join(", ")
+                ids_joined
             )],
         )
     } else if !with_response.is_empty() {
@@ -701,7 +804,7 @@ fn assess_group(
             HypothesisStance::SupportedByFacts,
             vec![format!(
                 "{n} intentos en el paso «{step_id}» y respuesta observada entre intentos ({}): repetir con respuesta visible es compatible con un gesto previsto.",
-                with_response.join(", ")
+                with_response_joined
             )],
             Vec::new(),
         )
@@ -717,7 +820,7 @@ fn assess_group(
     if !help_ids.is_empty() {
         gesture_support.push(format!(
             "Hubo petición de ayuda en los intentos {}: la persona pidió apoyo durante la repetición, hecho que debe leerse junto al gesto.",
-            help_ids.join(", ")
+            help_joined
         ));
     }
     gesture_support.extend(criterion_facts.clone());
@@ -731,7 +834,7 @@ fn assess_group(
         ),
         missing_check: format!(
             "Preguntar a la persona responsable del paso «{step_id}» del caso «{intention}» si el gesto repetido está previsto en la especificación y verificar en el registro de operaciones que un gesto produce una sola operación por gesto (intentos: {}).",
-            ids.join(", ")
+            ids_joined
         ),
     };
 
@@ -742,7 +845,7 @@ fn assess_group(
             Vec::new(),
             vec![format!(
                 "El grupo tiene {n} intentos ({}): un envío único pendiente no explica por sí solo las repeticiones, aunque puede combinarse con feedback ausente.",
-                ids.join(", ")
+                ids_joined
             )],
         )
     } else if !facts.accepted_attempts.is_empty() {
@@ -769,7 +872,7 @@ fn assess_group(
             Vec::new(),
             vec![format!(
                 "Único intento {} con respuesta terminada observada: no queda pendiente.",
-                ids.join(", ")
+                ids_joined
             )],
         )
     };
@@ -789,11 +892,11 @@ fn assess_group(
         missing_check: match &pending_op {
             Some(op) => format!(
                 "Consultar el estado de la operación «{op}» del intento {} en el correlador de BEG-015 o en el registro de negocio: si sigue en accepted sin confirmed/rejected, el envío continúa pendiente; registrar estado e instante.",
-                ids.join(", ")
+                ids_joined
             ),
             None => format!(
                 "Buscar en el registro de negocio una operación aceptada para el intento {} dentro de la espera observada: si no existe, el envío no llegó o quedó sin respuesta; si existe, anotar su identificador y estado actual.",
-                ids.join(", ")
+                ids_joined
             ),
         },
     };
@@ -851,14 +954,15 @@ fn assess_group(
     };
 
     // — Feedback ausente —
-    let silent_before_next: Vec<String> = attempts
+    let silent_before_next: Vec<&str> = attempts
         .iter()
         .enumerate()
         .filter(|(i, a)| {
             *i + 1 < n && (a.response.is_none() || a.response == Some(DomainKind::Accepted))
         })
-        .map(|(_, a)| a.id.clone())
+        .map(|(_, a)| a.id.as_str())
         .collect();
+    let silent_before_next_joined = silent_before_next.join(", ");
     let (feedback_stance, mut feedback_support, mut feedback_against) = if n < 2 {
         (
             HypothesisStance::UndeterminedByFacts,
@@ -870,7 +974,7 @@ fn assess_group(
             HypothesisStance::SupportedByFacts,
             vec![format!(
                 "Tras los intentos {} no se observó respuesta terminada antes del siguiente intento: la persona repitió sin ver resultado.",
-                silent_before_next.join(", ")
+                silent_before_next_joined
             )],
             Vec::new(),
         )
@@ -880,14 +984,14 @@ fn assess_group(
             Vec::new(),
             vec![format!(
                 "Cada intento excepto quizá el último obtuvo respuesta observada ({}): repetir no se explica por ausencia de feedback.",
-                with_response.join(", ")
+                with_response_joined
             )],
         )
     };
     if !help_ids.is_empty() {
         feedback_support.push(format!(
             "La petición de ayuda en los intentos {} acompaña a la repetición sin respuesta visible.",
-            help_ids.join(", ")
+            help_joined
         ));
     }
     feedback_support.extend(criterion_facts);
@@ -901,7 +1005,7 @@ fn assess_group(
         ),
         missing_check: format!(
             "Repetir el paso «{step_id}» capturando pantalla y marcas de BEG-005 tras cada intento ({}) y comprobar si aparece un indicador visible de progreso o confirmación antes del siguiente intento; anotar el instante de cada intento y de cada cambio de pantalla.",
-            ids.join(", ")
+            ids_joined
         ),
     };
 
@@ -909,35 +1013,42 @@ fn assess_group(
 }
 
 fn build_clusters(attempts: &[AttemptObservation]) -> Vec<FindingCluster> {
-    let mut order: Vec<FindingKey> = Vec::new();
-    let mut by_key: BTreeMap<FindingKey, FindingCluster> = BTreeMap::new();
+    // BEG-067: índice por clave en conjunto (sin rebuscar en un
+    // mapa ordenado ni barrer las pantallas ya vistas en cada
+    // intento) y clusters en el vector en orden de primera
+    // aparición de su clave, igual que antes. Las pantallas de
+    // cada cluster se deduplican con su propio conjunto y se
+    // conservan en orden de primera aparición.
+    let mut clusters: Vec<FindingCluster> = Vec::new();
+    let mut index_by_key: HashMap<FindingKey, usize> = HashMap::new();
+    let mut screens_seen: Vec<HashSet<String>> = Vec::new();
     for attempt in attempts {
         let key = FindingKey::from_attempt(attempt);
         let shared = matches!(key, FindingKey::Shared { .. });
-        if !by_key.contains_key(&key) {
-            order.push(key.clone());
-            by_key.insert(
-                key.clone(),
-                FindingCluster {
-                    key: key.clone(),
+        let index = match index_by_key.get(&key) {
+            Some(&index) => index,
+            None => {
+                let index = clusters.len();
+                index_by_key.insert(key.clone(), index);
+                clusters.push(FindingCluster {
+                    key,
                     shared,
                     attempt_ids: Vec::new(),
                     reproductions: Vec::new(),
                     screens: Vec::new(),
-                },
-            );
-        }
-        let cluster = by_key.get_mut(&key).expect("cluster recién creado");
+                });
+                screens_seen.push(HashSet::new());
+                index
+            }
+        };
+        let cluster = &mut clusters[index];
         cluster.attempt_ids.push(attempt.id.clone());
         cluster.reproductions.push(attempt.reproduction.clone());
-        if !cluster.screens.contains(&attempt.screen) {
+        if screens_seen[index].insert(attempt.screen.clone()) {
             cluster.screens.push(attempt.screen.clone());
         }
     }
-    order
-        .into_iter()
-        .map(|key| by_key.remove(&key).expect("cluster presente"))
-        .collect()
+    clusters
 }
 
 /// Evalúa los intentos observados: agrupa por `(intención, paso)`
@@ -950,39 +1061,110 @@ pub fn evaluate_attempts(
     criterion: Option<&ExternalCriterion>,
 ) -> Result<EvaluationReport, RepetitionError> {
     validate(attempts)?;
-    if let Some(criterion) = criterion {
-        if criterion.source.trim().is_empty() {
-            return Err(RepetitionError::InvalidCriterion);
-        }
-    }
+    check_criterion(criterion)?;
+    // BEG-067: se agrupa por índices (claves prestadas, sin clonar
+    // cada intento al agrupar) y cada intento se clona una sola
+    // vez, al construir su grupo. Antes había una copia completa
+    // intermedia al agrupar y otra al montar el grupo.
     let mut group_order: Vec<(String, String)> = Vec::new();
-    let mut grouped: BTreeMap<(String, String), Vec<AttemptObservation>> = BTreeMap::new();
-    for attempt in attempts {
-        let key = (attempt.intention.clone(), attempt.step_id.clone());
-        if !grouped.contains_key(&key) {
-            group_order.push(key.clone());
-        }
-        grouped.entry(key).or_default().push(attempt.clone());
+    let mut group_index: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut members_by_group: Vec<Vec<usize>> = Vec::new();
+    for (index, attempt) in attempts.iter().enumerate() {
+        let key = (attempt.intention.as_str(), attempt.step_id.as_str());
+        let group = match group_index.get(&key) {
+            Some(&group) => group,
+            None => {
+                let group = group_order.len();
+                group_index.insert(key, group);
+                group_order.push((attempt.intention.clone(), attempt.step_id.clone()));
+                members_by_group.push(Vec::new());
+                group
+            }
+        };
+        members_by_group[group].push(index);
     }
-    let mut groups = Vec::new();
-    for key in &group_order {
-        let members = grouped.get(key).expect("grupo presente");
-        let facts = group_facts(members);
-        let hypotheses = assess_group(&key.0, &key.1, members, &facts, criterion);
-        groups.push(RepetitionGroup {
-            intention: key.0.clone(),
-            step_id: key.1.clone(),
-            attempts: members.clone(),
-            facts,
-            classification: DEFAULT_CLASSIFICATION,
-            hypotheses,
-        });
+    let mut groups = Vec::with_capacity(group_order.len());
+    for (key, members) in group_order.iter().zip(&members_by_group) {
+        let owned: Vec<AttemptObservation> = members.iter().map(|&i| attempts[i].clone()).collect();
+        groups.push(build_group(key, owned, criterion));
     }
     Ok(EvaluationReport {
         groups,
         findings: build_clusters(attempts),
         external_criterion: criterion.cloned(),
     })
+}
+
+/// Como [`evaluate_attempts`] pero tomando los intentos por
+/// valor (BEG-067): los intentos se mueven a sus grupos sin
+/// clonarlos, para recorridos largos leídos en flujo. Produce
+/// exactamente el mismo informe que la vía prestada.
+pub fn evaluate_attempts_owned(
+    attempts: Vec<AttemptObservation>,
+    criterion: Option<&ExternalCriterion>,
+) -> Result<EvaluationReport, RepetitionError> {
+    validate(&attempts)?;
+    check_criterion(criterion)?;
+    let findings = build_clusters(&attempts);
+    // Primera pasada prestada: asigna cada intento a su grupo
+    // (índice de grupo) sin mover nada todavía.
+    let mut group_order: Vec<(String, String)> = Vec::new();
+    let mut group_index: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut assignment: Vec<usize> = Vec::with_capacity(attempts.len());
+    for attempt in &attempts {
+        let key = (attempt.intention.as_str(), attempt.step_id.as_str());
+        let group = match group_index.get(&key) {
+            Some(&group) => group,
+            None => {
+                let group = group_order.len();
+                group_index.insert(key, group);
+                group_order.push((attempt.intention.clone(), attempt.step_id.clone()));
+                group
+            }
+        };
+        assignment.push(group);
+    }
+    // Segunda pasada por valor: cada intento se mueve a su grupo.
+    let mut grouped: Vec<Vec<AttemptObservation>> = vec![Vec::new(); group_order.len()];
+    for (attempt, &group) in attempts.into_iter().zip(&assignment) {
+        grouped[group].push(attempt);
+    }
+    let groups = group_order
+        .iter()
+        .zip(grouped)
+        .map(|(key, members)| build_group(key, members, criterion))
+        .collect();
+    Ok(EvaluationReport {
+        groups,
+        findings,
+        external_criterion: criterion.cloned(),
+    })
+}
+
+fn check_criterion(criterion: Option<&ExternalCriterion>) -> Result<(), RepetitionError> {
+    if let Some(criterion) = criterion {
+        if criterion.source.trim().is_empty() {
+            return Err(RepetitionError::InvalidCriterion);
+        }
+    }
+    Ok(())
+}
+
+fn build_group(
+    key: &(String, String),
+    members: Vec<AttemptObservation>,
+    criterion: Option<&ExternalCriterion>,
+) -> RepetitionGroup {
+    let facts = group_facts(&members);
+    let hypotheses = assess_group(&key.0, &key.1, &members, &facts, criterion);
+    RepetitionGroup {
+        intention: key.0.clone(),
+        step_id: key.1.clone(),
+        attempts: members,
+        facts,
+        classification: DEFAULT_CLASSIFICATION,
+        hypotheses,
+    }
 }
 
 #[cfg(test)]
@@ -1560,5 +1742,125 @@ mod tests {
             evaluate_attempts(&[a], Some(&bad)).unwrap_err().as_str(),
             "criterio_sin_fuente"
         );
+    }
+
+    /// BEG-067 (AC#1): la lectura incremental comunica la línea
+    /// errónea con su número físico (las líneas en blanco cuentan)
+    /// y no traga el error ni aborta sin decir cuál era.
+    #[test]
+    fn lectura_incremental_comunica_la_linea_erronea() {
+        use std::io::Cursor;
+        let parse = |line: &str| -> Result<AttemptObservation, String> {
+            if line == "malo" {
+                return Err("json_invalido".to_string());
+            }
+            Ok(attempt(
+                line,
+                "pago",
+                "confirmar",
+                "caja",
+                Some(10),
+                Some(DomainKind::Confirmed),
+                Some("op-1"),
+            ))
+        };
+        let err = read_attempts_streaming(Cursor::new("uno\n\nmalo\ntres\n"), parse).unwrap_err();
+        assert_eq!(err.line, 3);
+        assert_eq!(err.reason, "json_invalido");
+    }
+
+    /// BEG-067 (AC#1): sin líneas erróneas, la lectura incremental
+    /// conserva el orden observado y salta las líneas en blanco.
+    #[test]
+    fn lectura_incremental_conserva_el_orden_y_salta_blancos() {
+        use std::io::Cursor;
+        let parse = |line: &str| -> Result<AttemptObservation, String> {
+            Ok(attempt(
+                line,
+                "pago",
+                "confirmar",
+                "caja",
+                Some(10),
+                None,
+                None,
+            ))
+        };
+        let attempts = read_attempts_streaming(Cursor::new("\nuno\n  \ndos\n"), parse).unwrap();
+        let ids: Vec<&str> = attempts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["uno", "dos"]);
+    }
+
+    /// BEG-067 (AC#2): las operaciones confirmadas se deduplican
+    /// conservando el orden de primera aparición observable.
+    #[test]
+    fn operaciones_confirmadas_deduplicadas_en_orden_visto() {
+        let ops = ["op-b", "op-a", "op-b", "op-c", "op-a"];
+        let attempts: Vec<AttemptObservation> = ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                attempt(
+                    &format!("a{i}"),
+                    "pago",
+                    "confirmar",
+                    "caja",
+                    Some(10),
+                    Some(DomainKind::Confirmed),
+                    Some(op),
+                )
+            })
+            .collect();
+        let report = evaluate_attempts(&attempts, None).unwrap();
+        let group = report.group("pago", "confirmar").unwrap();
+        assert_eq!(group.facts.confirmed_operations, ["op-b", "op-a", "op-c"]);
+    }
+
+    /// BEG-067 (AC#2/#3): casos repetidos y variantes producen el
+    /// mismo informe por la vía por valor (evaluate_attempts_owned)
+    /// que por la vía prestada, y los hallazgos conservan el orden
+    /// de primera aparición con pantallas deduplicadas en orden.
+    #[test]
+    fn informe_equivalente_por_via_prestada_y_por_valor() {
+        let mut attempts = vec![
+            attempt(
+                "a1",
+                "pago",
+                "confirmar",
+                "caja",
+                Some(10),
+                Some(DomainKind::Confirmed),
+                Some("op-1"),
+            ),
+            attempt(
+                "a2",
+                "pago",
+                "confirmar",
+                "resumen",
+                Some(20),
+                Some(DomainKind::Confirmed),
+                Some("op-1"),
+            ),
+            attempt(
+                "a3",
+                "pago",
+                "confirmar",
+                "caja",
+                Some(30),
+                Some(DomainKind::Confirmed),
+                Some("op-2"),
+            ),
+        ];
+        attempts[0] = with_inspection(attempts[0].clone(), "r1", Some("btn"), Some("v1"));
+        attempts[1] = with_inspection(attempts[1].clone(), "r1", Some("btn"), Some("v1"));
+        attempts[2] = with_inspection(attempts[2].clone(), "r1", Some("btn"), Some("v2"));
+        let prestado = evaluate_attempts(&attempts, None).unwrap();
+        let por_valor = evaluate_attempts_owned(attempts, None).unwrap();
+        assert_eq!(prestado.to_json(), por_valor.to_json());
+        // Dos hallazgos: variante v1 (a1, a2) antes que v2 (a3).
+        assert_eq!(por_valor.findings.len(), 2);
+        assert_eq!(por_valor.findings[0].attempt_ids, ["a1", "a2"]);
+        assert_eq!(por_valor.findings[0].screens, ["caja", "resumen"]);
+        assert_eq!(por_valor.findings[1].attempt_ids, ["a3"]);
+        assert_eq!(por_valor.findings[1].screens, ["caja"]);
     }
 }
