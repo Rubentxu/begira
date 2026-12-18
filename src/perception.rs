@@ -102,7 +102,8 @@ use crate::atspi::NodeObservation;
 use crate::ax::ControlInspection;
 use crate::decision::{
     evaluate, AbstainReason, AnswerValue, BatchOutcome, Calibration, DecisionBatch,
-    DecisionProvider, EvaluationReport, Permille, QuestionAnswer, QuestionKind, QuestionOutcome,
+    DecisionProvider, DecisionQuestion, EvaluationReport, Permille, QuestionAnswer, QuestionKind,
+    QuestionOutcome,
 };
 use crate::evidence::json_string;
 use crate::voice::find_binary;
@@ -602,23 +603,24 @@ fn choice_outcome(options: &[String], tokens: &[OcrToken]) -> QuestionOutcome {
     })
 }
 
-/// Doble OCR etiquetado: reparte 1000 permilles entre las
-/// opciones declaradas segun los tokens reconocidos para la
-/// referencia preguntada. Sin contexto, sin tokens o con la
-/// mejor coincidencia bajo [`MIN_CONFIDENCE_PERMILLE`], se
-/// abstiene. Cuenta llamadas y preguntas (Cell, sin estado
-/// entre evaluaciones salvo sus entradas declaradas).
+/// Base común de los dobles de percepción (BEG-153): entradas
+/// declaradas por referencia, latencia/TTL simulados y conteo
+/// de llamadas y preguntas. OCR, OmniParser y Dexter solo
+/// aportan el tipo de entrada y la lógica por pregunta; el
+/// esqueleto (contadores, recorrido y montaje del sobre) vive
+/// una sola vez en [`settle_double`]. Los proveedores reales
+/// no la usan: miden tiempos reales, no simulados.
 #[derive(Debug)]
-pub struct OcrDoubleProvider {
-    inputs: RefCell<BTreeMap<String, Vec<OcrToken>>>,
+struct DoubleBase<I> {
+    inputs: RefCell<BTreeMap<String, I>>,
     latency_ms: u64,
     ttl_ms: u64,
     calls: Cell<usize>,
     questions_seen: Cell<usize>,
 }
 
-impl OcrDoubleProvider {
-    pub fn new() -> Self {
+impl<I> DoubleBase<I> {
+    fn new() -> Self {
         Self {
             inputs: RefCell::new(BTreeMap::new()),
             latency_ms: 0,
@@ -628,33 +630,106 @@ impl OcrDoubleProvider {
         }
     }
 
-    pub fn with_latency_ms(mut self, latency_ms: u64) -> Self {
+    fn with_latency_ms(mut self, latency_ms: u64) -> Self {
         self.latency_ms = latency_ms;
         self
+    }
+
+    fn declare(self, reference: &str, value: I) -> Self {
+        self.inputs.borrow_mut().insert(reference.to_string(), value);
+        self
+    }
+
+    fn declare_ref(&self, reference: &str, value: I) {
+        self.inputs.borrow_mut().insert(reference.to_string(), value);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.get()
+    }
+
+    fn questions_seen(&self) -> usize {
+        self.questions_seen.get()
+    }
+}
+
+/// Recorrido común de un doble: cuenta la llamada y las
+/// preguntas, pide el desenlace por pregunta a `outcome`
+/// (que recibe si la pregunta trae contexto y la entrada
+/// declarada para su referencia, si existe) y monta el sobre
+/// con la latencia/TTL simulados. Mismo orden y mismos
+/// valores que los tres `decide` que sustituye (BEG-153).
+fn settle_double<I>(
+    base: &DoubleBase<I>,
+    batch: &DecisionBatch,
+    provider_id: &str,
+    provider_version: u32,
+    cost_units: u64,
+    outcome: impl Fn(&DecisionQuestion, bool, Option<&I>) -> QuestionOutcome,
+) -> BatchOutcome {
+    base.calls.set(base.calls.get() + 1);
+    base.questions_seen
+        .set(base.questions_seen.get() + batch.questions.len());
+    let inputs = base.inputs.borrow();
+    let mut answers: Vec<QuestionAnswer> = Vec::with_capacity(batch.questions.len());
+    for question in &batch.questions {
+        let (has_context, input) = match &question.context {
+            Some(context) => (true, inputs.get(&context.reference)),
+            None => (false, None),
+        };
+        answers.push(QuestionAnswer {
+            question_id: question.id.clone(),
+            outcome: outcome(question, has_context, input),
+        });
+    }
+    BatchOutcome {
+        provider_id: provider_id.to_string(),
+        provider_version,
+        computed_revision: batch.expected_revision,
+        answered_at_ms: batch.issued_at_ms.saturating_add(base.latency_ms),
+        expires_at_ms: batch.issued_at_ms.saturating_add(base.ttl_ms),
+        cost_units,
+        answers,
+    }
+}
+
+/// Doble OCR etiquetado: reparte 1000 permilles entre las
+/// opciones declaradas segun los tokens reconocidos para la
+/// referencia preguntada. Sin contexto, sin tokens o con la
+/// mejor coincidencia bajo [`MIN_CONFIDENCE_PERMILLE`], se
+/// abstiene. Cuenta llamadas y preguntas (Cell, sin estado
+/// entre evaluaciones salvo sus entradas declaradas).
+#[derive(Debug)]
+pub struct OcrDoubleProvider {
+    base: DoubleBase<Vec<OcrToken>>,
+}
+
+impl OcrDoubleProvider {
+    pub fn new() -> Self {
+        Self { base: DoubleBase::new() }
+    }
+
+    pub fn with_latency_ms(self, latency_ms: u64) -> Self {
+        Self { base: self.base.with_latency_ms(latency_ms) }
     }
 
     /// Entrada declarada: tokens reconocidos de la imagen de
     /// la referencia dada (en el doble, guion de prueba; en
     /// una via real, la salida transitoria del reconocimiento).
     pub fn declare(self, reference: &str, tokens: Vec<OcrToken>) -> Self {
-        self.inputs
-            .borrow_mut()
-            .insert(reference.to_string(), tokens);
-        self
+        Self { base: self.base.declare(reference, tokens) }
     }
 
     pub fn declare_ref(&self, reference: &str, tokens: Vec<OcrToken>) {
-        self.inputs
-            .borrow_mut()
-            .insert(reference.to_string(), tokens);
+        self.base.declare_ref(reference, tokens);
     }
 
     pub fn calls(&self) -> usize {
-        self.calls.get()
+        self.base.calls()
     }
 
     pub fn questions_seen(&self) -> usize {
-        self.questions_seen.get()
+        self.base.questions_seen()
     }
 }
 
@@ -674,35 +749,20 @@ impl DecisionProvider for OcrDoubleProvider {
     }
 
     fn decide(&self, batch: &DecisionBatch) -> BatchOutcome {
-        self.calls.set(self.calls.get() + 1);
-        self.questions_seen
-            .set(self.questions_seen.get() + batch.questions.len());
-        let inputs = self.inputs.borrow();
-        let mut answers: Vec<QuestionAnswer> = Vec::with_capacity(batch.questions.len());
-        for question in &batch.questions {
-            let outcome = match (&question.ask.kind, &question.context) {
-                (QuestionKind::Choice { options }, Some(context)) => {
-                    match inputs.get(&context.reference) {
-                        None => abstain(AbstainReason::InsufficientContext),
-                        Some(tokens) => choice_outcome(options, tokens),
-                    }
-                }
+        settle_double(
+            &self.base,
+            batch,
+            self.provider_id(),
+            self.provider_version(),
+            AdapterKind::Ocr.cost_units(),
+            |question, has_context, tokens| match (&question.ask.kind, has_context) {
+                (QuestionKind::Choice { options }, true) => match tokens {
+                    None => abstain(AbstainReason::InsufficientContext),
+                    Some(tokens) => choice_outcome(options.as_slice(), tokens.as_slice()),
+                },
                 _ => abstain(AbstainReason::OutOfScope),
-            };
-            answers.push(QuestionAnswer {
-                question_id: question.id.clone(),
-                outcome,
-            });
-        }
-        BatchOutcome {
-            provider_id: self.provider_id().to_string(),
-            provider_version: self.provider_version(),
-            computed_revision: batch.expected_revision,
-            answered_at_ms: batch.issued_at_ms.saturating_add(self.latency_ms),
-            expires_at_ms: batch.issued_at_ms.saturating_add(self.ttl_ms),
-            cost_units: AdapterKind::Ocr.cost_units(),
-            answers,
-        }
+            },
+        )
     }
 }
 
@@ -722,48 +782,32 @@ pub struct GroundingBox {
 /// localizacion inventada seria peor que ninguna.
 #[derive(Debug)]
 pub struct OmniParserDoubleProvider {
-    inputs: RefCell<BTreeMap<String, Vec<GroundingBox>>>,
-    latency_ms: u64,
-    ttl_ms: u64,
-    calls: Cell<usize>,
-    questions_seen: Cell<usize>,
+    base: DoubleBase<Vec<GroundingBox>>,
 }
 
 impl OmniParserDoubleProvider {
     pub fn new() -> Self {
-        Self {
-            inputs: RefCell::new(BTreeMap::new()),
-            latency_ms: 0,
-            ttl_ms: 60_000,
-            calls: Cell::new(0),
-            questions_seen: Cell::new(0),
-        }
+        Self { base: DoubleBase::new() }
     }
 
-    pub fn with_latency_ms(mut self, latency_ms: u64) -> Self {
-        self.latency_ms = latency_ms;
-        self
+    pub fn with_latency_ms(self, latency_ms: u64) -> Self {
+        Self { base: self.base.with_latency_ms(latency_ms) }
     }
 
     pub fn declare(self, reference: &str, boxes: Vec<GroundingBox>) -> Self {
-        self.inputs
-            .borrow_mut()
-            .insert(reference.to_string(), boxes);
-        self
+        Self { base: self.base.declare(reference, boxes) }
     }
 
     pub fn declare_ref(&self, reference: &str, boxes: Vec<GroundingBox>) {
-        self.inputs
-            .borrow_mut()
-            .insert(reference.to_string(), boxes);
+        self.base.declare_ref(reference, boxes);
     }
 
     pub fn calls(&self) -> usize {
-        self.calls.get()
+        self.base.calls()
     }
 
     pub fn questions_seen(&self) -> usize {
-        self.questions_seen.get()
+        self.base.questions_seen()
     }
 }
 
@@ -783,15 +827,15 @@ impl DecisionProvider for OmniParserDoubleProvider {
     }
 
     fn decide(&self, batch: &DecisionBatch) -> BatchOutcome {
-        self.calls.set(self.calls.get() + 1);
-        self.questions_seen
-            .set(self.questions_seen.get() + batch.questions.len());
-        let inputs = self.inputs.borrow();
-        let mut answers: Vec<QuestionAnswer> = Vec::with_capacity(batch.questions.len());
-        for question in &batch.questions {
-            let outcome = match (&question.ask.kind, &question.context) {
-                (QuestionKind::Locate, Some(context)) => {
-                    let best = inputs.get(&context.reference).and_then(|boxes| {
+        settle_double(
+            &self.base,
+            batch,
+            self.provider_id(),
+            self.provider_version(),
+            AdapterKind::OmniParser.cost_units(),
+            |question, has_context, boxes| match (&question.ask.kind, has_context) {
+                (QuestionKind::Locate, true) => {
+                    let best = boxes.and_then(|boxes| {
                         boxes.iter().max_by_key(|b| b.confidence.value()).copied()
                     });
                     match best {
@@ -805,21 +849,8 @@ impl DecisionProvider for OmniParserDoubleProvider {
                     }
                 }
                 _ => abstain(AbstainReason::OutOfScope),
-            };
-            answers.push(QuestionAnswer {
-                question_id: question.id.clone(),
-                outcome,
-            });
-        }
-        BatchOutcome {
-            provider_id: self.provider_id().to_string(),
-            provider_version: self.provider_version(),
-            computed_revision: batch.expected_revision,
-            answered_at_ms: batch.issued_at_ms.saturating_add(self.latency_ms),
-            expires_at_ms: batch.issued_at_ms.saturating_add(self.ttl_ms),
-            cost_units: AdapterKind::OmniParser.cost_units(),
-            answers,
-        }
+            },
+        )
     }
 }
 
@@ -832,50 +863,34 @@ impl DecisionProvider for OmniParserDoubleProvider {
 /// un verificador que duda no debe fingir certeza.
 #[derive(Debug)]
 pub struct DexterDoubleProvider {
-    inputs: RefCell<BTreeMap<String, Permille>>,
-    latency_ms: u64,
-    ttl_ms: u64,
-    calls: Cell<usize>,
-    questions_seen: Cell<usize>,
+    base: DoubleBase<Permille>,
 }
 
 impl DexterDoubleProvider {
     pub fn new() -> Self {
-        Self {
-            inputs: RefCell::new(BTreeMap::new()),
-            latency_ms: 0,
-            ttl_ms: 60_000,
-            calls: Cell::new(0),
-            questions_seen: Cell::new(0),
-        }
+        Self { base: DoubleBase::new() }
     }
 
-    pub fn with_latency_ms(mut self, latency_ms: u64) -> Self {
-        self.latency_ms = latency_ms;
-        self
+    pub fn with_latency_ms(self, latency_ms: u64) -> Self {
+        Self { base: self.base.with_latency_ms(latency_ms) }
     }
 
     /// Senal declarada: probabilidad (permilles) de que el
     /// resultado esperado sea el visible en la referencia.
     pub fn declare(self, reference: &str, p_visible: Permille) -> Self {
-        self.inputs
-            .borrow_mut()
-            .insert(reference.to_string(), p_visible);
-        self
+        Self { base: self.base.declare(reference, p_visible) }
     }
 
     pub fn declare_ref(&self, reference: &str, p_visible: Permille) {
-        self.inputs
-            .borrow_mut()
-            .insert(reference.to_string(), p_visible);
+        self.base.declare_ref(reference, p_visible);
     }
 
     pub fn calls(&self) -> usize {
-        self.calls.get()
+        self.base.calls()
     }
 
     pub fn questions_seen(&self) -> usize {
-        self.questions_seen.get()
+        self.base.questions_seen()
     }
 }
 
@@ -895,14 +910,14 @@ impl DecisionProvider for DexterDoubleProvider {
     }
 
     fn decide(&self, batch: &DecisionBatch) -> BatchOutcome {
-        self.calls.set(self.calls.get() + 1);
-        self.questions_seen
-            .set(self.questions_seen.get() + batch.questions.len());
-        let inputs = self.inputs.borrow();
-        let mut answers: Vec<QuestionAnswer> = Vec::with_capacity(batch.questions.len());
-        for question in &batch.questions {
-            let outcome = match (&question.ask.kind, &question.context) {
-                (QuestionKind::Bool, Some(context)) => match inputs.get(&context.reference) {
+        settle_double(
+            &self.base,
+            batch,
+            self.provider_id(),
+            self.provider_version(),
+            AdapterKind::Dexter.cost_units(),
+            |question, has_context, signal| match (&question.ask.kind, has_context) {
+                (QuestionKind::Bool, true) => match signal {
                     Some(&p) => {
                         let v = p.value();
                         let decisive =
@@ -916,21 +931,8 @@ impl DecisionProvider for DexterDoubleProvider {
                     None => abstain(AbstainReason::InsufficientContext),
                 },
                 _ => abstain(AbstainReason::OutOfScope),
-            };
-            answers.push(QuestionAnswer {
-                question_id: question.id.clone(),
-                outcome,
-            });
-        }
-        BatchOutcome {
-            provider_id: self.provider_id().to_string(),
-            provider_version: self.provider_version(),
-            computed_revision: batch.expected_revision,
-            answered_at_ms: batch.issued_at_ms.saturating_add(self.latency_ms),
-            expires_at_ms: batch.issued_at_ms.saturating_add(self.ttl_ms),
-            cost_units: AdapterKind::Dexter.cost_units(),
-            answers,
-        }
+            },
+        )
     }
 }
 
