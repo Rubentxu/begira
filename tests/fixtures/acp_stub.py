@@ -11,6 +11,8 @@ session/cancel. Argumentos `clave=valor`:
   mode         explain|cancel|late_cancel|ignore_cancel|fs_probe|die_on_cancel|hang (defecto explain)
   gpid_log     ruta donde `hang` anota el pid de su proceso nieto vivo
   external     lista separada por comas para _meta.begira.externalCapabilities
+  external_raw JSON literal para _meta.begira.externalCapabilities (matriz
+               BEG-085: declaraciones inválidas, p. ej. [123,null] o "terminal")
   external_empty 1 declara _meta.begira.externalCapabilities = [] (explícito vacío)
   strict_guarantee 1 declara _meta."begira.strictObserverGuarantee": true
   mcp_context  1 declara _meta."begira.mcpContext": true
@@ -39,6 +41,7 @@ NAME = ARGS.get("name", "stub-agent")
 VERSION = ARGS.get("version", "1.0")
 MODE = ARGS.get("mode", "explain")
 EXTERNAL = [e for e in ARGS.get("external", "").split(",") if e]
+EXTERNAL_RAW = ARGS.get("external_raw", "")
 EXTERNAL_EMPTY = ARGS.get("external_empty", "0") == "1"
 STRICT_GUARANTEE = ARGS.get("strict_guarantee", "0") == "1"
 MCP_CONTEXT = ARGS.get("mcp_context", "0") == "1"
@@ -336,7 +339,12 @@ def main():
             meta = {}
             if MCP_CONTEXT:
                 meta["begira.mcpContext"] = True
-            if EXTERNAL:
+            if EXTERNAL_RAW:
+                try:
+                    meta["begira.externalCapabilities"] = json.loads(EXTERNAL_RAW)
+                except Exception:
+                    meta["begira.externalCapabilities"] = EXTERNAL_RAW
+            elif EXTERNAL:
                 meta["begira.externalCapabilities"] = EXTERNAL
             elif EXTERNAL_EMPTY:
                 meta["begira.externalCapabilities"] = []

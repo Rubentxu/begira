@@ -146,6 +146,49 @@ fn read_log(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// Relee la salida JSONL con un parser independiente (Python `json`,
+/// `tests/fixtures/acp_jsonl_check.py`): detecta claves repetidas y
+/// resume las etiquetas de capacidad por línea (DoD BEG-085).
+fn check_jsonl(body: &str) -> String {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_jsonl_check.py");
+    let mut cmd = Command::new("python3")
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    let out = cmd.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "lector independiente: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Ejecuta un escenario de la matriz y lo relee con el parser
+/// independiente exigiendo cero claves repetidas en toda la salida.
+fn run_matrix(tag: &str, extra: &[String]) -> (String, String) {
+    let mut args: Vec<String> = extra.to_vec();
+    args.push(format!("log={}", log_path(tag).display()));
+    let out = run_acp(&[], &stub_cmd(&args));
+    let body = stdout(&out);
+    assert_eq!(exit_code(&out), 0, "{body}");
+    let summary = check_jsonl(&body);
+    assert!(
+        summary.contains("\"duplicates\": []"),
+        "sin claves JSON repetidas (releído con Python json): {summary}\n---\n{body}"
+    );
+    (body, summary)
+}
+
 #[test]
 fn compatible_turn_presents_three_classes_and_denies_permission_by_default() {
     // AC#1+#2: negociación v1, propuesta visible, permiso presentado
@@ -683,6 +726,140 @@ fn absent_empty_and_verified_declarations_are_distinguished() {
     // La alternativa se conserva: propuesta y permiso siguen presentándose.
     assert!(body.contains("\"class\":\"proposal\""), "{body}");
     assert!(body.contains("\"class\":\"permission_request\""), "{body}");
+}
+
+#[test]
+fn capability_matrix_distinguishes_absent_empty_invalid_and_declared() {
+    // BEG-085 (DoD): matriz de mensajes sintéticos releída con un
+    // parser independiente (Python json): cuatro estados separados
+    // (AC1), lo solo declarado etiquetado como declarado en
+    // negociación, permiso y resumen (AC2) y ninguna clave JSON
+    // repetida (AC3: `kind` es el tipo de evento; la clase de la
+    // herramienta va en `tool_kind`).
+
+    // (a) Ausente: sin declaración, sin verificar.
+    let (_body, summary) = run_matrix("b85-ausente", &[]);
+    assert!(
+        summary.contains("\"external_declaration\": \"absent\""),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("\"capability_verification\": \"absent_unverified\""),
+        "{summary}"
+    );
+
+    // (b) Lista vacía válida: declarada, pero sin garantía.
+    let (_body, summary) = run_matrix("b85-vacia", &["external_empty=1".into()]);
+    assert!(
+        summary.contains("\"external_declaration\": \"empty\""),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("\"capability_verification\": \"declared_empty_unverified\""),
+        "{summary}"
+    );
+    assert!(summary.contains("\"strict_observer\": false"), "{summary}");
+
+    // (c) Declarada: «declared_unverified» y etiqueta por capacidad
+    // en negociación, permiso y resumen (3 apariciones de cada una).
+    let (body, summary) = run_matrix("b85-declarada", &["external=terminal,filesystem".into()]);
+    assert!(
+        summary.contains("\"external_declaration\": \"declared\""),
+        "{summary}"
+    );
+    assert_eq!(
+        summary
+            .matches("\"capability_verification\": \"declared_unverified\"")
+            .count(),
+        3,
+        "negociación + permiso + resumen: {summary}"
+    );
+    assert_eq!(
+        summary
+            .matches("declared_external_capability:terminal")
+            .count(),
+        3,
+        "{summary}"
+    );
+    assert!(
+        summary.contains("\"tool_kind\": \"execute\""),
+        "la clase de la herramienta no repite `kind`: {summary}"
+    );
+    let perm = body
+        .lines()
+        .find(|l| l.contains("\"class\":\"permission_request\""))
+        .expect("permiso presentado");
+    assert!(
+        perm.contains("\"capability_verification\":\"declared_unverified\"")
+            && perm.contains("declared_external_capability:terminal"),
+        "{perm}"
+    );
+    assert!(
+        perm.contains("\"tool_kind\":\"execute\"") && !perm.contains("\"kind\":\"execute\""),
+        "sin clave kind duplicada en el permiso: {perm}"
+    );
+    let fin = line_with(&body, "final");
+    assert!(
+        fin.contains("\"capability_verification\":\"declared_unverified\""),
+        "{fin}"
+    );
+
+    // (d) Entradas inválidas: ni ausente ni vacía válida; bloquea lo estricto.
+    let (body, summary) = run_matrix("b85-invalidas", &["external_raw=[123,null,\"\"]".into()]);
+    assert!(
+        summary.contains("\"external_declaration\": \"invalid\""),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("\"capability_verification\": \"invalid_unverified\""),
+        "{summary}"
+    );
+    assert!(summary.contains("declaration_invalid"), "{summary}");
+    assert!(
+        summary.contains("\"observer_scope\": \"unknown\""),
+        "{summary}"
+    );
+    assert!(summary.contains("\"strict_observer\": false"), "{summary}");
+    assert!(
+        !summary.contains("\"external_declaration\": \"empty\"")
+            && !summary.contains("\"external_declaration\": \"absent\""),
+        "inválida no se confunde con vacía ni ausente: {summary}"
+    );
+    let fin = line_with(&body, "final");
+    assert!(
+        fin.contains("\"external_declaration\":\"invalid\""),
+        "{fin}"
+    );
+
+    // (e) No-lista: presente pero malformado, tampoco ausente.
+    let (_body, summary) = run_matrix("b85-nolista", &["external_raw=\"terminal\"".into()]);
+    assert!(
+        summary.contains("\"external_declaration\": \"invalid\""),
+        "{summary}"
+    );
+
+    // (f) Mixta: legibles declaradas + inválidas a la vista.
+    let (body, _summary) = run_matrix("b85-mixta", &["external_raw=[\"terminal\",123]".into()]);
+    let negotiation = line_with(&body, "negotiation");
+    assert!(
+        negotiation.contains("\"external_declaration\":\"invalid\"")
+            && negotiation.contains("\"declared_external_capabilities\":[\"terminal\"]")
+            && negotiation.contains("\"observer_scope\":\"declared_external_capabilities\"")
+            && negotiation.contains("agent_external_capability_not_isolated:terminal")
+            && negotiation.contains("declaration_invalid"),
+        "{negotiation}"
+    );
+
+    // (g) Garantía contrastada en forma: sigue siendo declaración.
+    let (_body, summary) = run_matrix(
+        "b85-forma",
+        &["external_empty=1".into(), "strict_guarantee=1".into()],
+    );
+    assert!(
+        summary.contains("\"capability_verification\": \"declared_empty_form_checked\""),
+        "{summary}"
+    );
+    assert!(summary.contains("\"strict_observer\": true"), "{summary}");
 }
 
 #[test]
