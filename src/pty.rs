@@ -19,6 +19,36 @@
 //! hijo reactivara ECHO, el eco sería indistinguible de su salida
 //! (límite documentado; las aplicaciones que piden secretos
 //! desactivan el eco ellas mismas).
+//!
+//! Límites e invariantes de las operaciones de este adaptador
+//! (BEG-072; el contrato público llamable es el de `serve`):
+//! - `spawn` exige comando no vacío y `cols`/`rows` >= 1: con
+//!   cualquier dimensión a 0, comando vacío o argumento con NUL
+//!   devuelve `InvalidInput` sin crear hijo. El hijo nace líder de
+//!   sesión con la esclava como terminal de control y stdio;
+//!   `$TERM` solo se fija a `xterm-256color` si no venía dado. Un
+//!   hilo lector entrega trozos de salida al sumidero hasta EOF/EIO;
+//!   este adaptador no acota ni retiene: el tope de replay, vista y
+//!   evidencia lo aplica el consumidor (`serve`/`screen`), no la PTY.
+//! - `resize` aplica `TIOCSWINSZ` sobre el máster (el hijo en primer
+//!   plano recibe `SIGWINCH` por el kernel) y devuelve el error del
+//!   ioctl si falla. El rango útil 1..=1000 lo valida el llamante
+//!   (cliente `--cols`/`--rows` y ruta `/resize`); el adaptador no
+//!   revalida el rango ni redimensiona modelo alguno por sí mismo.
+//! - `write_input` escribe todos los bytes dados o devuelve el error
+//!   de E/S: no acota por sí mismo (el tope de 512 bytes por efecto y
+//!   la revalidación de arriendo, destino, acción, revisión,
+//!   secuencia, vencimiento y primer plano son de `turn.rs`/`serve`,
+//!   y el tecleo humano revalida su primer plano en `serve`). Sin
+//!   turno válido o sin intervención local no hay llamante: las
+//!   rutas de consulta del socket no llegan a esta función.
+//! - `wait` cachea el desenlace del hijo (éxito, código != 0 o señal;
+//!   `-1` solo si `waitpid` falla de forma inesperada) y reintenta
+//!   ante `EINTR`. `foreground_pgrp` devuelve `None` si `tcgetpgrp`
+//!   falla, y el turno falla cerrado ante ese `None` (no envía).
+//! - `RawTerminal` (tecleo humano local) restaura el `termios`
+//!   guardado al soltar la guarda, mejor esfuerzo vía `TCSETS`; si
+//!   el proceso muere con la guarda viva, la restauración no ocurre.
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -187,6 +217,8 @@ impl PtyHandle {
     }
 
     /// Redimensiona la PTY (`TIOCSWINSZ`): el hijo recibe SIGWINCH.
+    /// Devuelve el error del ioctl si falla; el rango lo valida el
+    /// llamante (ver límites del módulo).
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         let mut ws = Winsize {
             ws_row: rows,
@@ -278,7 +310,11 @@ fn decode_status(status: i32) -> Outcome {
 
 /// Lanza `cmd` en una PTY nueva de `cols`×`rows`. `sink` recibe cada
 /// trozo de salida leído del máster en un hilo dedicado (bloqueante),
-/// hasta que la salida se agota (EOF/EIO al morir el hijo).
+/// hasta que la salida se agota (EOF/EIO al morir el hijo). Errores:
+/// `InvalidInput` si falta el comando, alguna dimensión es 0 o un
+/// argumento contiene NUL; en otro caso, el error de E/S que frene la
+/// creación. Este adaptador no retiene ni acota lo entregado al
+/// sumidero (ver límites del módulo).
 pub fn spawn<F>(cmd: &[String], cols: u16, rows: u16, sink: F) -> io::Result<PtyHandle>
 where
     F: Fn(&[u8]) + Send + Sync + 'static,

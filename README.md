@@ -41,15 +41,50 @@ cargo build --release
 ./target/release/begira run -- sleep 30
 ```
 
-Al iniciar imprime una única instrucción de descubrimiento local (socket Unix con permiso `0600`, solo lectura) para consultar el estado y esperar el resultado desde otra shell:
+Al iniciar imprime una única instrucción de descubrimiento local (socket Unix con permiso `0600`) en la que cada operación va etiquetada por clase (BEG-072, sección siguiente). Desde otra shell:
 
 ```bash
-curl --unix-socket $SOCK http://localhost/status   # {"state":"running"}
-curl --unix-socket $SOCK http://localhost/wait     # bloquea hasta terminar
-curl -X DELETE --unix-socket $SOCK http://localhost/revoke  # retira el acceso
+# CONSULTA (observador, solo lectura; no escribe en el comando):
+curl --unix-socket $SOCK http://localhost/status   # 200 {"state":"running"}
+curl --unix-socket $SOCK http://localhost/wait     # 200 al terminar; bloquea hasta entonces
+# REVOCACIÓN (propietario; retira el acceso, no es una consulta):
+curl -X DELETE --unix-socket $SOCK http://localhost/revoke  # 200 {"state":"revoked"}
 ```
 
-El resultado se conserva tras terminar el comando y distingue éxito, `exit_code` distinto de cero y `signal` de terminación. Revocar des-enlaza el socket (la referencia caduca) sin matar el comando. El primer plano sale con el código del comando (`128+señal` si muere por señal). Sin dependencias externas: solo `std` de Rust.
+Contrato de estos tres ejemplos: `/status` responde `200` con `{"state":"running"}` en curso y, tras terminar, el resultado conservado (`{"state":"finished","outcome":"success","code":0}`, `outcome":"exit_code"` con su `code`, o `outcome":"signal"` con su `signal`); `/wait` responde ese mismo JSON al terminar el comando (bloquea hasta entonces salvo `?timeout_ms=N`) y no tiene ningún efecto sobre el hijo; `DELETE /revoke` responde `200 {"state":"revoked"}`, des-enlaza el socket (la referencia caduca: las conexiones nuevas ya no encuentran la ruta) sin matar el comando en modo normal. Errores comunes de cualquier ruta publicada: `404 {"error":"not_found"}` si la ruta no existe, `405 {"error":"method_not_allowed"}` si el método no es el admitido por esa ruta y `400 {"error":"bad_request"}` ante parámetros inválidos. El primer plano sale con el código del comando (`128+señal` si muere por señal). Sin dependencias externas: solo `std` de Rust.
+
+## Propietario, observador y escritura consentida (BEG-072)
+
+Antes de probar una sesión conviene distinguir quién hace qué. El **propietario** es quien comparte su sesión (`begira run`); el **observador** la consulta sin tocarla. Con `--pty` existe además una única escritura hacia la terminal, y es siempre consentida y revocable. La ayuda (`begira help`), el anuncio de descubrimiento de `run` y esta sección separan las tres clases con el vocabulario ya existente; no se añadió ninguna opción a la CLI.
+
+| Clase | Quién | Operaciones (vocabulario existente) | Resultado y errores | Efecto |
+| --- | --- | --- | --- | --- |
+| **CONSULTA** | Observador | `GET /status`, `/wait`, `/process`, `/pressure`, `/screen`, `/events`, `/evidence`, `/marks`, `/domain/operations`, `/v1/obi/status`; subcomandos `status`, `wait`, `screen`, `process`, `events`, `evidence`…; MCP `get_*` (BEG-020); consumo de Shoulder solo-GET (BEG-006); `remote query` invitado (BEG-036) | JSON de estado/pantalla/eventos (ver cada sección). Sin `--pty`: `409 {"error":"pty_not_enabled"}` en `/screen`, `/events`, `/guide*`, `/uat*`, `/turn*` y `/resize`. Cursor de `/events` adelantado: `409 {"error":"cursor_ahead"}` | Ninguno sobre el hijo ni la PTY: no escribe teclas. `/wait` y `/events?timeout_ms=` solo esperan. Lo tecleado por otros nunca entra en la vista del observador |
+| **REVOCACIÓN** | Propietario | `DELETE /revoke` (`begira revoke`); `POST /turn/revoke` (revocar el turno); `remote revoke` / `DELETE /remote/invite` (revocar una invitación) | `DELETE /revoke` responde `200 {"state":"revoked"}`; revocar el turno cancela lo no enviado; revocar una invitación cierra nuevas consultas remotas | `/revoke` des-enlaza el socket (referencia caduca) sin matar el comando en modo normal; con `--pty`, al cerrar el máster el hijo puede recibir `SIGHUP`. Revocar el turno no deshace lo ya enviado. `shoulder disconnect` **no** es revocación del servidor: solo invalida el acceso local del consumidor y la sesión original sigue |
+| **ESCRITURA CONSENTIDA** | Propietario, o delegado con turno | Turno delegado (BEG-022): `begira turn grant/effect/reconcile/return`, rutas `/turn/*`. Tecleo humano local (BEG-055): la terminal propia de quien lanzó `run --pty` | `grant` responde token+generation una vez; `effect` queda `uncertain` hasta `reconcile applied\|not_applied`. Errores `409`: `turn_held`, `stale_revision`, `foreground_changed`, `uncertain_pending`, `stale_seq`, `destination_mismatch`, `action_mismatch`, `no_turn`; `500 foreground_unknown` (falla cerrado, sin enviar); `400 bad_request` ante parámetros inválidos; sin `--pty`, `409 pty_not_enabled` | Escribe en la PTY solo tras revalidar arriendo, destino, acción, revisión, secuencia, vencimiento y programa en primer plano (tope de 512 bytes por efecto). Lo tecleado no se comunica a los observadores: fuera de pantalla, replay y evidencia (solo metadatos) |
+
+Dos precisiones para no prometer de más. Primera: en el socket local la separación es por rol e intención, no por autenticación por cliente —el socket nace `0600` y quien tenga acceso local a esa ruta (el mismo usuario) puede llamar cualquier ruta publicada, incluida la revocación; el titular de un turno se autodeclara (su nombre queda como actor desconocido en la evidencia, nunca inventado). Segunda: la lectura estricta sí es estructural donde no hay socket del propietario —MCP (BEG-020, solo `get_*`), el remoto invitado (BEG-036, solo consulta; cualquier escritura responde `read_only`) y el adaptador de Shoulder (BEG-006, solo GET sobre rutas conocidas, con `run`/`send-keys` deshabilitados) no exponen verbo de escritura. El resto de rutas POST del socket (marcar, redimensionar, guía, hallazgos, dominio, trazas) es control local del propietario sobre el supervisor: actúa sobre la sesión, pero no teclea en la PTY.
+
+Demostración en dos terminales (la respuesta real de cada ejemplo se verificó contra las rutas publicadas; el procedimiento y sus salidas están en la entrega de BEG-072). Terminal del propietario, que arranca una sesión observada cuya shell anuncia cada línea que recibe:
+
+```bash
+begira run --pty --cols 80 --rows 24 -- sh -c 'while IFS= read -r line; do printf "ORDEN:%s\n" "$line"; eval "$line"; done'
+# el anuncio etiqueta consulta / revocación / escritura consentida y la ruta $SOCK
+```
+
+Terminal del observador, solo consulta por curl sobre ese socket:
+
+```bash
+curl --unix-socket $SOCK http://localhost/status            # CONSULTA: 200 {"state":"running"}
+curl --unix-socket $SOCK http://localhost/screen            # CONSULTA: 200 instantánea JSON (gen, cursor, líneas)
+curl --unix-socket $SOCK 'http://localhost/events?since=0'   # CONSULTA: 200 eventos retenidos desde el cursor
+curl --unix-socket $SOCK http://localhost/turn              # CONSULTA: 200 {"state":"none",...} (sin token ni contenido)
+curl --unix-socket $SOCK http://localhost/nope              # error: 404 {"error":"not_found"}
+```
+
+Y la escritura consentida, ya como propietario/delegado y no como observador: se concede el turno único con la revisión vigente de la pantalla (`rev=GEN`), un segundo `grant` responde `409 turn_held`, el `effect` deja el envío incierto hasta reconciliar `applied` observando la pantalla —donde aparece el efecto `ORDEN:`— y `return` cierra el arriendo; revocar el acceso (`DELETE /revoke`, clase revocación) es lo último, porque des-enlaza el socket. El tecleo humano en la primera terminal es el otro camino de escritura consentida (BEG-055) y tampoco sale hacia el observador. Sin `--pty` no hay escritura consentida posible: `/screen`, `/events` y `/turn*` responden `409 pty_not_enabled` y `/status` sigue consultable.
+
+Contraste con Shoulder conservando la sesión original (BEG-006): contra una sesión de Shoulder ya compartida en lectura y autorizada, `begira shoulder discover/screen/status/output/wait` consume solo GET sobre las rutas conocidas de la guía y `disconnect` invalida únicamente el acceso local —la sesión original permanece intacta y sigue sirviendo tras desconectar—. En esta máquina Shoulder no está instalado, así que el contraste ejecutado para BEG-072 (como el de BEG-006) se hizo contra un **doble fiel etiquetado** como tal: un stub local que implementa el contrato de la guía en su variante compatible y registra todas las peticiones (cero no-GET); el contraste contra una instalación real autorizada queda pendiente de una máquina que la tenga, siguiendo el mismo procedimiento.
 
 ## Marcar «aquí me he perdido» (BEG-005)
 
@@ -68,18 +103,18 @@ Cada hecho conserva fuente, instancia, época, secuencia y actor conocido (o `un
 Con `--pty`, el comando nace en una PTY elegida por Begira y su pantalla visible se puede consultar sin recorrer el historial:
 
 ```bash
-begira run --pty -- sh -c 'make -j4'           # o tu editor/compilación
-curl --unix-socket $SOCK http://localhost/screen          # instantánea JSON
-curl --unix-socket $SOCK "http://localhost/screen?since=N" # solo filas modificadas desde N
-begira screen --socket $SOCK                  # o el subcomando cliente
-begira resize --socket $SOCK --cols 120 --rows 40
+begira run --pty -- sh -c 'make -j4'           # PROPIETARIO: o tu editor/compilación
+curl --unix-socket $SOCK http://localhost/screen          # CONSULTA: 200 instantánea JSON
+curl --unix-socket $SOCK "http://localhost/screen?since=N" # CONSULTA: 200 solo filas modificadas desde N
+begira screen --socket $SOCK                  # CONSULTA: o el subcomando cliente
+begira resize --socket $SOCK --cols 120 --rows 40  # CONTROL LOCAL del propietario: 200 {"cols":120,"rows":40,"gen":N}
 ```
 
-La instantánea incluye generación, tamaño, cursor (posición y visibilidad), pantalla alternativa activa y filas de texto. El diff desde una generación responde solo las filas tocadas después; si la base ya no sirve (resize, cambio de pantalla, reseteo o pausa) lo marca con `snapshot_required:true` y entrega la instantánea completa. Al salir de una TUI se restaura la pantalla principal (y el cursor guardado con el modo 1049).
+La instantánea incluye generación, tamaño, cursor (posición y visibilidad), pantalla alternativa activa y filas de texto. El diff desde una generación responde solo las filas tocadas después; si la base ya no sirve (resize, cambio de pantalla, reseteo o pausa) lo marca con `snapshot_required:true` y entrega la instantánea completa. Al salir de una TUI se restaura la pantalla principal (y el cursor guardado con el modo 1049). Contrato: `GET /screen` responde `200` con esa instantánea o diff; sin `--pty`, `409 {"error":"pty_not_enabled"}`. `POST /resize?cols=N&rows=M` (control local, no teclea) responde `200 {"cols":N,"rows":M,"gen":G}` y redimensiona PTY y modelo (el hijo recibe `SIGWINCH`); sin `--pty` responde el mismo `409`, con dimensiones fuera de `1..=1000` responde `400 {"error":"bad_request"}`, y si el ioctl falla, `500 {"error":"resize_failed"}`. Los límites completos del adaptador PTY (creación, escritura acotada en la capa de turno, espera cacheada y primer plano) están en la cabecera de `src/pty.rs`.
 
 Garantías de la vista:
 
-- **Entradas privadas fuera.** Solo entra la salida de la PTY; la esclava nace sin ECHO y no existe ningún camino para escribir hacia ella desde los clientes. Tampoco se exponen argv ni entorno.
+- **Entradas privadas fuera.** Solo entra la salida de la PTY en la vista; la esclava nace sin ECHO, así el eco de lo tecleado tampoco entra. Escribir hacia ella solo es posible como escritura consentida (BEG-072): el turno delegado y revalidado de BEG-022 o el tecleo humano local de BEG-055 —ninguna ruta de consulta escribe, y lo escrito no se comunica a los observadores—. Tampoco se exponen argv ni entorno. Límite: si el propio programa hijo reactiva ECHO, su eco sería indistinguible de su salida.
 - **Zona no depurable = pausa.** Cadenas opacas DCS/APC/PM/SOS (p. ej. gráficos kitty/sixel) congelan la proyección y la marcan (`paused:true`, `pause_reason`); se reanuda con un reseteo completo o al salir de la pantalla alternativa. Nunca se inventa texto.
 - **El visor no ejecuta nada.** El modelo consume las secuencias y el JSON devuelve solo texto escapado; la carga de un OSC (p. ej. el portapapeles de OSC 52) nunca entra en la vista.
 
