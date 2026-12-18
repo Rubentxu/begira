@@ -91,12 +91,32 @@ use protocol::ClientState;
 
 const DEFAULT_RETAIN_SECS: u64 = 600;
 
+/// Invocación Native Messaging de Chromium: el manifiesto apunta al
+/// binario sin subcomando y Chromium pasa el origen de la extensión
+/// (`chrome-extension://<id>/`) como primer argumento, con stdin por
+/// tubería. Solo entonces (nunca desde una terminal) se entra en el
+/// anfitrión de pestaña; `begira` a mano sigue mostrando el uso.
+fn native_messaging_invocation(args: &[String]) -> bool {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return false;
+    }
+    match args.first() {
+        None => true,
+        Some(first) => first.starts_with("chrome-extension://"),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         None => {
-            eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|help> ... (begira help para detalle)");
-            2
+            if native_messaging_invocation(&args) {
+                tabhost::run_stdio()
+            } else {
+                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|help> ... (begira help para detalle)");
+                2
+            }
         }
         Some("help") | Some("--help") | Some("-h") => {
             print_help();
@@ -141,6 +161,11 @@ fn main() {
         // BEG-007: anfitrión Native Messaging (stdio con frames LE+JSON)
         // para la extensión de la pestaña elegida. Sin argumentos.
         Some("tab-host") => tabhost::run_stdio(),
+        // Lanzado por el manifiesto Native Messaging: Chromium pasa el
+        // origen de la extensión como primer argumento (BEG-043: sin
+        // esto el anfitrión jamás arrancaba por el canal real).
+        Some(other) if other.starts_with("chrome-extension://")
+            && native_messaging_invocation(&args) => tabhost::run_stdio(),
         // BEG-015: productor externo de hechos de dominio (proceso
         // separado del supervisor que correlaciona; guion por stdin).
         Some("ext-producer") => cmd_ext_producer(&args[1..]),
