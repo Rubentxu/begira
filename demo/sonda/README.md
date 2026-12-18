@@ -112,6 +112,10 @@ nunca la recarga, la recompila ni la bloquea.
   seleccionado suma `paused_missed` (contado y mostrado), sin emitir
   y sin bloquear el cálculo. Vencido el plazo, la entrega cesa en la
   misma instancia (estado `INACTIVA`) y la app sigue midiendo.
+  (BEG-101) La caducidad también aplica en pausa:
+  `sonda_pause(now_ms)` y `sonda_state(now_ms)` llevan el reloj del
+  camino de espera, así una pausa sin entregas caduca en su plazo,
+  las pérdidas dejan de crecer y reanudar exige una activación nueva.
 - **Coste con y sin observación, medido:** pasada de matriz
   0,875 → 0,940 ms (+7,43 % en la corrida registrada; 12,50 % en otra),
   tick de la app 0,00085 → 0,00090 ms (+5,88 %), heap JS sin delta

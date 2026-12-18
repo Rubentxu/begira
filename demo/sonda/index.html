@@ -61,7 +61,7 @@ try {
   const stateName = c => c === 1 ? 'ACTIVA' : c === 2 ? 'EN PAUSA' : 'INACTIVA';
   function counters() {
     return {
-      state: ex.sonda_state(), emitted: N(ex.sonda_emitted()),
+      state: ex.sonda_state(performance.now()), emitted: N(ex.sonda_emitted()),
       dropped: N(ex.sonda_dropped()), pausedMissed: N(ex.sonda_paused_missed()),
       appTicks: N(ex.sonda_app_ticks()), queued: N(ex.sonda_queued()),
       checksum: state.checksum,
@@ -110,7 +110,7 @@ try {
     res.textContent += `\nactivate object=${state.selectedId} ok=${ok} startNow=${state.startNow.toFixed(1)} ttl_ms=10000`;
     render();
   });
-  $('btn-pause').addEventListener('click', () => { ex.sonda_pause(); render(); });
+  $('btn-pause').addEventListener('click', () => { ex.sonda_pause(performance.now()); render(); });
   $('btn-resume').addEventListener('click', () => { ex.sonda_resume(performance.now()); render(); });
   $('btn-stop').addEventListener('click', () => { ex.sonda_deactivate(); render(); });
   state.ready = true;

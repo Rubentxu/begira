@@ -115,7 +115,15 @@ impl Probe {
         }
     }
 
-    /// Reanuda si el plazo sigue vivo en `now_tick`; si venció, cesa.
+    /// Pausa en `now_tick`: primero caduca si el plazo ya venció, así
+    /// pausar tarde jamás crea una pausa zombi más allá de `expires_at`.
+    pub fn pause_at(&mut self, now_tick: u64) {
+        self.expire_if_needed(now_tick);
+        self.pause();
+    }
+
+    /// Reanuda si el plazo sigue vivo en `now_tick`; si venció, cesa
+    /// (`Idle`): reanudar una pausa caducada exige `activate` nuevo.
     pub fn resume(&mut self, now_tick: u64) {
         if let ProbeState::Paused { object_id, expires_at } = &self.state {
             if now_tick < *expires_at {
@@ -131,9 +139,16 @@ impl Probe {
     }
 
     /// Transición perezosa a `Idle` si el plazo venció en `now_tick`.
+    /// Aplica a `Active` y a `Paused` (BEG-101): pausar no congela el
+    /// plazo contratado; sin esto, una pausa cerca del vencimiento
+    /// mantenía la sesión viva y las pérdidas crecían sin límite.
     pub fn expire_if_needed(&mut self, now_tick: u64) {
-        let expired = matches!(&self.state,
-            ProbeState::Active { expires_at, .. } if now_tick >= *expires_at);
+        let expired = match &self.state {
+            ProbeState::Active { expires_at, .. } | ProbeState::Paused { expires_at, .. } => {
+                now_tick >= *expires_at
+            }
+            ProbeState::Idle => false,
+        };
         if expired {
             self.state = ProbeState::Idle;
         }
@@ -334,6 +349,7 @@ pub struct ScenarioReport {
     pub exclusion_ok: bool,      // sonda en A => cero eventos de B
     pub paused_silent: bool,     // AC#2: pausar => cesan los eventos
     pub paused_missed: u64,      // AC#2 (BEG-074): pérdida en pausa contada
+    pub paused_expired_ok: bool, // BEG-101: pausa en el 9 s caduca en su plazo
     pub expired_silent: bool,    // AC#2: vencer (10 s) => cesan
     pub resumed_emits: bool,     // reanudar dentro de plazo => vuelve a emitir
     pub queue_drops: u64,        // AC#2: cola llena => pérdidas contadas
@@ -376,6 +392,23 @@ pub fn run_scenarios(engine: &Engine) -> ScenarioReport {
     let resumed_emits = probe.emitted == before + 1;
     probe.drain();
 
+    // BEG-101: pausa en el segundo 9 sin entregas; al llegar el plazo
+    // (11_000) la pausa caduca, las pérdidas cesan y reanudar no
+    // resucita: hace falta una activación vigente explícita.
+    let mut p4 = Probe::new();
+    p4.activate("obj-A", 1_000, DEFAULT_TTL_TICKS);
+    let _ = engine.measure(Some(&mut p4), "obj-A", 0, secret, 16.0, 100.0, 1_001);
+    p4.pause_at(10_000);
+    let _ = engine.measure(Some(&mut p4), "obj-A", 0, secret, 16.0, 100.0, 10_999);
+    p4.expire_if_needed(11_000);
+    let _ = engine.measure(Some(&mut p4), "obj-A", 0, secret, 16.0, 100.0, 99_000);
+    p4.resume(99_001);
+    let _ = engine.measure(Some(&mut p4), "obj-A", 0, secret, 16.0, 100.0, 99_002);
+    let paused_expired_ok = p4.state_code() == 0 && p4.paused_missed == 1 && p4.emitted == 1;
+    p4.activate("obj-A", 100_000, DEFAULT_TTL_TICKS);
+    let _ = engine.measure(Some(&mut p4), "obj-A", 0, secret, 16.0, 100.0, 100_001);
+    let paused_expired_ok = paused_expired_ok && p4.emitted == 2;
+
     // AC#2 vencimiento: activa en 1_000 con 10_000 ms => muere en 11_000.
     let mut p2 = Probe::new();
     p2.activate("obj-A", 1_000, DEFAULT_TTL_TICKS);
@@ -396,6 +429,7 @@ pub fn run_scenarios(engine: &Engine) -> ScenarioReport {
         exclusion_ok,
         paused_silent,
         paused_missed,
+        paused_expired_ok,
         expired_silent,
         resumed_emits,
         queue_drops: p3.dropped,
@@ -412,20 +446,22 @@ pub fn full_summary(overhead_pct: f64, elapsed_ms_with: f64, elapsed_ms_without:
     let m = run_matrix(&engine);
     let s = run_scenarios(&engine);
     let ok = m.identical == m.pairs && m.foreign_events == 0 && s.activated_hot
-        && s.exclusion_ok && s.paused_silent && s.expired_silent && s.resumed_emits
+        && s.exclusion_ok && s.paused_silent && s.paused_expired_ok && s.expired_silent
+        && s.resumed_emits
         && !s.text_leaked && s.queue_drops == 200 - QUEUE_CAPACITY as u64
         && s.queue_emitted == QUEUE_CAPACITY as u64;
     format!(
         "contract={} verdict={}\n\
          matrix_pairs={} identical={} events_emitted={} events_dropped={} foreign_events={}\n\
          overhead_pct={:.2} elapsed_ms_without={:.3} elapsed_ms_with={:.3}\n\
-         activated_hot={} exclusion_ok={} paused_silent={} expired_silent={} resumed_emits={}\n\
+         activated_hot={} exclusion_ok={} paused_silent={} paused_expired_ok={} expired_silent={} resumed_emits={}\n\
          queue_capacity={} queue_emitted={} queue_drops={} paused_missed={} text_leaked={}\n\
          sample_event={}",
         CONTRACT, if ok { "PASS" } else { "FAIL" },
         m.pairs, m.identical, m.events_emitted, m.events_dropped, m.foreign_events,
         overhead_pct, elapsed_ms_without, elapsed_ms_with,
-        s.activated_hot, s.exclusion_ok, s.paused_silent, s.expired_silent, s.resumed_emits,
+        s.activated_hot, s.exclusion_ok, s.paused_silent, s.paused_expired_ok,
+        s.expired_silent, s.resumed_emits,
         QUEUE_CAPACITY, s.queue_emitted, s.queue_drops, s.paused_missed, s.text_leaked,
         s.sample_event)
 }
@@ -504,6 +540,14 @@ impl Session {
     }
 
     pub fn pause(&mut self) -> bool {
+        self.pause_at(self.last_now)
+    }
+
+    /// Pausa en `now_tick` (reloj del camino de espera): caduca antes
+    /// de pausar si el plazo ya venció. Devuelve 1 si estaba activa.
+    pub fn pause_at(&mut self, now_tick: u64) -> bool {
+        self.last_now = now_tick;
+        self.probe.expire_if_needed(now_tick);
         let was = self.probe.state_code() == 1;
         self.probe.pause();
         was
@@ -537,6 +581,15 @@ impl Session {
 
     pub fn state_code(&mut self) -> i32 {
         self.probe.expire_if_needed(self.last_now);
+        self.probe.state_code()
+    }
+
+    /// Sondeo en `now_tick`: el camino de espera también lleva reloj,
+    /// así una pausa sin ticks caduca al llegar a su plazo aunque no
+    /// haya entregas ni medidas intermedias.
+    pub fn state_code_at(&mut self, now_tick: u64) -> i32 {
+        self.last_now = now_tick;
+        self.probe.expire_if_needed(now_tick);
         self.probe.state_code()
     }
 
@@ -638,11 +691,12 @@ pub extern "C" fn sonda_activate(idx: i32, now_ms: f64, ttl_ms: f64) -> i32 {
     if ok { 1 } else { 0 }
 }
 
-/// Pausa la entrega (la app sigue midiendo). Devuelve 1 si estaba activa.
+/// Pausa la entrega en `now_ms` (la app sigue midiendo): caduca antes
+/// de pausar si el plazo ya venció. Devuelve 1 si estaba activa.
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
-pub extern "C" fn sonda_pause() -> i32 {
-    if with_session(|s| s.pause(), false) { 1 } else { 0 }
+pub extern "C" fn sonda_pause(now_ms: f64) -> i32 {
+    if with_session(|s| s.pause_at(now_ms as u64), false) { 1 } else { 0 }
 }
 
 /// Reanuda en `now_ms` si el plazo sigue vivo. Devuelve 1 si reanudó.
@@ -666,10 +720,12 @@ pub extern "C" fn sonda_app_tick(now_ms: f64) -> f64 {
     with_session(|s| s.app_tick(now_ms as u64), 0.0)
 }
 
+/// Estado sondeado en `now_ms`: el camino de espera lleva reloj, así
+/// una pausa sin ticks caduca al llegar a su plazo (BEG-101).
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
-pub extern "C" fn sonda_state() -> i32 {
-    with_session(|s| s.state_code(), 0)
+pub extern "C" fn sonda_state(now_ms: f64) -> i32 {
+    with_session(|s| s.state_code_at(now_ms as u64), 0)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -746,7 +802,7 @@ mod tests {
     #[test]
     fn scenarios_all_ok() {
         let s = run_scenarios(&Engine);
-        assert!(s.activated_hot && s.exclusion_ok && s.paused_silent);
+        assert!(s.activated_hot && s.exclusion_ok && s.paused_silent && s.paused_expired_ok);
         assert_eq!(s.paused_missed, 2);
         assert!(s.expired_silent && s.resumed_emits && !s.text_leaked);
         assert_eq!(s.queue_emitted, QUEUE_CAPACITY as u64);
@@ -789,6 +845,97 @@ mod tests {
         let ticks = s.app_ticks;
         s.app_tick(11_050);
         assert_eq!(s.app_ticks, ticks + 1);
+    }
+
+    #[test]
+    fn beg101_pause_at_9s_expires_and_losses_stop() {
+        // AC1/AC2 (reloj controlado): activación en 1_000 con TTL 10_000
+        // => vence en 11_000. Pausa en el segundo 9 (tick 10_000) SIN
+        // entregas posteriores: al llegar el plazo, la sesión caduca
+        // también en pausa, las pérdidas dejan de crecer y reanudar
+        // exige una activación vigente explícita.
+        let e = Engine;
+        let t = "abc";
+        let mut p = Probe::new();
+        p.activate("obj-A", 1_000, DEFAULT_TTL_TICKS);
+        let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, 1_001);
+        assert_eq!(p.emitted, 1);
+        p.pause();
+        assert_eq!(p.state_code(), 2);
+        let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, 10_000);
+        let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, 10_999);
+        assert_eq!(p.paused_missed, 2);
+        // Sin medir: el sondeo con reloj en el plazo caduca la pausa.
+        p.expire_if_needed(11_000);
+        assert_eq!(p.state_code(), 0, "la pausa no sobrevive a su plazo");
+        // Tras caducar, las pérdidas dejan de crecer.
+        let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, 11_000);
+        let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, 99_000);
+        assert_eq!(p.paused_missed, 2);
+        assert_eq!(p.emitted, 1);
+        assert_eq!(p.dropped, 0);
+        // Reanudar tras caducar no resucita la sesión.
+        p.resume(99_001);
+        assert_eq!(p.state_code(), 0);
+        let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, 99_002);
+        assert_eq!(p.emitted, 1);
+        // Una activación vigente explícita sí vuelve a entregar.
+        p.activate("obj-A", 100_000, DEFAULT_TTL_TICKS);
+        let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, 100_001);
+        assert_eq!(p.emitted, 2);
+    }
+
+    #[test]
+    fn beg101_session_pause_expires_on_poll_without_ticks() {
+        // AC1 en la sesión viva: pausa en el segundo 9 y NINGÚN tick de
+        // app después; el sondeo con reloj (state_code_at) caduca igual.
+        let mut s = Session::new();
+        assert!(s.activate_idx(0, 1_000, DEFAULT_TTL_TICKS));
+        s.app_tick(10_000);
+        assert_eq!(s.emitted(), 1);
+        assert!(s.pause());
+        s.app_tick(10_999);
+        assert_eq!(s.paused_missed(), 1);
+        assert_eq!(s.state_code_at(11_500), 0);
+        s.app_tick(12_000);
+        s.app_tick(13_000);
+        assert_eq!(s.paused_missed(), 1, "las pérdidas cesan tras caducar");
+        assert_eq!(s.emitted(), 1);
+        assert!(!s.resume(13_001), "reanudar tras caducar exige reactivar");
+        assert!(s.activate_idx(0, 14_000, DEFAULT_TTL_TICKS));
+        s.app_tick(14_100);
+        assert_eq!(s.emitted(), 2);
+    }
+
+    #[test]
+    fn beg101_10000_cycles_drained_and_saturated_square() {
+        // AC3: 10.000 intentos drenados y 10.000 saturados, por separado;
+        // entregadas + pérdidas declaradas = intentos.
+        let e = Engine;
+        let t = "abc";
+        let attempts = 10_000u64;
+        // Drenado: se drena tras cada intento (consumidor al día).
+        let mut p = Probe::new();
+        p.activate("obj-A", 0, u64::MAX / 2);
+        let mut delivered = 0u64;
+        for i in 1..=attempts {
+            let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, i);
+            delivered += p.drain().len() as u64;
+        }
+        assert_eq!(delivered, attempts);
+        assert_eq!(p.emitted, attempts);
+        assert_eq!(p.dropped, 0);
+        assert_eq!(p.emitted + p.dropped, attempts);
+        // Saturado: sin drenar; la cola se llena en QUEUE_CAPACITY.
+        let mut p = Probe::new();
+        p.activate("obj-A", 0, u64::MAX / 2);
+        for i in 1..=attempts {
+            let _ = e.measure(Some(&mut p), "obj-A", 0, t, 16.0, 100.0, i);
+        }
+        assert_eq!(p.emitted, QUEUE_CAPACITY as u64);
+        assert_eq!(p.dropped, attempts - QUEUE_CAPACITY as u64);
+        assert_eq!(p.emitted + p.dropped, attempts);
+        assert_eq!(p.drain().len() as u64, QUEUE_CAPACITY as u64);
     }
 
     #[test]
