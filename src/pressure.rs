@@ -51,6 +51,17 @@
 //! fuentes existen como vocabulario cerrado y resumen honesto:
 //! pausar una fuente sin consumidor cableado se rechaza declarado
 //! (`source_not_queued`) en vez de fingir un efecto.
+//!
+//! BEG-081: la frontera de una marca distingue tres cortes de
+//! bytes —pendientes (en cola o retirados sin aplicar),
+//! aplicados (`ack`) y descartados— vía [`PressureQueue::fence`].
+//! Un descarte en la época vigente deja la cobertura parcial
+//! **aunque la cola se vacíe después** (aun si los bytes perdidos
+//! eran invisibles, p. ej. BEL): solo una resincronización
+//! acreditada ([`PressureQueue::accredit_resync`], p. ej. el RIS
+//! que el consumidor acaba de aplicar, con su secuencia) abre una
+//! época íntegra para las vistas futuras, sin reescribir las
+//! fronteras ya tomadas.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
@@ -170,7 +181,9 @@ struct State {
     entries: VecDeque<Entry>,
     /// Secuencias retiradas por `take_next` y aún no confirmadas
     /// con `ack` (BEG-047): la barrera entre retirada y aplicación.
-    in_flight: Vec<u64>,
+    /// Cada entrada lleva sus bytes para poder contar los
+    /// aplicados al confirmar (BEG-081).
+    in_flight: Vec<(u64, usize)>,
     paused: Vec<SourceKind>,
     closed: bool,
     next_seq: u64,
@@ -183,6 +196,19 @@ struct State {
     dropped_bytes: u64,
     delivered: u64,
     delivered_bytes: u64,
+    /// Bytes confirmados con `ack` (procesados de verdad, BEG-081).
+    applied_bytes: u64,
+    /// Época de resincronización acreditada vigente (BEG-081):
+    /// 0 = ninguna acreditada aún.
+    resync_epoch: u64,
+    /// `dropped_bytes` acumulado al acreditar la resincronización:
+    /// lo descartado antes de esta marca ya no tiñe la época nueva.
+    dropped_bytes_at_resync: u64,
+    /// Por secuencia recién asignada, el `dropped_bytes` acumulado
+    /// en ese instante: permite acreditar «hasta esta entrega»
+    /// sin borrar descartes posteriores a ella. Se poda al
+    /// confirmar secuencias anteriores.
+    dropped_at_seq: std::collections::VecDeque<(u64, u64)>,
     origin_wait_ns_total: u128,
     origin_wait_max_ns: u64,
     origin_samples: u64,
@@ -221,6 +247,10 @@ impl PressureQueue {
                 dropped_bytes: 0,
                 delivered: 0,
                 delivered_bytes: 0,
+                applied_bytes: 0,
+                resync_epoch: 0,
+                dropped_bytes_at_resync: 0,
+                dropped_at_seq: std::collections::VecDeque::new(),
                 origin_wait_ns_total: 0,
                 origin_wait_max_ns: 0,
                 origin_samples: 0,
@@ -288,6 +318,10 @@ impl PressureQueue {
         }
         let seq = st.next_seq;
         st.next_seq += 1;
+        // BEG-081: foto del acumulado de descartes al asignar esta
+        // secuencia, para acreditar resincronizaciones «hasta aquí».
+        let dropped_then = st.dropped_bytes;
+        st.dropped_at_seq.push_back((seq, dropped_then));
         st.entries.push_back(Entry {
             seq,
             source,
@@ -330,7 +364,7 @@ impl PressureQueue {
                 // BEG-047: retirada ≠ aplicada. La entrega queda
                 // en vuelo hasta que el consumidor confirme con
                 // `ack` que ya la aplicó (pantalla y avisos).
-                st.in_flight.push(entry.seq);
+                st.in_flight.push((entry.seq, entry.payload.len()));
                 let delivery = Delivery {
                     seq: entry.seq,
                     source: entry.source,
@@ -363,12 +397,79 @@ impl PressureQueue {
     /// y quien espera al vaciado no se da por satisfecho con él.
     pub fn ack(&self, seq: u64) -> bool {
         let mut st = self.state.lock().unwrap();
-        let Some(pos) = st.in_flight.iter().position(|s| *s == seq) else {
+        let Some(pos) = st.in_flight.iter().position(|s| s.0 == seq) else {
             return false;
         };
-        st.in_flight.remove(pos);
+        let (_, bytes) = st.in_flight.remove(pos);
+        st.applied_bytes += bytes as u64;
+        // Las fotos de descarte anteriores a esta secuencia ya no
+        // se acreditarán (solo «hasta» la confirmada); la suya se
+        // conserva para una acreditación inmediata.
+        while st
+            .dropped_at_seq
+            .front()
+            .map(|(s, _)| *s < seq)
+            .unwrap_or(false)
+        {
+            st.dropped_at_seq.pop_front();
+        }
         self.cond.notify_all();
         true
+    }
+
+    /// Frontera de la cola en este instante (BEG-081): copia
+    /// inmutable de los tres cortes —pendientes en cola, en vuelo
+    /// sin aplicar, aplicados con `ack`— y de lo descartado en la
+    /// época de resincronización vigente. Tomarla no altera la
+    /// cola ni reescribe fronteras anteriores.
+    pub fn fence(&self) -> Fence {
+        let st = self.state.lock().unwrap();
+        Fence {
+            resync_epoch: st.resync_epoch,
+            pending: st.entries.len(),
+            pending_bytes: st.buffered_bytes as u64,
+            in_flight: st.in_flight.len(),
+            in_flight_bytes: st.in_flight.iter().map(|(_, b)| *b as u64).sum(),
+            applied_bytes: st.applied_bytes,
+            discarded_bytes: st.dropped_bytes,
+            discarded_since_resync: st.dropped_bytes - st.dropped_bytes_at_resync,
+        }
+    }
+
+    /// Acredita una resincronización hasta la entrega `up_to_seq`
+    /// (BEG-081): el consumidor la llama tras aplicar una frontera
+    /// íntegra nueva (p. ej. el RIS de pantalla). Los descartes
+    /// acumulados **hasta la asignación de esa secuencia** dejan
+    /// de teñir las vistas futuras; los posteriores siguen
+    /// contando. Devuelve la época vigente: si la foto de esa
+    /// secuencia ya no está retenida, no acredita nada (cerrado:
+    /// la cobertura sigue parcial) y devuelve la época actual.
+    /// Las fronteras ya tomadas no se alteran.
+    pub fn accredit_resync(&self, up_to_seq: u64) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        let watermark = st
+            .dropped_at_seq
+            .iter()
+            .rev()
+            .find(|(s, _)| *s <= up_to_seq)
+            .map(|(_, d)| *d);
+        let Some(watermark) = watermark else {
+            return st.resync_epoch;
+        };
+        // La marca solo avanza: una acreditación repetida o con
+        // una secuencia anterior nunca reabre pérdida ya cubierta.
+        st.dropped_bytes_at_resync = watermark.max(st.dropped_bytes_at_resync);
+        st.resync_epoch += 1;
+        while st
+            .dropped_at_seq
+            .front()
+            .map(|(s, _)| *s <= up_to_seq)
+            .unwrap_or(false)
+        {
+            st.dropped_at_seq.pop_front();
+        }
+        self.cond.notify_all();
+        st.resync_epoch
     }
 
     /// Si no queda nada por aplicar: ni pendiente en la cola ni
@@ -496,6 +597,10 @@ impl PressureQueue {
             dropped_bytes: st.dropped_bytes,
             delivered: st.delivered,
             delivered_bytes: st.delivered_bytes,
+            applied_bytes: st.applied_bytes,
+            in_flight_bytes: st.in_flight.iter().map(|(_, b)| *b as u64).sum(),
+            resync_epoch: st.resync_epoch,
+            dropped_since_resync: st.dropped_bytes - st.dropped_bytes_at_resync,
             paused: st.paused.clone(),
             origin_wait_ns_total: st.origin_wait_ns_total,
             origin_wait_max_ns: st.origin_wait_max_ns,
@@ -528,6 +633,14 @@ pub struct PressureSnapshot {
     pub dropped_bytes: u64,
     pub delivered: u64,
     pub delivered_bytes: u64,
+    /// Bytes confirmados con `ack` (BEG-081).
+    pub applied_bytes: u64,
+    /// Bytes retirados aún sin aplicar (BEG-081).
+    pub in_flight_bytes: u64,
+    /// Época de resincronización acreditada vigente (BEG-081).
+    pub resync_epoch: u64,
+    /// Bytes descartados desde esa acreditación en esta época.
+    pub dropped_since_resync: u64,
     pub paused: Vec<SourceKind>,
     pub origin_wait_ns_total: u128,
     pub origin_wait_max_ns: u64,
@@ -571,7 +684,8 @@ impl PressureSnapshot {
              \"model\":{{\"count\":{},\"total_ms\":{},\"note\":\"sin inferencia en el proceso local; solo atribución externa explícita\"}},\
              \"queue\":{{\"pending\":{},\"in_flight\":{},\"buffered_bytes\":{},\"capacity\":{},\"max_buffered_bytes\":{},\"max_pending_seen\":{},\
              \"offered\":{},\"offered_bytes\":{},\"coalesced\":{},\"dropped_overflow\":{},\"dropped_bytes\":{},\
-             \"delivered\":{},\"delivered_bytes\":{},\"paused_sources\":[{}],\"queued_sources\":[{}]}}}}",
+             \"delivered\":{},\"delivered_bytes\":{},\"applied_bytes\":{},\"in_flight_bytes\":{},\
+             \"resync_epoch\":{},\"dropped_since_resync\":{},\"paused_sources\":[{}],\"queued_sources\":[{}]}}}}",
             ms3(self.origin_wait_ns_total),
             format!("{:.3}", self.origin_wait_max_ns as f64 / 1_000_000.0),
             self.origin_samples,
@@ -595,8 +709,78 @@ impl PressureSnapshot {
             self.dropped_bytes,
             self.delivered,
             self.delivered_bytes,
+            self.applied_bytes,
+            self.in_flight_bytes,
+            self.resync_epoch,
+            self.dropped_since_resync,
             paused,
             queued,
+        )
+    }
+}
+
+/// Frontera de bytes en un instante (BEG-081): los tres cortes
+/// que toda vista/marca debe distinguir —pendientes (en cola más
+/// retirados sin aplicar), aplicados y descartados— con la
+/// pérdida acotada a la época de resincronización acreditada.
+/// Es una copia: acreditar después no reescribe esta frontera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fence {
+    /// Época de resincronización acreditada al tomarla.
+    pub resync_epoch: u64,
+    /// Entregas aún en cola (sin retirar).
+    pub pending: usize,
+    /// Bytes aún en cola (sin retirar).
+    pub pending_bytes: u64,
+    /// Entregas retiradas sin confirmar.
+    pub in_flight: usize,
+    /// Bytes retirados sin confirmar.
+    pub in_flight_bytes: u64,
+    /// Bytes aplicados de verdad (confirmados con `ack`).
+    pub applied_bytes: u64,
+    /// Bytes descartados acumulados (todas las épocas).
+    pub discarded_bytes: u64,
+    /// Bytes descartados desde la acreditación vigente.
+    pub discarded_since_resync: u64,
+}
+
+impl Fence {
+    /// Cobertura parcial: queda algo sin aplicar o se perdió
+    /// algo en esta época —aunque la cola ya esté vacía—.
+    pub fn is_partial(&self) -> bool {
+        self.pending > 0
+            || self.in_flight > 0
+            || self.discarded_since_resync > 0
+    }
+
+    /// Cobertura plena en esta frontera: drenada y sin pérdida
+    /// desde la última resincronización acreditada.
+    pub fn is_complete(&self) -> bool {
+        !self.is_partial()
+    }
+
+    pub fn coverage(&self) -> &'static str {
+        if self.is_partial() {
+            "partial"
+        } else {
+            "complete"
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"pending\":{},\"pending_bytes\":{},\"in_flight\":{},\"in_flight_bytes\":{},\
+             \"applied_bytes\":{},\"discarded_bytes\":{},\"discarded_since_resync\":{},\
+             \"resync_epoch\":{},\"coverage\":\"{}\"}}",
+            self.pending,
+            self.pending_bytes,
+            self.in_flight,
+            self.in_flight_bytes,
+            self.applied_bytes,
+            self.discarded_bytes,
+            self.discarded_since_resync,
+            self.resync_epoch,
+            self.coverage(),
         )
     }
 }
@@ -877,6 +1061,115 @@ mod tests {
             done.delivered_bytes + done.dropped_bytes,
             "bytes: ofrecidos = aplicados + perdidos: {done:?}"
         );
+    }
+
+    #[test]
+    fn frontera_distinque_pendientes_aplicados_y_descartados() {
+        // BEG-081 AC1: la frontera separa en cola, en vuelo sin
+        // aplicar, aplicados (ack) y descartados; cada byte
+        // ofrecido cae en exactamente un corte.
+        let q = queue();
+        for i in 0..MAX_PENDING {
+            q.offer(SourceKind::Domain, &format!("op-{i}"), b"d".to_vec(), Coalesce::Replace);
+        }
+        assert_eq!(
+            q.offer(SourceKind::Domain, "op-extra", b"xy".to_vec(), Coalesce::Replace),
+            OfferOutcome::DroppedOverflow
+        );
+        let f = q.fence();
+        assert_eq!(f.pending, MAX_PENDING);
+        assert_eq!(f.pending_bytes, MAX_PENDING as u64);
+        assert_eq!(f.in_flight, 0);
+        assert_eq!(f.applied_bytes, 0);
+        assert_eq!(f.discarded_bytes, 2);
+        assert_eq!(f.discarded_since_resync, 2);
+        assert!(f.is_partial());
+        assert!(f.to_json().contains("\"coverage\":\"partial\""), "json={}", f.to_json());
+        // Retirada sin aplicar: pasa a en vuelo, no a aplicada.
+        let d = q.take_next(Some(Duration::from_secs(2))).unwrap();
+        let f = q.fence();
+        assert_eq!(f.in_flight, 1);
+        assert_eq!(f.in_flight_bytes, 1);
+        assert_eq!(f.applied_bytes, 0, "retirada no es aplicada");
+        assert_eq!(
+            f.pending_bytes + f.in_flight_bytes + f.applied_bytes + f.discarded_bytes,
+            MAX_PENDING as u64 + 2,
+            "identidad de bytes en la frontera: {f:?}"
+        );
+        assert!(q.ack(d.seq));
+        let f = q.fence();
+        assert_eq!(f.in_flight, 0);
+        assert_eq!(f.applied_bytes, 1, "ack cuenta lo procesado");
+    }
+
+    #[test]
+    fn descarte_drenado_sigue_parcial_y_resync_recupera_sin_reescribir() {
+        // BEG-081 AC2+AC3: tras drenar todo, un descarte de la
+        // época sigue tiñendo la frontera aunque la cola esté
+        // vacía; acreditar la resincronización (entrega posterior
+        // aplicada, p. ej. un RIS) abre época íntegra para el
+        // futuro sin tocar la frontera ya tomada, y un descarte
+        // nuevo vuelve a teñir.
+        let q = queue();
+        q.pause(SourceKind::Pty);
+        let bel = vec![0x07u8; 1024];
+        let mut saw_drop = false;
+        for _ in 0..320 {
+            if q.offer(SourceKind::Pty, "pty-stream", bel.clone(), Coalesce::Append)
+                == OfferOutcome::DroppedOverflow
+            {
+                saw_drop = true;
+            }
+        }
+        assert!(saw_drop, "saturación en pausa descarta contado");
+        assert!(q.resume(SourceKind::Pty));
+        while let Some(d) = q.take_next(Some(Duration::from_secs(2))) {
+            assert!(q.ack(d.seq));
+            let _ = d;
+        }
+        assert!(q.is_drained(), "cola físicamente vacía");
+        let before = q.fence();
+        assert!(before.is_partial(), "AC2: drenada pero con descarte: {before:?}");
+        assert!(before.discarded_since_resync > 0);
+        assert_eq!(before.pending, 0);
+        // Llega una entrega íntegra posterior (la frontera nueva).
+        q.offer(SourceKind::Pty, "pty-stream", b"\x1bc".to_vec(), Coalesce::Append);
+        let ris = q.take_next(Some(Duration::from_secs(2))).unwrap();
+        assert!(q.ack(ris.seq));
+        assert_eq!(q.accredit_resync(ris.seq), 1, "acreditada la época 1");
+        let after = q.fence();
+        assert!(after.is_complete(), "AC3: época íntegra drenada: {after:?}");
+        assert_eq!(after.discarded_since_resync, 0);
+        assert_eq!(after.discarded_bytes, before.discarded_bytes, "el acumulado no se borra");
+        assert!(before.is_partial(), "la frontera anterior no se reescribe");
+        // Un descarte nuevo tiñe la época nueva.
+        for i in 0..MAX_PENDING {
+            q.offer(SourceKind::Domain, &format!("nuevo-{i}"), b"d".to_vec(), Coalesce::Replace);
+        }
+        assert_eq!(
+            q.offer(SourceKind::Domain, "nuevo-extra", b"z".to_vec(), Coalesce::Replace),
+            OfferOutcome::DroppedOverflow
+        );
+        let f = q.fence();
+        assert!(f.is_partial());
+        assert_eq!(f.discarded_since_resync, 1);
+        assert_eq!(f.resync_epoch, 1);
+    }
+
+    #[test]
+    fn control_sin_perdidas_frontera_completa() {
+        // Control BEG-081: sin descartes y drenado, la frontera es
+        // plena y la identidad cierra solo con aplicados.
+        let q = queue();
+        assert!(q.fence().is_complete());
+        q.offer(SourceKind::Pty, "pty-stream", b"hola".to_vec(), Coalesce::Append);
+        let d = q.take_next(Some(Duration::from_secs(2))).unwrap();
+        assert!(q.ack(d.seq));
+        let f = q.fence();
+        assert!(f.is_complete(), "{f:?}");
+        assert_eq!(f.applied_bytes, 4);
+        assert_eq!(f.discarded_bytes, 0);
+        assert!(f.to_json().contains("\"coverage\":\"complete\""), "json={}", f.to_json());
     }
 
     #[test]

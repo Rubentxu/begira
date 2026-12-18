@@ -138,6 +138,13 @@
 //! fiable: todo diff desde una generación anterior a la pérdida
 //! se sirve como `snapshot_required`.
 //!
+//! BEG-081: la marca de pantalla y la de evidencia comparten la
+//! frontera de terminal (pendientes/aplicados/descartados). Un
+//! descarte en la época tiñe de parcial aunque la cola se vacíe
+//! —también si los bytes eran invisibles—; solo un RIS aplicado
+//! y acreditado abre época íntegra, sin reescribir marcas ya
+//! congeladas.
+//!
 //! El transporte remoto opcional (BEG-036, `remote.rs`) vive fuera
 //! de este proceso: aquí solo se crean, listan, revocan y validan
 //! las invitaciones de solo lectura (ligadas a instancia,
@@ -264,6 +271,8 @@ struct Continuity {
     /// Generación de pantalla en que se reflejó la última
     /// pérdida: todo `since` menor debe pedir instantánea.
     broken_since_gen: Option<u64>,
+    /// RIS de pantalla ya acreditadas ante la cola (BEG-081).
+    resync_seen: u64,
 }
 
 struct Inner {
@@ -995,6 +1004,24 @@ impl Inner {
         }
     }
 
+    /// Acredita ante la cola la resincronización recién aplicada
+    /// (BEG-081): si la pantalla procesó un RIS nuevo hasta la
+    /// entrega `seq`, la época de la frontera se abre en esa
+    /// secuencia. Sin RIS nuevo no acredita nada.
+    fn note_resync_if_seen(&self, seq: u64, resyncs: u64) {
+        let mut fresh = false;
+        {
+            let mut continuity = self.continuity.lock().unwrap();
+            if resyncs > continuity.resync_seen {
+                continuity.resync_seen = resyncs;
+                fresh = true;
+            }
+        }
+        if fresh {
+            self.pressure.accredit_resync(seq);
+        }
+    }
+
     /// Cuerpo de `GET /screen` con la marca de BEG-047: si la
     /// vista ya incorpora el último cambio (`up_to_date`), cuánto
     /// queda por aplicar (`pending_apply`: pendientes + en vuelo)
@@ -1007,9 +1034,14 @@ impl Inner {
     /// Marca de continuidad de la vista (BEG-047) compartida por
     /// `GET /screen` y la guía (BEG-048): `(up_to_date,
     /// pending_apply, continuity_broken, dropped_overflow,
-    /// dropped_bytes, unreflected_loss)`. Sin `since`, «base
+    /// dropped_bytes, unreflected_loss, snapshot)`. La fotografía
+    /// de la cola viaja con la marca para que pantalla y frontera
+    /// comparen la misma instantánea (BEG-081). Sin `since`, «base
     /// anterior a la pérdida» no aplica.
-    fn continuity_view(&self, since: Option<u64>) -> (bool, u64, bool, u64, u64, bool) {
+    fn continuity_view(
+        &self,
+        since: Option<u64>,
+    ) -> (bool, u64, bool, u64, u64, bool, crate::pressure::PressureSnapshot) {
         let queue = self.pressure.snapshot();
         let (reflected, broken_since) = {
             let continuity = self.continuity.lock().unwrap();
@@ -1020,8 +1052,15 @@ impl Inner {
             .zip(broken_since)
             .map(|(s, g)| s < g)
             .unwrap_or(false);
-        let continuity_broken = unreflected_loss || broken_before;
-        let up_to_date = queue.pending == 0 && queue.in_flight == 0 && !unreflected_loss;
+        // BEG-081: un descarte en la época vigente tiñe la vista
+        // aunque ya esté reflejado y la cola vacía (invisible o
+        // no); solo una resincronización acreditada lo cierra.
+        let loss_since_resync = queue.dropped_since_resync > 0;
+        let continuity_broken = unreflected_loss || broken_before || loss_since_resync;
+        let up_to_date = queue.pending == 0
+            && queue.in_flight == 0
+            && !unreflected_loss
+            && !loss_since_resync;
         let pending_apply = (queue.pending + queue.in_flight) as u64;
         (
             up_to_date,
@@ -1030,6 +1069,7 @@ impl Inner {
             queue.dropped_overflow,
             queue.dropped_bytes,
             unreflected_loss,
+            queue,
         )
     }
 
@@ -1044,6 +1084,7 @@ impl Inner {
             dropped_overflow,
             dropped_bytes,
             unreflected_loss,
+            queue,
         ) = self.continuity_view(since);
         let s = screen.lock().unwrap();
         let base = match since {
@@ -1053,14 +1094,38 @@ impl Inner {
             }
             Some(gen) => render_diff_json(&s.diff(gen)),
         };
+        // BEG-081: la misma frontera de tres cortes que congela
+        // la marca, visible en la pantalla: pendientes, en vuelo,
+        // aplicados y descartados (por época y acumulados), desde
+        // la fotografía única de `continuity_view`.
+        let terminal = format!(
+            "\"terminal\":{{\"pending_bytes\":{},\"in_flight_bytes\":{},\
+             \"applied_bytes\":{},\"discarded_bytes\":{},\"discarded_since_resync\":{},\
+             \"resync_epoch\":{},\"coverage\":\"{}\"}}",
+            queue.buffered_bytes,
+            queue.in_flight_bytes,
+            queue.applied_bytes,
+            queue.dropped_bytes,
+            queue.dropped_since_resync,
+            queue.resync_epoch,
+            if queue.dropped_since_resync > 0
+                || queue.pending > 0
+                || queue.in_flight > 0
+            {
+                "partial"
+            } else {
+                "complete"
+            },
+        );
         format!(
             "{{\"up_to_date\":{},\"continuity_broken\":{},\"pending_apply\":{},\
-             \"dropped_overflow\":{},\"dropped_bytes\":{},{}",
+             \"dropped_overflow\":{},\"dropped_bytes\":{},{},{}",
             up_to_date,
             continuity_broken,
             pending_apply,
             dropped_overflow,
             dropped_bytes,
+            terminal,
             &base[1..]
         )
     }
@@ -1168,7 +1233,11 @@ impl Inner {
     }
 
     fn freeze_mark(&self) -> crate::evidence::Mark {
-        self.evidence.lock().unwrap().mark()
+        // BEG-081: la marca congela la frontera de terminal del
+        // mismo instante (pendientes/aplicados/descartados); con
+        // descarte en la época queda parcial para siempre.
+        let fence = self.pressure.fence();
+        self.evidence.lock().unwrap().mark_with_fence(&fence)
     }
 
     fn discard_mark(&self, id: u64) -> bool {
@@ -2287,7 +2356,11 @@ pub fn run(
         std::thread::spawn(move || {
             while let Some(delivery) = consumer_inner.pressure.take_next(None) {
                 let started = Instant::now();
-                screen_sink.lock().unwrap().feed_bytes(&delivery.payload);
+                let resyncs = {
+                    let mut screen = screen_sink.lock().unwrap();
+                    screen.feed_bytes(&delivery.payload);
+                    screen.resync_count()
+                };
                 consumer_inner.notice_feed(&delivery.payload);
                 // BEG-047: retirada ≠ aplicada. Solo tras alimentar
                 // pantalla y avisos se confirma la entrega; hasta
@@ -2297,6 +2370,8 @@ pub fn run(
                 // reflejada en la continuidad de la marca.
                 consumer_inner.pressure.ack(delivery.seq);
                 consumer_inner.pressure.record_eval(started.elapsed());
+                // BEG-081: un RIS recién aplicado abre época íntegra.
+                consumer_inner.note_resync_if_seen(delivery.seq, resyncs);
                 consumer_inner.note_delivery_applied();
             }
         });
@@ -3092,14 +3167,13 @@ mod tests {
         let Some(delivery) = inner.pressure.take_next(Some(Duration::from_secs(2))) else {
             return false;
         };
-        inner
-            .screen
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .feed_bytes(&delivery.payload);
+        let resyncs = {
+            let mut screen = inner.screen.as_ref().unwrap().lock().unwrap();
+            screen.feed_bytes(&delivery.payload);
+            screen.resync_count()
+        };
         assert!(inner.pressure.ack(delivery.seq), "la retirada se aplica una vez");
+        inner.note_resync_if_seen(delivery.seq, resyncs);
         inner.note_delivery_applied();
         true
     }
@@ -3156,11 +3230,12 @@ mod tests {
 
     #[test]
     fn perdida_fuerza_snapshot_hasta_recuperar_base_fiable() {
-        // BEG-047 AC#2: desbordamiento forzado con bytes perdidos.
-        // La marca refleja la continuidad rota y todo diff desde
-        // la base anterior se sirve como instantánea; solo desde
-        // una generación posterior a la pérdida el diferencial
-        // vuelve a ser incremental y declarado actualizado.
+        // BEG-047 AC#2 + BEG-081: desbordamiento forzado con bytes
+        // perdidos. La marca refleja la continuidad rota y todo
+        // diff desde la base anterior se sirve como instantánea;
+        // desde la generación nueva el diferencial vuelve a ser
+        // mecánicamente incremental, pero la cobertura sigue
+        // parcial hasta una resincronización acreditada (RIS).
         let inner = test_inner("perdida");
         inner.pressure.offer(
             SourceKind::Pty,
@@ -3210,10 +3285,32 @@ mod tests {
         let body = inner.screen_body(Some(base_gen));
         assert!(body.contains("\"snapshot_required\":true"), "la base vieja nunca se recupera por diff: {body}");
         let body = inner.screen_body(Some(gen));
-        assert!(body.contains("\"snapshot_required\":false"), "base fiable: {body}");
-        assert!(body.contains("\"continuity_broken\":false"), "recuperada: {body}");
-        assert!(body.contains("\"up_to_date\":true"), "al día: {body}");
+        assert!(body.contains("\"snapshot_required\":false"), "base mecánica nueva: {body}");
+        // BEG-081: reflejar la pérdida no basta para declararla
+        // recuperada: sin resincronización acreditada la cobertura
+        // sigue parcial aunque el diff desde la base nueva sirva.
+        assert!(body.contains("\"continuity_broken\":true"), "sin resync sigue rota: {body}");
+        assert!(body.contains("\"up_to_date\":false"), "no actualizada plena: {body}");
+        assert!(body.contains("\"coverage\":\"partial\""), "cobertura parcial declarada: {body}");
         assert!(body.contains("\"pending_apply\":0"), "sin pendientes: {body}");
+        // Una resincronización acreditada (RIS aplicado) abre época
+        // íntegra: la base nueva ya es plena; la vieja, nunca.
+        inner.pressure.offer(
+            SourceKind::Pty,
+            "pty-stream",
+            b"\x1bcfresh\n".to_vec(),
+            Coalesce::Append,
+        );
+        assert!(apply_next(&inner));
+        let gen2 = inner.screen.as_ref().unwrap().lock().unwrap().gen();
+        let body = inner.screen_body(Some(gen2));
+        assert!(body.contains("\"snapshot_required\":false"), "base tras RIS: {body}");
+        assert!(body.contains("\"continuity_broken\":false"), "recuperada con RIS: {body}");
+        assert!(body.contains("\"up_to_date\":true"), "al día tras RIS: {body}");
+        assert!(body.contains("\"coverage\":\"complete\""), "cobertura plena tras RIS: {body}");
+        assert!(body.contains("\"discarded_since_resync\":0"), "época limpia: {body}");
+        let body = inner.screen_body(Some(base_gen));
+        assert!(body.contains("\"snapshot_required\":true"), "la base vieja nunca se recupera por diff: {body}");
     }
 
     #[test]
@@ -3247,6 +3344,88 @@ mod tests {
         let body = inner.screen_body(None);
         assert!(body.contains("\"up_to_date\":true"), "reanudada y aplicada: {body}");
         assert!(body.contains("retenido"), "incorporada: {body}");
+    }
+
+    #[test]
+    fn pausa_con_bel_descartado_y_sin_cambio_visible_sigue_parcial() {
+        // BEG-081 AC2 (reproducción): pausa de la fuente, saturación
+        // con BEL (sin cambio visible) y descarte contado; tras
+        // reanudar y drenar, la cola queda vacía y la generación no
+        // se mueve, pero la frontera debe seguir parcial: ni la
+        // pantalla ni la marca pueden declararse completas.
+        let inner = test_inner("bel-081");
+        inner.pressure.offer(
+            SourceKind::Pty,
+            "pty-stream",
+            b"base\n".to_vec(),
+            Coalesce::Append,
+        );
+        assert!(apply_next(&inner));
+        let base_gen = screen_gen(&inner);
+        assert!(inner.pressure.pause(SourceKind::Pty));
+        let bel = vec![0x07u8; 1024];
+        let mut saw_drop = false;
+        for _ in 0..320 {
+            if inner.pressure.offer(
+                SourceKind::Pty,
+                "pty-stream",
+                bel.clone(),
+                Coalesce::Append,
+            ) == crate::pressure::OfferOutcome::DroppedOverflow
+            {
+                saw_drop = true;
+            }
+        }
+        assert!(saw_drop, "la saturación en pausa descarta contado");
+        assert!(inner.pressure.resume(SourceKind::Pty));
+        while apply_next(&inner) {}
+        assert_eq!(screen_gen(&inner), base_gen, "BEL no mueve la pantalla");
+        let body = inner.screen_body(Some(base_gen));
+        assert!(body.contains("\"up_to_date\":false"), "con descarte invisible y cola vacía, parcial: {body}");
+        assert!(body.contains("\"coverage\":\"partial\""), "pantalla declara parcial: {body}");
+        let dropped = json_u64_field(&body, "dropped_bytes");
+        assert!(dropped > 0, "descarte contado en pantalla: {body}");
+        // Misma frontera en pantalla, marca y cola (DoD BEG-081).
+        let mark = inner.freeze_mark();
+        assert!(!mark.is_complete(), "la marca no puede ser completa con bytes perdidos: {mark:?}");
+        assert_eq!(mark.terminal_discarded_bytes, dropped, "marca y pantalla, mismo descarte");
+        assert_eq!(mark.terminal_discarded_since_resync, dropped);
+        assert_eq!(mark.terminal_pending_bytes, 0, "cola ya vacía y aun así parcial");
+        assert_eq!(inner.pressure.snapshot().dropped_bytes, dropped);
+        assert!(body.contains(&format!("\"discarded_since_resync\":{dropped}")), "pantalla: {body}");
+        // Resincronización acreditada (RIS): vistas futuras plenas
+        // sin reescribir la marca anterior.
+        inner.pressure.offer(
+            SourceKind::Pty,
+            "pty-stream",
+            b"\x1bcfresh\n".to_vec(),
+            Coalesce::Append,
+        );
+        assert!(apply_next(&inner));
+        let body = inner.screen_body(None);
+        assert!(body.contains("\"up_to_date\":true"), "tras RIS, plena: {body}");
+        assert!(body.contains("\"coverage\":\"complete\""), "tras RIS: {body}");
+        let mark2 = inner.freeze_mark();
+        assert!(mark2.is_complete(), "marca tras RIS completa: {mark2:?}");
+        assert_eq!(mark2.terminal_discarded_bytes, dropped, "el acumulado no se borra");
+        assert_eq!(mark2.terminal_discarded_since_resync, 0);
+        let stored = inner.evidence.lock().unwrap().get_mark(mark.id).cloned();
+        assert_eq!(stored, Some(mark), "la marca anterior no se reescribe");
+        // Control sin pérdidas: misma lectura, completa.
+        let clean = test_inner("bel-081-clean");
+        clean.pressure.offer(
+            SourceKind::Pty,
+            "pty-stream",
+            b"base\n".to_vec(),
+            Coalesce::Append,
+        );
+        assert!(apply_next(&clean));
+        let body = clean.screen_body(None);
+        assert!(body.contains("\"up_to_date\":true"), "control actualizada: {body}");
+        assert!(body.contains("\"coverage\":\"complete\""), "control plena: {body}");
+        let clean_mark = clean.freeze_mark();
+        assert!(clean_mark.is_complete(), "control completa: {clean_mark:?}");
+        assert_eq!(clean_mark.terminal_discarded_bytes, 0);
     }
 
     /// Extrae un campo cadena `"campo":"valor"` de un JSON de prueba.

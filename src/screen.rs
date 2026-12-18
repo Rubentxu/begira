@@ -19,6 +19,12 @@
 //! cerrado (*fail-closed*): ante lo que no sabemos leer, la vista se
 //! congela y se marca, nunca inventa texto.
 //!
+//! BEG-081: el RIS (`ESC c`) es la frontera íntegra que acredita
+//! una resincronización: borra la rejilla y lo retenido
+//! deja de importar para las vistas futuras. La pantalla solo
+//! cuenta las resincronizaciones (`resyncs`); acreditar la época
+//! ante la cola es trabajo del consumidor (ver `pressure.rs`).
+//!
 //! **Subconjunto VT interpretado.** Texto Unicode (anchura 0 para
 //! marcas combinantes/joins, 2 para rangos anchos CJK/emoji, 1 en el
 //! resto; aproximación documentada a `wcwidth`), CR/LF/BS/TAB,
@@ -89,6 +95,9 @@ pub struct CursorPos {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub gen: u64,
+    /// RIS procesadas desde el nacimiento (BEG-081): cada una es
+    /// una frontera íntegra sobre la que acreditar resincronización.
+    pub resyncs: u64,
     pub cols: usize,
     pub rows: usize,
     pub cursor: CursorPos,
@@ -154,6 +163,8 @@ pub struct Screen {
     row_versions: Vec<u64>,
     dirty: Vec<bool>,
     invalidate_pending: bool,
+    /// RIS procesadas (BEG-081); ver [`Snapshot::resyncs`].
+    resyncs: u64,
     last_printed: Option<(usize, usize)>,
     last_char: Option<char>,
 }
@@ -198,6 +209,7 @@ impl Screen {
             row_versions: vec![0; rows],
             dirty: vec![false; rows],
             invalidate_pending: true,
+            resyncs: 0,
             last_printed: None,
             last_char: None,
         }
@@ -221,6 +233,13 @@ impl Screen {
     #[allow(dead_code)]
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// RIS procesadas desde el nacimiento (BEG-081). El consumidor
+    /// acredita la resync ante la cola cuando este contador sube
+    /// tras aplicar una entrega.
+    pub fn resync_count(&self) -> u64 {
+        self.resyncs
     }
 
     pub fn cursor(&self) -> CursorPos {
@@ -730,6 +749,8 @@ impl Screen {
     }
 
     fn reset_screen(&mut self) {
+        // BEG-081: cada RIS es una frontera íntegra nueva.
+        self.resyncs += 1;
         self.main_grid = blank_grid(self.cols, self.rows);
         self.alt_grid = blank_grid(self.cols, self.rows);
         self.alt_active = false;
@@ -1015,6 +1036,7 @@ impl Screen {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             gen: self.gen,
+            resyncs: self.resyncs,
             cols: self.cols,
             rows: self.rows,
             cursor: self.cursor(),
@@ -1098,8 +1120,9 @@ fn pause_json(paused: bool, reason: Option<&'static str>) -> String {
 pub fn render_snapshot_json(snap: &Snapshot) -> String {
     let lines: Vec<String> = snap.lines.iter().map(|l| quoted(l)).collect();
     format!(
-        "{{\"gen\":{},\"cols\":{},\"rows\":{},\"cursor\":{},\"alt\":{},{},\"lines\":[{}]}}",
+        "{{\"gen\":{},\"resyncs\":{},\"cols\":{},\"rows\":{},\"cursor\":{},\"alt\":{},{},\"lines\":[{}]}}",
         snap.gen,
+        snap.resyncs,
         snap.cols,
         snap.rows,
         cursor_json(&snap.cursor),
@@ -1507,6 +1530,26 @@ mod tests {
         assert_eq!(lines(&s)[3], "3");
         s.feed_str("\u{1B}[?25l");
         assert!(!s.cursor().visible);
+    }
+
+    #[test]
+    fn ris_cuenta_como_frontera_de_resincronizacion() {
+        // BEG-081: el RIS acredita la frontera íntegra en la vista;
+        // un BEL intermedio no mueve ni la rejilla ni el contador.
+        let mut s = Screen::new(20, 3);
+        s.feed_str("antes");
+        assert_eq!(s.resync_count(), 0);
+        assert_eq!(s.snapshot().resyncs, 0);
+        s.feed_str("\u{7}\u{7}");
+        assert_eq!(s.resync_count(), 0, "BEL no resincroniza");
+        assert_eq!(lines(&s)[0], "antes");
+        s.feed_str("\u{1B}cnuevo");
+        assert_eq!(s.resync_count(), 1);
+        let snap = s.snapshot();
+        assert_eq!(snap.resyncs, 1);
+        assert_eq!(snap.lines[0], "nuevo", "el RIS borra lo anterior");
+        let json = render_snapshot_json(&snap);
+        assert!(json.contains("\"resyncs\":1"), "{json}");
     }
 
     #[test]
