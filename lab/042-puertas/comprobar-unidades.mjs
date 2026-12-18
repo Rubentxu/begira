@@ -20,6 +20,7 @@ import {
   resolverFicherosImpacto, seleccionarImpacto,
 } from "./seleccionar.mjs";
 import { comprobarBinarioUnaVez, ejecutarNivelCrudo } from "./ejecutar.mjs";
+import { huellaCorrida, mismaHuella } from "./huella.mjs";
 import {
   construirCoste, evaluarNivel, nivelNoEjecutado, parsearTap,
 } from "./evaluar.mjs";
@@ -153,6 +154,28 @@ console.log("unidad ejecucion (crudo de una prueba real, sin veredicto):");
   const resultado = evaluarNivel({ plan, crudo });
   comprobar(resultado.estado === "ok" && resultado.pruebas_ejecutadas === 1,
     "el crudo ejecutado se evalúa ok en solitario");
+  // BEG-118/AC3: huella estable y caché llaveada por huella. Con la
+  // misma huella el descubrimiento se reusa (declarado); con una
+  // distinta se redescubre (reutilizado=false), nunca en silencio.
+  const h1 = huellaCorrida({ raiz: ROOT, manifiesto, bin: comp.bin });
+  const h2 = huellaCorrida({ raiz: ROOT, manifiesto, bin: comp.bin });
+  comprobar(mismaHuella(h1, h2) && h1.entradas.length >= 15,
+    `huella reproducible con ${h1.entradas.length} entradas declaradas`);
+  comprobar(!mismaHuella(h1, { ...h1, huella: "0".repeat(64) })
+    && !mismaHuella(h1, null),
+  "huella distinta o ausente nunca cuenta como misma");
+  const conHuella = (huella) => ejecutarNivelCrudo(plan, {
+    manifiesto, bin: comp.bin, raiz: ROOT, huella,
+  }).infoDescubrimiento;
+  const d1 = conHuella("umbral-1");
+  comprobar(d1.reutilizado === false && d1.huella === "umbral-1",
+    "primera vez con una huella: descubrimiento ejecutado y declarado");
+  const d2 = conHuella("umbral-1");
+  comprobar(d2.reutilizado === true,
+    "misma huella dentro de la invocación: descubrimiento reusado y declarado");
+  const d3 = conHuella("umbral-2");
+  comprobar(d3.reutilizado === false && d3.huella === "umbral-2",
+    "huella distinta: se redescubre, nunca se reusa en silencio");
 }
 
 if (fallos > 0) {

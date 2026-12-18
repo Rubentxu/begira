@@ -144,10 +144,14 @@ function descubrirSuiteUnaVez(declarados, bin, raiz) {
 // reutiliza en el otro nivel y entre corridas de --veces.
 let descubrimientoCache = null;
 
-function descubrimientoDeLaSuite(manifiesto, bin, raiz) {
-  if (!descubrimientoCache) {
+// BEG-118/AC3: la caché solo se reusa con la MISMA huella de corrida
+// que la que la llenó. Huella distinta (o una) -> redescubrimiento
+// declarado con reutilizado=false; nunca reutilización en silencio.
+function descubrimientoDeLaSuite(manifiesto, bin, raiz, huella = null) {
+  const clave = huella ?? null;
+  if (!descubrimientoCache || descubrimientoCache.huella !== clave) {
     const declarados = nombresDeclaradosPorFichero(manifiesto);
-    descubrimientoCache = { ...descubrirSuiteUnaVez(declarados, bin, raiz), reutilizado: false };
+    descubrimientoCache = { ...descubrirSuiteUnaVez(declarados, bin, raiz), reutilizado: false, huella: clave };
   } else {
     descubrimientoCache = { ...descubrimientoCache, reutilizado: true };
   }
@@ -159,7 +163,7 @@ function descubrimientoDeLaSuite(manifiesto, bin, raiz) {
 // construye antes de ejecutar el nivel, así que una adición no
 // declarada nunca se ejecuta ni se aprueba en silencio: el proceso
 // de descubrimiento solo carga los ficheros y registra los nombres.
-function verificarDescubrimiento({ nivel, manifiesto, bin, raiz }) {
+function verificarDescubrimiento({ nivel, manifiesto, bin, raiz, huella = null }) {
   const declarados = nombresDeclaradosPorFichero(manifiesto);
   const dirPruebas = join(raiz, "extension", "tests");
   const enDisco = readdirSync(dirPruebas)
@@ -177,7 +181,7 @@ function verificarDescubrimiento({ nivel, manifiesto, bin, raiz }) {
         + "Si el cambio es intencionado, actualiza extension/tests/puertas.json deliberadamente.",
     };
   }
-  const { porFichero, error } = descubrimientoDeLaSuite(manifiesto, bin, raiz);
+  const { porFichero, error } = descubrimientoDeLaSuite(manifiesto, bin, raiz, huella);
   if (error) {
     return {
       nivel, fichero: null, prueba: null,
@@ -281,6 +285,7 @@ function infoDescubrimientoOk(declarados) {
     ),
     duracion_ms: descubrimientoCache?.duracion_ms ?? null,
     reutilizado: descubrimientoCache?.reutilizado ?? false,
+    huella: descubrimientoCache?.huella ?? null,
   };
 }
 
@@ -291,7 +296,7 @@ function infoDescubrimientoOk(declarados) {
 // alguna falla, se devuelve «precondicion-fallida» sin ejecutar
 // ningún caso. Un subconjunto vacío (planificadas 0) no lanza
 // proceso: devuelve el crudo vacío, que la evaluación resuelve ok.
-export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz }) {
+export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz, huella = null }) {
   const t0 = Date.now();
   const { nivel, ficheros, planificadas: planificadasNivel, subset } = plan;
   const declarados = nombresDeclaradosPorFichero(manifiesto);
@@ -323,7 +328,7 @@ export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz }) {
   }
   let falloDescubrimiento = null;
   try {
-    falloDescubrimiento = verificarDescubrimiento({ nivel, manifiesto, bin, raiz });
+    falloDescubrimiento = verificarDescubrimiento({ nivel, manifiesto, bin, raiz, huella });
   } catch (e) {
     falloDescubrimiento = {
       nivel, fichero: null, prueba: null,
@@ -348,6 +353,7 @@ export function ejecutarNivelCrudo(plan, { manifiesto, bin, raiz }) {
         ficheros_comprobados: [...declarados.keys()],
         duracion_ms: descubrimientoCache?.duracion_ms ?? null,
         reutilizado: descubrimientoCache?.reutilizado ?? false,
+        huella: descubrimientoCache?.huella ?? null,
       },
     };
   }

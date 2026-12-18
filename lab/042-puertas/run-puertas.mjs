@@ -75,6 +75,7 @@ import {
   construirCoste, evaluarNivel, informeMdCoste,
   nivelBloqueado, nivelNoEjecutado,
 } from "./evaluar.mjs";
+import { huellaCorrida } from "./huella.mjs";
 
 const LAB = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(LAB, "..", "..");
@@ -125,14 +126,14 @@ function equipo() {
 // planificarNivel (selección) → ejecutarNivelCrudo (ejecución) →
 // evaluarNivel (evaluación). El binario ausente convierte la
 // integración en «bloqueada» sin lanzar proceso.
-function unaCorrida(manifiesto, comp, numCorrida, seleccion) {
+function unaCorrida(manifiesto, comp, numCorrida, seleccion, huella = null) {
   const niveles = {};
   let falloReal = null;
   let bloqueada = false;
 
   const correrPuro = () => {
     const plan = planificarNivel("puro", manifiesto, seleccion);
-    const crudo = ejecutarNivelCrudo(plan, { manifiesto, bin: comp.bin, raiz: ROOT });
+    const crudo = ejecutarNivelCrudo(plan, { manifiesto, bin: comp.bin, raiz: ROOT, huella: huella?.huella ?? null });
     niveles.puro = evaluarNivel({ plan, crudo });
     if (niveles.puro.estado === "fallida") falloReal = niveles.puro.fallo ?? { nivel: "puro" };
   };
@@ -155,7 +156,7 @@ function unaCorrida(manifiesto, comp, numCorrida, seleccion) {
       bloqueada = true;
       return;
     }
-    const crudo = ejecutarNivelCrudo(plan, { manifiesto, bin: comp.bin, raiz: ROOT });
+    const crudo = ejecutarNivelCrudo(plan, { manifiesto, bin: comp.bin, raiz: ROOT, huella: huella?.huella ?? null });
     niveles.integracion = evaluarNivel({ plan, crudo });
     adjuntarOmitidas();
     if (niveles.integracion.estado === "fallida") {
@@ -204,6 +205,9 @@ function unaCorrida(manifiesto, comp, numCorrida, seleccion) {
     fallo_real: falloReal,
   };
   if (seleccion) informe.impacto = seleccion.paraInforme;
+  // BEG-118/AC3: huella completa de esta corrida, publicada para que
+  // ningún consumidor reuse un veredicto con entradas distintas.
+  if (huella) informe.huella = huella;
   informe.coste = construirCoste(informe, manifiesto);
   const codigo = falloReal ? 1 : (bloqueada ? 2 : 0);
   return { informe, codigo };
@@ -302,9 +306,13 @@ function main() {
     }
   }
   const comp = comprobarBinarioUnaVez({ sinHost: SIN_HOST, raiz: ROOT });
+  // BEG-118/AC3: una huella por invocación (con --veces se declara la
+  // misma en cada corrida; el binario ya está resuelto).
+  const huella = huellaCorrida({ raiz: ROOT, manifiesto, bin: comp.bin });
+  console.log(`  huella BEG-118: ${huella.huella.slice(0, 16)}… (${huella.entradas.length} entradas, sha256)`);
   let codigoFinal = 0;
   for (let i = 1; i <= VECES; i++) {
-    const { informe, codigo } = unaCorrida(manifiesto, comp, i, seleccion);
+    const { informe, codigo } = unaCorrida(manifiesto, comp, i, seleccion, huella);
     imprimirResumen(informe);
     if (!SIN_REGISTRO && !INFORME) {
       appendFileSync(join(LAB, "corridas.jsonl"), `${JSON.stringify(informe)}\n`);
