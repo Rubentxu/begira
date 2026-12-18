@@ -173,9 +173,13 @@ export function extraerSuperficieContratos(root) {
       esquemaVersion: constNumerica(predict, "PREDICT_SCHEMA_VERSION", "src/predict.rs"),
       formatoBase: /format!\("predict\.\{predictor_id\}@v\{version\}"\)/.test(predict)
         ? "predict.{id}@v{version}" : null,
+      // BEG-153: MAX_ID_LEN tiene fuente única en decision.rs
+      // (predict lo reexporta); la cota declarada sigue valiendo 64.
       cotas: Object.fromEntries(
         ["MAX_SERIES", "MAX_SAMPLES_PER_SERIES", "MAX_PENDING_PREDICTIONS", "MAX_SCORED", "MAX_HORIZON_STEPS", "MAX_HISTORY_FOR_PROVIDER", "MAX_ID_LEN"]
-          .map((n) => [n, constNumerica(predict, n, "src/predict.rs")]),
+          .map((n) => n === "MAX_ID_LEN"
+            ? [n, constNumerica(decision, n, "src/decision.rs")]
+            : [n, constNumerica(predict, n, "src/predict.rs")]),
       ),
       vocabAbstenciones: vocabularioAsStr(predict, "PredictAbstainReason", "src/predict.rs"),
       vocabDescartes: ["discarded_stale", "discarded_unregistered_basis"]
