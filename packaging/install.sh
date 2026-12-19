@@ -38,16 +38,26 @@ EXT_DIR="${XDG_DATA_HOME:-${HOME:-}/.local/share}/begira/extensions"
 RUN_SETUP=0
 DRY_RUN=0
 TMP_DIR=""
+BIN_TMP=""
+EXT_TMP=""
 
 cleanup() {
+  if [ -n "$BIN_TMP" ] && [ -e "$BIN_TMP" ]; then
+    rm -f "$BIN_TMP"
+  fi
+  if [ -n "$EXT_TMP" ] && [ -e "$EXT_TMP" ]; then
+    rm -f "$EXT_TMP"
+  fi
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 usage() {
-  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -257,6 +267,24 @@ download_file() {
   fi
 }
 
+validate_version() {
+  _v="$1"
+  case "$_v" in
+    *[!A-Za-z0-9._+-]*|"")
+      die "invalid version string: $_v"
+      ;;
+  esac
+  case "$_v" in
+    *..*|.*)
+      die "invalid version string: $_v"
+      ;;
+  esac
+}
+
+if [ "$VERSION_SET" -eq 1 ]; then
+  validate_version "$VERSION"
+fi
+
 TMP_DIR="$(mktemp -d)"
 
 if [ -n "$BUNDLE_DIR" ]; then
@@ -265,6 +293,7 @@ if [ -n "$BUNDLE_DIR" ]; then
   if [ "$VERSION_SET" -eq 0 ]; then
     VERSION="$(infer_bundle_version "$SUMS_PATH" "$TARGET")"
     [ -n "$VERSION" ] || die "could not infer version for $TARGET from SHA256SUMS; pass --version VER"
+    validate_version "$VERSION"
   fi
   ARCHIVE_TGZ="begira-${VERSION}-${TARGET}.tar.gz"
   ARCHIVE_ZST="begira-${VERSION}-${TARGET}.tar.zst"
@@ -281,6 +310,7 @@ if [ -n "$BUNDLE_DIR" ]; then
 else
   if [ "$VERSION_SET" -eq 0 ]; then
     VERSION="$DEFAULT_VERSION"
+    validate_version "$VERSION"
   fi
   BASE_URL="https://github.com/${REPO_SLUG}/releases/download/v${VERSION}"
   ARCHIVE_NAME="begira-${VERSION}-${TARGET}.tar.gz"
@@ -291,10 +321,6 @@ else
   info "downloading $ARCHIVE_NAME from $BASE_URL/$ARCHIVE_NAME"
   download_file "$BASE_URL/$ARCHIVE_NAME" "$ARCHIVE_PATH"
 fi
-
-case "$VERSION" in
-  *[!A-Za-z0-9._+-]*|"") die "invalid version string: $VERSION" ;;
-esac
 
 EXPECTED_SHA="$(lookup_expected_sha256 "$SUMS_PATH" "$ARCHIVE_NAME")"
 ACTUAL_SHA="$(compute_sha256 "$ARCHIVE_PATH")"
@@ -333,10 +359,14 @@ esac
 [ -f "$EXTRACT_DIR/begira" ] || die "archive did not contain root 'begira' binary"
 
 mkdir -p "$INSTALL_DIR"
-BIN_TMP="$INSTALL_DIR/.begira.tmp.$$"
+if [ -L "$INSTALL_DIR/begira" ]; then
+  die "refusing to overwrite symlinked target binary: $INSTALL_DIR/begira"
+fi
+BIN_TMP="$(mktemp "$INSTALL_DIR/.begira.tmp.XXXXXX")"
 cp "$EXTRACT_DIR/begira" "$BIN_TMP"
 chmod 0755 "$BIN_TMP"
 mv -f "$BIN_TMP" "$INSTALL_DIR/begira"
+BIN_TMP=""
 info "installed binary: $INSTALL_DIR/begira"
 
 # Install optional companion browser extension ZIP if present.
@@ -351,10 +381,14 @@ done
 if [ -n "$EXT_ZIP_FOUND" ]; then
   mkdir -p "$EXT_DIR"
   _ext_base="$(basename "$EXT_ZIP_FOUND")"
-  _ext_tmp="$EXT_DIR/.${_ext_base}.tmp.$$"
-  cp "$EXT_ZIP_FOUND" "$_ext_tmp"
-  chmod 0644 "$_ext_tmp"
-  mv -f "$_ext_tmp" "$EXT_DIR/$_ext_base"
+  if [ -L "$EXT_DIR/$_ext_base" ]; then
+    die "refusing to overwrite symlinked extension archive: $EXT_DIR/$_ext_base"
+  fi
+  EXT_TMP="$(mktemp "$EXT_DIR/.begira-ext.tmp.XXXXXX")"
+  cp "$EXT_ZIP_FOUND" "$EXT_TMP"
+  chmod 0644 "$EXT_TMP"
+  mv -f "$EXT_TMP" "$EXT_DIR/$_ext_base"
+  EXT_TMP=""
   info "installed browser extension archive: $EXT_DIR/$_ext_base"
 fi
 

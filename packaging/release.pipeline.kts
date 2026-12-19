@@ -89,7 +89,26 @@ pipeline {
                     TAG="${'$'}{BEGIRA_RELEASE_TAG:-}"
                     [ -n "${'$'}TAG" ] || { echo "BEGIRA_RELEASE_TAG is required when BEGIRA_ALLOW_PUBLISH=1" >&2; exit 1; }
                     command -v gh >/dev/null 2>&1 || { echo "gh CLI is required to publish" >&2; exit 1; }
-                    gh release upload "${'$'}TAG" "${'$'}STAGE_DIR"/* --clobber
+                    python3 - "${'$'}TAG" "${'$'}STAGE_DIR" <<'PY'
+import os, subprocess, sys
+tag, stage = sys.argv[1], sys.argv[2]
+sums_path = os.path.join(stage, "SHA256SUMS")
+manifest_path = os.path.join(stage, "release-manifest.json")
+assets = [sums_path, manifest_path]
+with open(sums_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        _, name = line.split("  ", 1)
+        if "/" in name or "\\" in name or name in (".", ".."):
+            raise SystemExit(f"publish: unsafe filename in SHA256SUMS: {name!r}")
+        full = os.path.join(stage, name)
+        if not os.path.isfile(full) or os.path.islink(full):
+            raise SystemExit(f"publish: missing or symlinked asset: {full}")
+        assets.append(full)
+subprocess.run(["gh", "release", "upload", tag, *assets, "--clobber"], check=True)
+PY
                 """.trimIndent())
             }
         }
