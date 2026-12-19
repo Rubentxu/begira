@@ -71,6 +71,7 @@ mod health;
 mod internal_measure;
 mod journey;
 mod jsonwire;
+mod manage;
 mod mcp;
 mod mcpclient;
 mod nextdraw;
@@ -138,7 +139,7 @@ fn main() {
             if native_messaging_invocation(&args) {
                 tabhost::run_stdio()
             } else {
-                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|voice|predict|config|help> ... (begira help para detalle)");
+                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|voice|predict|config|capabilities|doctor|setup|update|uninstall|help> ... (begira help para detalle)");
                 2
             }
         }
@@ -193,6 +194,13 @@ fn main() {
         // BEG-157: gestión de configuración XDG (config.toml,
         // permisos 0700/0600 y referencias de credenciales).
         Some("config") => cmd_config(&args[1..]),
+        // BEG-159: onboarding, diagnóstico, capacidades,
+        // actualización offline verificada y desinstalación segura.
+        Some("capabilities") => manage::cmd_capabilities(&args[1..]),
+        Some("doctor") => manage::cmd_doctor(&args[1..]),
+        Some("setup") => manage::cmd_setup(&args[1..]),
+        Some("update") => manage::cmd_update(&args[1..]),
+        Some("uninstall") => manage::cmd_uninstall(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
         // BEG-016: adaptador de lectura de PipelineK (explicar el
@@ -772,6 +780,16 @@ fn print_help() {
          \x20                                 Configuración local XDG (BEG-157):\n\
          \x20                                 $XDG_CONFIG_HOME/begira/config.toml (0600, dir 0700).\n\
          \x20                                 Solo referencias env:<VAR> o asv://<ruta>; secretos en claro rechazados.\n\
+         begira capabilities [--json]      Lista los 8 perfiles progresivos y el resumen del host (BEG-159).\n\
+         begira doctor [--capability NOMBRE] [--json]\n\
+         \x20                                 Diagnóstico idempotente de binario, config, XDG, PTY, socket,\n\
+         \x20                                 manifiestos de navegador, arneses y sondas por capacidad (BEG-159).\n\
+         begira setup [--capability LISTA] [--non-interactive] [--mcp-client codex|claude|opencode] [--apply-mcp] [--extension-id ID] [--dry-run] [--json]\n\
+         \x20                                 Configuración inicial idempotente (defecto: core; sin sudo).\n\
+         begira update [--check] [--from-archive RUTA --checksum SHA256] [--target-bin RUTA] [--dry-run] [--json]\n\
+         \x20                                 Actualización offline verificada con respaldo y rollback atómico.\n\
+         begira uninstall [--purge-cache] [--purge-data --yes] [--target-bin RUTA] [--dry-run] [--json]\n\
+         \x20                                 Desinstalación segura (preserva config y datos por defecto).\n\
          begira serve --socket RUTA [--retain-secs N] [--findings-dir DIR] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
         env!("CARGO_PKG_VERSION")
