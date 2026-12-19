@@ -66,7 +66,7 @@ extern "C" {
     fn setsid() -> i32;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn close(fd: i32) -> i32;
-    fn ioctl(fd: i32, request: u64, arg: *mut std::ffi::c_void) -> i32;
+    fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     #[allow(dead_code)]
     fn kill(pid: i32, sig: i32) -> i32;
@@ -80,17 +80,53 @@ extern "C" {
     fn _exit(status: i32) -> !;
 }
 
-const TIOCGWINSZ: u64 = 0x5413;
-const TIOCSWINSZ: u64 = 0x5414;
-const TIOCSCTTY: u64 = 0x540E;
-const TCGETS: u64 = 0x5401;
-const TCSETS: u64 = 0x5402;
-const TIOCGPTN: u64 = 0x80045430;
-const TIOCSPTLCK: u64 = 0x40045431;
-/// `O_NOCTTY` (asm-generic) para no adquirir la esclava como terminal
-/// de control del supervisor al abrirla.
-const O_NOCTTY: i32 = 0x40;
+// Verified against Linux `asm-generic/ioctls.h`, `asm-generic/fcntl.h`,
+// and `asm-generic/termbits.h` on both `x86_64` and `aarch64` (glibc 2.28+).
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const TIOCSWINSZ: std::ffi::c_ulong = 0x5414;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const TIOCSCTTY: std::ffi::c_ulong = 0x540E;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const TCGETS: std::ffi::c_ulong = 0x5401;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const TCSETS: std::ffi::c_ulong = 0x5402;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const TIOCGPTN: std::ffi::c_ulong = 0x8004_5430;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const TIOCSPTLCK: std::ffi::c_ulong = 0x4004_5431;
+/// `O_NOCTTY` (Linux `asm-generic/fcntl.h`: `1 << 8` = `0o400` = `0x100`).
+/// Prevents acquiring the slave as the supervisor's controlling terminal.
+/// (Note: `0x40` is `O_CREAT`, NOT `O_NOCTTY`.)
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const O_NOCTTY: i32 = 0x100;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 const O_CLOEXEC: i32 = 0x80000;
+
+// Linux `asm-generic/termbits.h` / `termbits-common.h` constants.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const NCCS: usize = 19;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const VTIME: usize = 5;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const VMIN: usize = 6;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const IXON: u32 = 0x0400;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const ICRNL: u32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const ISIG: u32 = 0x0001;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const ICANON: u32 = 0x0002;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const ECHO: u32 = 0x0008;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const ECHONL: u32 = 0x0040;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const IEXTEN: u32 = 0x8000;
+
+const EINTR: i32 = 4;
 pub const SIGPIPE: i32 = 13;
 #[allow(dead_code)]
 pub const SIGTERM: i32 = 15;
@@ -105,9 +141,37 @@ struct Winsize {
     ws_ypixel: u16,
 }
 
-fn ioctl_ptr(fd: i32, request: u64, arg: *mut std::ffi::c_void) -> io::Result<()> {
-    // SAFETY: `arg` apunta a la estructura que exige la petición en
-    // esta llamada (winsize/termios/unit) y vive durante la llamada.
+/// Kernel `struct termios` for raw `TCGETS`/`TCSETS` ioctls on Linux
+/// `x86_64` and `aarch64` (`asm-generic/termbits.h`, 36 bytes total).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KernelTermios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; NCCS],
+}
+
+impl KernelTermios {
+    fn without_echo(mut self) -> Self {
+        self.c_lflag &= !(ECHO | ECHONL);
+        self
+    }
+
+    fn into_raw_input(mut self) -> Self {
+        self.c_iflag &= !(IXON | ICRNL);
+        self.c_lflag &= !(ISIG | ICANON | ECHO | ECHONL | IEXTEN);
+        self.c_cc[VTIME] = 0;
+        self.c_cc[VMIN] = 1;
+        self
+    }
+}
+
+fn ioctl_ptr(fd: i32, request: std::ffi::c_ulong, arg: *mut std::ffi::c_void) -> io::Result<()> {
+    // SAFETY: `arg` points to the struct required by `request`
+    // (Winsize/KernelTermios/u32/i32) and remains valid for the call.
     let rc = unsafe { ioctl(fd, request, arg) };
     if rc == 0 {
         Ok(())
@@ -162,47 +226,34 @@ pub fn is_terminal(fd: i32) -> bool {
 /// restauración no dependa de cuándo salga aquel.
 pub struct RawTerminal {
     fd: i32,
-    saved: [u8; 60],
+    saved: KernelTermios,
 }
 
 impl RawTerminal {
     /// Pone el `fd` en modo inmediato y guarda su estado previo.
     /// `None` si el fd no es una terminal o el ioctl falla.
     pub fn new(fd: i32) -> Option<RawTerminal> {
-        let mut saved = [0u8; 60];
-        ioctl_ptr(fd, TCGETS, saved.as_mut_ptr() as *mut _).ok()?;
-        let mut raw = saved;
-        // c_iflag (offset 0): sin IXON ni ICRNL.
-        let mut iflag = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        iflag &= !(0x400 | 0x100); // IXON | ICRNL
-        raw[0..4].copy_from_slice(&iflag.to_ne_bytes());
-        // c_lflag (offset 12): sin ISIG/ICANON/ECHO/ECHONL/IEXTEN.
-        let mut lflag = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
-        lflag &= !(0x1 | 0x2 | 0x8 | 0x40 | 0x8000);
-        raw[12..16].copy_from_slice(&lflag.to_ne_bytes());
-        // c_cc arranca en el offset 17: VTIME=5, VMIN=6.
-        raw[17 + 5] = 0;
-        raw[17 + 6] = 1;
-        ioctl_ptr(fd, TCSETS, raw.as_mut_ptr() as *mut _).ok()?;
+        let mut saved = KernelTermios::default();
+        ioctl_ptr(fd, TCGETS, &mut saved as *mut KernelTermios as *mut _).ok()?;
+        let mut raw = saved.into_raw_input();
+        ioctl_ptr(fd, TCSETS, &mut raw as *mut KernelTermios as *mut _).ok()?;
         Some(RawTerminal { fd, saved })
     }
 }
 
 impl Drop for RawTerminal {
     fn drop(&mut self) {
-        let _ = ioctl_ptr(self.fd, TCSETS, self.saved.as_mut_ptr() as *mut _);
+        let _ = ioctl_ptr(self.fd, TCSETS, &mut self.saved as *mut KernelTermios as *mut _);
     }
 }
 
 fn clear_echo(fd: i32) {
-    let mut buf = [0u8; 60];
-    if ioctl_ptr(fd, TCGETS, buf.as_mut_ptr() as *mut _).is_err() {
+    let mut term = KernelTermios::default();
+    if ioctl_ptr(fd, TCGETS, &mut term as *mut KernelTermios as *mut _).is_err() {
         return;
     }
-    let mut lflag = u32::from_ne_bytes([buf[12], buf[13], buf[14], buf[15]]);
-    lflag &= !(0x8 | 0x40); // ECHO | ECHONL
-    buf[12..16].copy_from_slice(&lflag.to_ne_bytes());
-    let _ = ioctl_ptr(fd, TCSETS, buf.as_mut_ptr() as *mut _);
+    let mut updated = term.without_echo();
+    let _ = ioctl_ptr(fd, TCSETS, &mut updated as *mut KernelTermios as *mut _);
 }
 
 /// Sesión PTY viva: pid del hijo, máster para resize y espera.
@@ -292,8 +343,8 @@ impl PtyHandle {
             if rc == self.pid {
                 break decode_status(status);
             }
-            if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(4) {
-                continue; // EINTR
+            if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
             }
             break Outcome::ExitCode(-1);
         };
@@ -417,7 +468,7 @@ where
 /// Solo debe llamarse en el proceso hijo recién creado por `fork`.
 unsafe fn child_exec(sfd: i32, mfd: i32, argv: &[*const std::ffi::c_char]) -> ! {
     setsid();
-    ioctl(sfd, TIOCSCTTY, std::ptr::null_mut());
+    ioctl(sfd, TIOCSCTTY, 0 as std::ffi::c_int);
     // Rust deja SIGPIPE ignorada; el hijo debe recuperar SIG_DFL
     // (las ignoradas sobreviven a execvp).
     signal(SIGPIPE, 0);
@@ -592,5 +643,96 @@ mod tests {
         );
         handle.kill(SIGKILL);
         assert_eq!(handle.wait(), Outcome::Signal(9));
+    }
+
+    #[test]
+    fn kernel_termios_layout_and_linux_constants_match_abi() {
+        // Matches Linux `asm-generic/termbits.h` on both x86_64 and aarch64.
+        assert_eq!(std::mem::size_of::<KernelTermios>(), 36);
+        assert_eq!(std::mem::align_of::<KernelTermios>(), 4);
+        assert_eq!(std::mem::offset_of!(KernelTermios, c_iflag), 0);
+        assert_eq!(std::mem::offset_of!(KernelTermios, c_oflag), 4);
+        assert_eq!(std::mem::offset_of!(KernelTermios, c_cflag), 8);
+        assert_eq!(std::mem::offset_of!(KernelTermios, c_lflag), 12);
+        assert_eq!(std::mem::offset_of!(KernelTermios, c_line), 16);
+        assert_eq!(std::mem::offset_of!(KernelTermios, c_cc), 17);
+        assert_eq!(NCCS, 19);
+
+        // Matches Linux `asm-generic/fcntl.h`, `ioctls.h`, and `termbits*.h`.
+        assert_eq!(O_NOCTTY, 0o400);
+        assert_eq!(O_CLOEXEC, 0o2_000_000);
+        assert_eq!(TIOCGWINSZ, 0x5413);
+        assert_eq!(TIOCSWINSZ, 0x5414);
+        assert_eq!(TIOCSCTTY, 0x540E);
+        assert_eq!(TCGETS, 0x5401);
+        assert_eq!(TCSETS, 0x5402);
+        assert_eq!(TIOCGPTN, 0x8004_5430);
+        assert_eq!(TIOCSPTLCK, 0x4004_5431);
+        assert_eq!(VTIME, 5);
+        assert_eq!(VMIN, 6);
+        assert_eq!(IXON, 0x0400);
+        assert_eq!(ICRNL, 0x0100);
+        assert_eq!(ISIG, 0x0001);
+        assert_eq!(ICANON, 0x0002);
+        assert_eq!(ECHO, 0x0008);
+        assert_eq!(ECHONL, 0x0040);
+        assert_eq!(IEXTEN, 0x8000);
+        assert_eq!(EINTR, 4);
+    }
+
+    #[test]
+    fn kernel_termios_helpers_only_clear_expected_bits() {
+        let base = KernelTermios {
+            c_iflag: u32::MAX,
+            c_oflag: 0xDEAD_BEEF,
+            c_cflag: 0xCAFE_BABE,
+            c_lflag: u32::MAX,
+            c_line: 7,
+            c_cc: [0xAA; NCCS],
+        };
+
+        let no_echo = base.without_echo();
+        assert_eq!(no_echo.c_iflag, u32::MAX);
+        assert_eq!(no_echo.c_oflag, 0xDEAD_BEEF);
+        assert_eq!(no_echo.c_cflag, 0xCAFE_BABE);
+        assert_eq!(no_echo.c_lflag, u32::MAX & !(ECHO | ECHONL));
+        assert_eq!(no_echo.c_line, 7);
+        assert_eq!(no_echo.c_cc, [0xAA; NCCS]);
+
+        let raw = base.into_raw_input();
+        assert_eq!(raw.c_iflag, u32::MAX & !(IXON | ICRNL));
+        assert_eq!(raw.c_oflag, 0xDEAD_BEEF);
+        assert_eq!(raw.c_cflag, 0xCAFE_BABE);
+        assert_eq!(raw.c_lflag, u32::MAX & !(ISIG | ICANON | ECHO | ECHONL | IEXTEN));
+        assert_eq!(raw.c_line, 7);
+        assert_eq!(raw.c_cc[VTIME], 0);
+        assert_eq!(raw.c_cc[VMIN], 1);
+        for (i, &byte) in raw.c_cc.iter().enumerate() {
+            if i != VTIME && i != VMIN {
+                assert_eq!(byte, 0xAA, "unexpected mutation at c_cc[{i}]");
+            }
+        }
+    }
+
+    #[test]
+    fn o_noctty_does_not_create_missing_file() {
+        // Guards against the previous bug where O_NOCTTY was set to 0x40 (O_CREAT).
+        let unique = format!(
+            "begira-o-noctty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let err = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOCTTY | O_CLOEXEC)
+            .open(&path)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!path.exists());
     }
 }

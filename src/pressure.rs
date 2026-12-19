@@ -1971,6 +1971,34 @@ mod tests {
         assert_eq!(on.histogram(SenseStage::Deliver).samples(), 1);
     }
 
+    /// Query `USER_HZ` (`_SC_CLK_TCK`) via `sysconf`, falling back to `100`
+    /// when unavailable or non-positive.
+    fn clock_ticks_per_second() -> u64 {
+        const SC_CLK_TCK: std::ffi::c_int = 2; // Linux glibc (x86_64 and aarch64)
+        extern "C" {
+            fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        // SAFETY: `sysconf(_SC_CLK_TCK)` has no pointer arguments or preconditions.
+        let hz = unsafe { sysconf(SC_CLK_TCK) };
+        clk_tck_or_fallback(hz)
+    }
+
+    fn clk_tck_or_fallback(raw: std::ffi::c_long) -> u64 {
+        if raw > 0 {
+            raw as u64
+        } else {
+            100
+        }
+    }
+
+    #[test]
+    fn clock_ticks_per_second_is_positive_with_safe_fallback() {
+        assert_eq!(clk_tck_or_fallback(-1), 100);
+        assert_eq!(clk_tck_or_fallback(0), 100);
+        assert_eq!(clk_tck_or_fallback(250), 250);
+        assert!(clock_ticks_per_second() > 0);
+    }
+
     fn proc_self_stats() -> (u64, u64) {
         // (VmRSS KiB, utime+stime ticks) del propio proceso.
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -2063,7 +2091,7 @@ mod tests {
         }
 
         let (rss_kib, cpu_ticks) = proc_self_stats();
-        let hz = 100u64; // USER_HZ habitual en Linux x86_64; se declara.
+        let hz = clock_ticks_per_second();
         println!(
             "BEG125_JSON={}",
             format!(
