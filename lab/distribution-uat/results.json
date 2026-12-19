@@ -1,0 +1,393 @@
+{
+  "schema": "begira.consumer-verification/v1",
+  "task": "BEG-163",
+  "timestamp_utc": "2026-12-19T19:55:14Z",
+  "verifier_git_sha": "e844032844f415519aadde2805f065d37d79f71b",
+  "artifact_source_git_sha": "b767fbbff2d844cc373f30590dde7a90bc80cc85",
+  "artifact_git_dirty": true,
+  "version": "0.1.0",
+  "bundle_dir": "/dev/shm/beg-160-stage/v0.1.0",
+  "isolation": {
+    "mode": "podman",
+    "reason": "offline container docker.io/library/debian:bookworm-slim (--pull=never --network=none)",
+    "podman_image": "docker.io/library/debian:bookworm-slim",
+    "glibc": "ldd (Debian GLIBC 2.36-9+deb12u14) 2.36"
+  },
+  "host": {
+    "os": "Linux",
+    "release": "7.3.6-ogc4.1.fc45.x86_64",
+    "machine": "x86_64",
+    "python": "3.15.2"
+  },
+  "summary": {
+    "PASS": 21,
+    "FAIL": 0,
+    "BLOCKED": 1,
+    "NOT_RUN": 6
+  },
+  "required_failures": [],
+  "metrics": {
+    "artifacts": {
+      "begira-0.1.0-aarch64-unknown-linux-gnu.tar.gz": {
+        "size_bytes": 4422606,
+        "sha256": "028f041b481e0a085abc6d389077952f3b4de1340279f7999aec0547c6716812"
+      },
+      "begira-0.1.0-aarch64-unknown-linux-gnu.tar.zst": {
+        "size_bytes": 3879920,
+        "sha256": "60a90d2d2f973d6b35ecf1dd3d87ca784ee5663772e76e26d7a5af2692898fcc"
+      },
+      "begira-0.1.0-sbom.cdx.json": {
+        "size_bytes": 131665,
+        "sha256": "dc92250f4ce81a11ef84be02ec46b67369a365c0e200b67462855775957cd134"
+      },
+      "begira-0.1.0-x86_64-unknown-linux-gnu.tar.gz": {
+        "size_bytes": 5224976,
+        "sha256": "09fd4c32d530926e481c5cd55d3275452ebcd364a04910bcbb32152785688528"
+      },
+      "begira-0.1.0-x86_64-unknown-linux-gnu.tar.zst": {
+        "size_bytes": 4470558,
+        "sha256": "2d241239c4a3692481f00e1a41e9c024d13d3932d091fbece5fc0113be032044"
+      },
+      "begira-extension-0.1.0.zip": {
+        "size_bytes": 18398,
+        "sha256": "ca4b2f71e9f24f9fc4060dc69aa05e4b5db031eb2581c658d3c3d9eb7e05ca41"
+      }
+    },
+    "extracted_binary_bytes": {
+      "x86_64-unknown-linux-gnu": 14908176,
+      "aarch64-unknown-linux-gnu": 11248096
+    },
+    "install_ms": 453.26,
+    "startup_ms": {
+      "begira version": 224.74,
+      "begira --version": 185.39,
+      "begira capabilities --json": 186.34,
+      "begira doctor --json": 171.85
+    },
+    "peak_rss": {
+      "measurement_scope": "host_env_i_wait4_ru_maxrss",
+      "commands": [
+        {
+          "command": "begira version",
+          "exit_code": 0,
+          "elapsed_ms": 4.63,
+          "peak_rss_kib": 16932,
+          "peak_rss_mib": 16.54
+        },
+        {
+          "command": "begira capabilities --json",
+          "exit_code": 0,
+          "elapsed_ms": 811.72,
+          "peak_rss_kib": 173120,
+          "peak_rss_mib": 169.06
+        },
+        {
+          "command": "begira doctor --json",
+          "exit_code": 0,
+          "elapsed_ms": 645.6,
+          "peak_rss_kib": 151956,
+          "peak_rss_mib": 148.39
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "bundle.sha256_and_manifest",
+      "category": "integrity",
+      "status": "PASS",
+      "required": true,
+      "detail": "sha256sum -c --strict passed for 6 artifacts; matches release-manifest.json",
+      "duration_ms": 64.11
+    },
+    {
+      "id": "bundle.tar_safety",
+      "category": "integrity",
+      "status": "PASS",
+      "required": true,
+      "detail": "no absolute/traversal/link entries (x86_64=4, aarch64=4)",
+      "duration_ms": 72.47
+    },
+    {
+      "id": "bundle.sbom_cyclonedx",
+      "category": "integrity",
+      "status": "PASS",
+      "required": true,
+      "detail": "bomFormat=CycloneDX specVersion=1.5 components=106",
+      "duration_ms": 2.09
+    },
+    {
+      "id": "extension.zip_contract",
+      "category": "extension",
+      "status": "PASS",
+      "required": true,
+      "detail": "files=['background.js', 'content.js', 'manifest.json', 'popup.html', 'popup.js'], permissions=['activeTab', 'scripting', 'nativeMessaging', 'tabs'], forbidden=[], mv=3, version=0.1.0",
+      "duration_ms": 1.63,
+      "data": {
+        "files": [
+          "background.js",
+          "content.js",
+          "manifest.json",
+          "popup.html",
+          "popup.js"
+        ],
+        "permissions": [
+          "activeTab",
+          "scripting",
+          "nativeMessaging",
+          "tabs"
+        ],
+        "manifest_version": 3
+      }
+    },
+    {
+      "id": "bundle.x86_64_zst_matches_tgz",
+      "category": "integrity",
+      "status": "PASS",
+      "required": true,
+      "detail": "x86_64 binary sha256 tgz==zst (1909867559b44181...), size=14908176 bytes",
+      "duration_ms": 214.85
+    },
+    {
+      "id": "isolation.no_rust_toolchain",
+      "category": "isolation",
+      "status": "PASS",
+      "required": true,
+      "detail": "mode=podman (offline container docker.io/library/debian:bookworm-slim (--pull=never --network=none)); rustc=absent, cargo=absent, glibc=ldd (Debian GLIBC 2.36-9+deb12u14) 2.36",
+      "data": {
+        "mode": "podman",
+        "reason": "offline container docker.io/library/debian:bookworm-slim (--pull=never --network=none)",
+        "podman_image": "docker.io/library/debian:bookworm-slim",
+        "glibc": "ldd (Debian GLIBC 2.36-9+deb12u14) 2.36",
+        "rustc_found": false,
+        "cargo_found": false
+      }
+    },
+    {
+      "id": "install.offline_bundle",
+      "category": "install",
+      "status": "PASS",
+      "required": true,
+      "detail": "installed begira (14908176 bytes) and extension zip (18398 bytes)",
+      "duration_ms": 453.26
+    },
+    {
+      "id": "cli.version",
+      "category": "cli",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=0, stdout='begira 0.1.0', elf=ELF64/x86_64",
+      "duration_ms": 224.74
+    },
+    {
+      "id": "cli.version_flag",
+      "category": "cli",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=0, stdout='begira 0.1.0', elf=ELF64/x86_64",
+      "duration_ms": 185.39
+    },
+    {
+      "id": "cli.capabilities_json",
+      "category": "cli",
+      "status": "PASS",
+      "required": true,
+      "detail": "domains=8, core=operational, features={'wasm_analyzer': True, 'jev_real': False}, missing=[]",
+      "duration_ms": 186.34,
+      "data": {
+        "capabilities": {
+          "core": "operational",
+          "observability": "operational",
+          "desktop": "absent_not_run",
+          "browser": "absent_not_run",
+          "cognitive": "needs_config",
+          "perception": "absent_not_run",
+          "predictive": "experimental_partial",
+          "voice": "absent_not_run"
+        },
+        "features": {
+          "wasm_analyzer": true,
+          "jev_real": false
+        }
+      }
+    },
+    {
+      "id": "cli.doctor_json",
+      "category": "cli",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=0, summary={'ok': 7, 'warn': 0, 'error': 0, 'not_run': 9}, install_source=unknown",
+      "duration_ms": 171.85,
+      "data": {
+        "summary": {
+          "ok": 7,
+          "warn": 0,
+          "error": 0,
+          "not_run": 9
+        },
+        "install_source": "unknown"
+      }
+    },
+    {
+      "id": "mcp.stdio_handshake",
+      "category": "mcp",
+      "status": "PASS",
+      "required": true,
+      "detail": "protocol=2025-06-18, 10 readOnlyHint=true tools, begira_get_status state=running",
+      "duration_ms": 98.96,
+      "data": {
+        "protocol_version": "2025-06-18",
+        "server_info": {
+          "name": "begira",
+          "version": "0.1.0"
+        },
+        "tool_count": 10,
+        "tool_names": [
+          "begira_get_status",
+          "begira_get_changes",
+          "begira_get_screen",
+          "begira_get_evidence",
+          "begira_list_marks",
+          "begira_get_mark",
+          "begira_get_domain_operations",
+          "begira_get_capsule",
+          "begira_get_capsule_delta",
+          "begira_get_capsule_ref"
+        ],
+        "all_read_only": true,
+        "status_state": "running"
+      }
+    },
+    {
+      "id": "session.observed_pty_and_revoke",
+      "category": "session",
+      "status": "PASS",
+      "required": true,
+      "detail": "status_ok=True, screen_has_CONSUMER_OK=True, events_ok=True, revoke_state=revoked, socket_removed=True",
+      "duration_ms": 1005.59,
+      "data": {
+        "screen_rev": null
+      }
+    },
+    {
+      "id": "setup.selective_core_no_manifest",
+      "category": "setup",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=0, browser_manifests_written=[]",
+      "duration_ms": 156.04
+    },
+    {
+      "id": "setup.selective_browser_manifest",
+      "category": "setup",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=0, manifests_written=['.config/google-chrome/NativeMessagingHosts/com.begira.tab.json'], issues=[]",
+      "duration_ms": 160.33
+    },
+    {
+      "id": "extension.tab_host_native_messaging",
+      "category": "extension",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=0, type=status, hostVersion=0.1.0, contractVersion=1, sharing=False",
+      "duration_ms": 176.63,
+      "data": {
+        "hostVersion": "0.1.0",
+        "contractVersion": 1,
+        "type": "status",
+        "sharing": false
+      }
+    },
+    {
+      "id": "update.reject_bad_checksum",
+      "category": "update",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=1, target_preserved_0_0_9=True",
+      "duration_ms": 403.31
+    },
+    {
+      "id": "update.reject_corrupt_archive",
+      "category": "update",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=1, target_preserved_0_0_9=True",
+      "duration_ms": 405.43
+    },
+    {
+      "id": "update.n_minus_1_to_n_atomic",
+      "category": "update",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=0, upgraded_version='begira 0.1.0', rollback_json_count=1, rollback_valid=True",
+      "duration_ms": 721.41
+    },
+    {
+      "id": "uninstall.clean_preserves_data",
+      "category": "uninstall",
+      "status": "PASS",
+      "required": true,
+      "detail": "rc=0, bin_removed=True, remaining_manifests=0, config_kept=True, finding_kept=True",
+      "duration_ms": 178.81
+    },
+    {
+      "id": "aarch64.elf_header_and_sha256",
+      "category": "arm64",
+      "status": "PASS",
+      "required": true,
+      "detail": "ELF=ELF64/aarch64, size=11248096 bytes, sha256=028f041b481e0a08...",
+      "duration_ms": 71.7
+    },
+    {
+      "id": "aarch64.runtime_execution",
+      "category": "arm64",
+      "status": "BLOCKED",
+      "required": false,
+      "detail": "qemu-aarch64-static rc=255: qemu-aarch64-static: Could not open '/lib/ld-linux-aarch64.so.1': No such file or directory",
+      "duration_ms": 4.34
+    },
+    {
+      "id": "distribution.homebrew_local_install",
+      "category": "external",
+      "status": "NOT_RUN",
+      "required": false,
+      "detail": "packaging/homebrew/begira.rb retains zero placeholder sha256 digests until published GitHub Release tag per BEG-160 contract"
+    },
+    {
+      "id": "distribution.online_gh_release_download",
+      "category": "external",
+      "status": "NOT_RUN",
+      "required": false,
+      "detail": "GitHub Release v0.1.0 not published remotely yet; verified offline staged bundle only"
+    },
+    {
+      "id": "extension.real_chrome_click",
+      "category": "external",
+      "status": "NOT_RUN",
+      "required": false,
+      "detail": "requires interactive Chromium load-unpacked + user click gesture outside headless consumer sandbox"
+    },
+    {
+      "id": "perception.live_gpu_models",
+      "category": "external",
+      "status": "NOT_RUN",
+      "required": false,
+      "detail": "no GPU inference models/ASR/TTS engines provisioned in clean consumer test"
+    },
+    {
+      "id": "integrity.cosign_signature",
+      "category": "integrity",
+      "status": "NOT_RUN",
+      "required": false,
+      "detail": "release-manifest.json signing.status=NOT_RUN (No BEGIRA_COSIGN_KEY configured and BEGIRA_COSIGN_KEYLESS!=1)"
+    },
+    {
+      "id": "integrity.slsa_provenance",
+      "category": "integrity",
+      "status": "NOT_RUN",
+      "required": false,
+      "detail": "release-manifest.json slsa_provenance.status=NOT_RUN (Local release pipeline does not mint SLSA provenance attestations.)"
+    }
+  ]
+}
