@@ -13,21 +13,12 @@ use crate::protocol::{parse_client_state, ClientState};
 /// `$XDG_RUNTIME_DIR/begira-<pid>-<nanos>.sock` o `/tmp/...` si no hay
 /// XDG_RUNTIME_DIR o la ruta haría peligrar el límite de `sun_path`.
 pub fn default_socket_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let name = format!("begira-{}-{}.sock", std::process::id(), nanos);
-    let candidate = dir.join(&name);
-    if candidate.as_os_str().len() > 100 {
-        PathBuf::from(format!("/tmp/{name}"))
-    } else {
-        candidate
-    }
+    crate::config::socket_path_for(&name)
 }
 
 /// Respuesta HTTP recibida: código de estado y cuerpo.

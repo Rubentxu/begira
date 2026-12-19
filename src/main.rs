@@ -54,6 +54,7 @@ mod clipping;
 // en ambos perfiles.
 #[cfg(all(test, feature = "wasm-analyzer"))]
 mod clipping_engine_check;
+mod config;
 mod correlation;
 mod decision;
 mod decision_compare;
@@ -137,7 +138,7 @@ fn main() {
             if native_messaging_invocation(&args) {
                 tabhost::run_stdio()
             } else {
-                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|voice|predict|help> ... (begira help para detalle)");
+                eprintln!("uso: begira <run|status|wait|revoke|process|pressure|mark|evidence|discard|screen|resize|events|guide|uat|finding|turn|shoulder|pipelinek|tab-host|ext-producer|otlp-producer|obi-status|mcp|remote|clipping|repetition|parity|wayland|perception|voice|predict|config|help> ... (begira help para detalle)");
                 2
             }
         }
@@ -189,6 +190,9 @@ fn main() {
         // estacionaria puntuada, deriva abstenida y revision
         // vieja descartada, todo medido en el arnes declarado).
         Some("predict") => cmd_predict(&args[1..]),
+        // BEG-157: gestión de configuración XDG (config.toml,
+        // permisos 0700/0600 y referencias de credenciales).
+        Some("config") => cmd_config(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("shoulder") => cmd_shoulder(&args[1..]),
         // BEG-016: adaptador de lectura de PipelineK (explicar el
@@ -764,6 +768,10 @@ fn print_help() {
          \x20                                 La lista local `remote invites` es el indicador visible\n\
          \x20                                 del destinatario (nunca muestra el token).\n\
          \n\
+         begira config <show|init|get|set|path> [opciones]\n\
+         \x20                                 Configuración local XDG (BEG-157):\n\
+         \x20                                 $XDG_CONFIG_HOME/begira/config.toml (0600, dir 0700).\n\
+         \x20                                 Solo referencias env:<VAR> o asv://<ruta>; secretos en claro rechazados.\n\
          begira serve --socket RUTA [--retain-secs N] [--findings-dir DIR] -- <comando> [...]  (interno; lo lanza run)\n\
          begira version | begira help",
         env!("CARGO_PKG_VERSION")
@@ -2127,28 +2135,6 @@ fn cmd_run(args: &[String]) -> i32 {
     }
 }
 
-/// Directorio de datos local por defecto para los hallazgos
-/// (BEG-025): `$XDG_DATA_HOME/begira/findings`, o
-/// `$HOME/.local/share/begira/findings`, o el temporal del sistema
-/// si no hay hogar declarado. Nunca toca rutas del socket.
-fn default_findings_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("begira").join("findings");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("begira")
-                .join("findings");
-        }
-    }
-    std::env::temp_dir().join("begira").join("findings")
-}
-
 fn cmd_serve(args: &[String]) -> i32 {
     let parsed = match parse_run_args(args, false) {
         Ok(p) => p,
@@ -2186,7 +2172,7 @@ fn cmd_serve(args: &[String]) -> i32 {
     let findings_dir = parsed
         .findings_dir
         .clone()
-        .unwrap_or_else(default_findings_dir);
+        .unwrap_or_else(config::findings_dir);
     // BEG-055: un `serve` directo en la terminal de la persona pone
     // él mismo la terminal en modo inmediato para su hilo de tecleo
     // designado. Cuando nos lanzó `begira run`, el frontal ya lo
@@ -2530,6 +2516,255 @@ fn cmd_predict(args: &[String]) -> i32 {
     let report = predict::probe_baseline();
     println!("{}", predict::render_probe_json(&report));
     0
+}
+
+/// `begira config` (BEG-157): XDG directory resolution and `config.toml` management.
+fn cmd_config(args: &[String]) -> i32 {
+    let usage = "uso: begira config <show|init|get|set|path> [opciones]\n\
+                 \x20  begira config path [--all] [--json]\n\
+                 \x20  begira config init [--force] [--json]\n\
+                 \x20  begira config show [--json]\n\
+                 \x20  begira config get <key> [--json]\n\
+                 \x20  begira config set <key> <value> [--json]";
+    let Some(verb) = args.first().map(|s| s.as_str()) else {
+        eprintln!("begira config: falta el subcomando\n{usage}");
+        return 2;
+    };
+    if matches!(verb, "help" | "--help" | "-h") {
+        println!("{usage}");
+        return 0;
+    }
+
+    let rest = &args[1..];
+    let xdg = config::XdgDirs::from_env();
+
+    match verb {
+        "path" => {
+            let mut all = false;
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--all" => all = true,
+                    "--json" => json = true,
+                    other => {
+                        eprintln!("begira config path: argumento desconocido: {other}\n{usage}");
+                        return 2;
+                    }
+                }
+            }
+            if all {
+                if json {
+                    println!("{}", xdg.to_json());
+                } else {
+                    print!("{}", xdg.to_lines());
+                }
+                return 0;
+            }
+            let Some(path) = xdg.config_file() else {
+                eprintln!("begira config path: {}", config::ConfigError::NoConfigPath);
+                return 1;
+            };
+            if json {
+                println!(
+                    "{{\"config_file\":{}}}",
+                    jsonwire::json_string(&path.to_string_lossy())
+                );
+            } else {
+                println!("{}", path.display());
+            }
+            0
+        }
+        "init" => {
+            let mut force = false;
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--force" => force = true,
+                    "--json" => json = true,
+                    other => {
+                        eprintln!("begira config init: argumento desconocido: {other}\n{usage}");
+                        return 2;
+                    }
+                }
+            }
+            let Some(path) = xdg.config_file() else {
+                eprintln!("begira config init: {}", config::ConfigError::NoConfigPath);
+                return 1;
+            };
+            if let Err(err) = config::init_config_file(&path, force) {
+                eprintln!("begira config init: {err}");
+                return 1;
+            }
+            if json {
+                println!(
+                    "{{\"initialized\":true,\"path\":{},\"schema_version\":{}}}",
+                    jsonwire::json_string(&path.to_string_lossy()),
+                    config::SCHEMA_VERSION
+                );
+            } else {
+                println!("{}", path.display());
+            }
+            0
+        }
+        "show" => {
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other => {
+                        eprintln!("begira config show: argumento desconocido: {other}\n{usage}");
+                        return 2;
+                    }
+                }
+            }
+            let (cfg, outcome) = match xdg.config_file() {
+                Some(path) => match config::Config::load_from(&path) {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        eprintln!("begira config show: {err}");
+                        return 1;
+                    }
+                },
+                None => (config::Config::default(), config::LoadOutcome::Default),
+            };
+            if json {
+                let (source, path_json) = match outcome {
+                    config::LoadOutcome::Default => ("default", "null".to_string()),
+                    config::LoadOutcome::FromFile { path } => (
+                        "file",
+                        jsonwire::json_string(&path.to_string_lossy()),
+                    ),
+                };
+                println!(
+                    "{{\"source\":{},\"path\":{},\"config\":{}}}",
+                    jsonwire::json_string(source),
+                    path_json,
+                    cfg.to_json()
+                );
+            } else {
+                print!("{}", cfg.to_toml());
+            }
+            0
+        }
+        "get" => {
+            let mut json = false;
+            let mut positionals = Vec::new();
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else if arg.starts_with('-') {
+                    eprintln!("begira config get: opción desconocida: {arg}\n{usage}");
+                    return 2;
+                } else {
+                    positionals.push(arg.as_str());
+                }
+            }
+            let [key] = positionals.as_slice() else {
+                eprintln!("begira config get: requiere exactamente <key>\n{usage}");
+                return 2;
+            };
+            let cfg = match xdg.config_file() {
+                Some(path) => match config::Config::load_from(&path) {
+                    Ok((c, _)) => c,
+                    Err(err) => {
+                        eprintln!("begira config get: {err}");
+                        return 1;
+                    }
+                },
+                None => config::Config::default(),
+            };
+            match cfg.get_key(key) {
+                Ok(Some(val)) => {
+                    if json {
+                        let rendered_val = if *key == "schema_version" {
+                            val
+                        } else {
+                            jsonwire::json_string(&val)
+                        };
+                        println!(
+                            "{{\"key\":{},\"set\":true,\"value\":{rendered_val}}}",
+                            jsonwire::json_string(key)
+                        );
+                    } else {
+                        println!("{val}");
+                    }
+                    0
+                }
+                Ok(None) => {
+                    if json {
+                        println!(
+                            "{{\"key\":{},\"set\":false,\"value\":null}}",
+                            jsonwire::json_string(key)
+                        );
+                    }
+                    0
+                }
+                Err(err) => {
+                    eprintln!("begira config get: {err}");
+                    2
+                }
+            }
+        }
+        "set" => {
+            let mut json = false;
+            let mut positionals = Vec::new();
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    positionals.push(arg.as_str());
+                }
+            }
+            let [key, value] = positionals.as_slice() else {
+                eprintln!("begira config set: requiere exactamente <key> <value>\n{usage}");
+                return 2;
+            };
+            // Validate key & value before reading or touching disk so raw secrets
+            // and invalid keys fail cleanly without creating directories.
+            if let Err(err) = config::Config::default().set_key(key, value) {
+                eprintln!("begira config set: {err}");
+                return 2;
+            }
+            let Some(path) = xdg.config_file() else {
+                eprintln!("begira config set: {}", config::ConfigError::NoConfigPath);
+                return 1;
+            };
+            let (mut cfg, _) = match config::Config::load_from(&path) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    eprintln!("begira config set: {err}");
+                    return 1;
+                }
+            };
+            if let Err(err) = cfg.set_key(key, value) {
+                eprintln!("begira config set: {err}");
+                return 2;
+            }
+            if let Err(err) = cfg.save_to(&path) {
+                eprintln!("begira config set: {err}");
+                return 1;
+            }
+            if json {
+                let rendered_val = if *key == "schema_version" {
+                    (*value).to_string()
+                } else {
+                    jsonwire::json_string(value)
+                };
+                println!(
+                    "{{\"key\":{},\"value\":{rendered_val},\"path\":{}}}",
+                    jsonwire::json_string(key),
+                    jsonwire::json_string(&path.to_string_lossy())
+                );
+            } else {
+                println!("{key}={value}");
+            }
+            0
+        }
+        other => {
+            eprintln!("begira config: subcomando desconocido: {other}\n{usage}");
+            2
+        }
+    }
 }
 
 fn cmd_screen(args: &[String]) -> i32 {
@@ -3003,7 +3238,7 @@ fn cmd_finding_proposal(args: &[String], verb: &str) -> i32 {
         }
         let findings_dir = opt(args, "--findings-dir")
             .map(PathBuf::from)
-            .unwrap_or_else(default_findings_dir);
+            .unwrap_or_else(config::findings_dir);
         let store = findings::FindingStore::new(&findings_dir);
         let cause = match opt(args, "--cause-key") {
             Some(raw) => match parse_cause_key(&raw) {
@@ -3138,7 +3373,7 @@ fn cmd_finding_proposal(args: &[String], verb: &str) -> i32 {
         let proposals_dir = proposals_dir.unwrap_or_else(|| {
             opt(args, "--findings-dir")
                 .map(PathBuf::from)
-                .unwrap_or_else(default_findings_dir)
+                .unwrap_or_else(config::findings_dir)
                 .join("propuestas")
         });
         let store = proposal::ProposalStore::new(&proposals_dir);
