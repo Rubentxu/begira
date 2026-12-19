@@ -62,7 +62,7 @@ console.log("unidad seleccion (sin ejecutar):");
   comprobar(tocados.length === 1 && tocados[0] === "src/webmcp.rs", "resolverFicherosImpacto explícito sin git");
   const sel = seleccionarImpacto(manifiesto, mapa, tocados);
   comprobar(sel.modo === "seleccion", `modo seleccion (es ${sel.modo})`);
-  comprobar(sel.totales.puro === 53, `puro siempre completo: ${sel.totales.puro}`);
+  comprobar(sel.totales.puro === 58, `puro siempre completo: ${sel.totales.puro}`);
   comprobar(sel.paraInforme.seleccionadas_integracion.length === 7,
     `integracion seleccionadas 7 (son ${sel.paraInforme.seleccionadas_integracion.length})`);
   comprobar(sel.omitidas.length === 12, `omitidas declaradas 12 (son ${sel.omitidas.length})`);
@@ -70,7 +70,7 @@ console.log("unidad seleccion (sin ejecutar):");
     "toda omitida lleva su motivo");
   const planPuro = planificarNivel("puro", manifiesto, sel);
   const planInteg = planificarNivel("integracion", manifiesto, sel);
-  comprobar(planPuro.planificadas === 53 && planPuro.subset === null, "PlanNivel puro entero y sin recorte");
+  comprobar(planPuro.planificadas === 58 && planPuro.subset === null, "PlanNivel puro entero y sin recorte");
   comprobar(planInteg.planificadas === 7, `PlanNivel integracion recortado a 7 (es ${planInteg.planificadas})`);
   // Sin cobertura del mapa → completa, declarado.
   const selCompleta = seleccionarImpacto(manifiesto, mapa, ["fichero-que-no-existe.rs"]);
@@ -108,7 +108,7 @@ console.log("unidad seleccion (sin ejecutar):");
     && selVacia.paraInforme.seleccionadas_integracion.length === 0
     && /sin ficheros tocados/.test(selVacia.vacioMotivo ?? ""),
   "AC3: sin tocados → vacío con motivo declarado, no silencioso");
-  comprobar(planificarNivel("puro", manifiesto, selVacia).planificadas === 53,
+  comprobar(planificarNivel("puro", manifiesto, selVacia).planificadas === 58,
     "AC3: la puerta pura corre siempre completa aunque la selección de integración vacíe");
   const fueraUno = mapa.fueraCobertura.keys().next().value;
   const selFuera = seleccionarImpacto(manifiesto, mapa, [fueraUno], inventarioDeclarado);
