@@ -1494,14 +1494,9 @@ pub fn stream_reader(
 /// `$XDG_STATE_HOME/begira/pipelinek-<runId>.json` o
 /// `~/.local/state/begira/…` si falta la primera.
 pub fn default_state_path(run_id: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-    base.join("begira").join(format!("pipelinek-{run_id}.json"))
+    crate::config::XdgDirs::from_env()
+        .state_dir_or_tmp()
+        .join(format!("pipelinek-{run_id}.json"))
 }
 
 #[cfg(test)]
