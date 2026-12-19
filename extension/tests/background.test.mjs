@@ -211,6 +211,10 @@ test("gesto explícito comparte solo esta pestaña y su documento", async (t) =>
   assert.equal(state.documentId, "doc-1");
   assert.deepEqual(JSON.parse(JSON.stringify(state.capabilities)), ["route", "focus", "control"]);
   assert.equal(state.subFrameCount, 2);
+  assert.equal(state.contractVersion, 1);
+  assert.equal(typeof state.hostVersion, "string");
+  assert.equal(state.hostCompatibility.compatible, true);
+  assert.equal(state.hostCompatibility.warning, null);
   assert.equal(fake.injected.length, 1);
   assert.deepEqual(
     JSON.parse(JSON.stringify(fake.injected[0].target.frameIds)), [0],

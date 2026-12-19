@@ -1,9 +1,9 @@
 {
   "tarea": "BEG-042",
-  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 72 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
+  "descripcion": "Niveles de prueba Node de extension/tests. El ejecutor lab/042-puertas/run-puertas.mjs valida que puro+integracion sean disjuntos y sumen 77 y, antes de ejecutar cada nivel, descubre los nombres reales que registra cada fichero y los compara con la union puro+integracion declarada para ese fichero (mas el escaneo de ficheros *.test.mjs en disco): cualquier adicion, renombre, borrado o fichero nuevo marca la corrida fallida nombrando la divergencia.",
   "niveles": {
     "puro": {
-      "esperadas": 53,
+      "esperadas": 58,
       "requiere_binario": false,
       "ficheros": {
         "atspi-guide.test.mjs": [
@@ -39,6 +39,13 @@
           "route lleva solo pathname, nombres de clave y hash-ruta limpia",
           "foco en un control emite tag/role, jamás su valor",
           "cambio de ruta detectado por sondeo; parar silencia todo"
+        ],
+        "packaging.test.mjs": [
+          "packaging: background blocks data on missing/mismatched contract while preserving revoke",
+          "packaging: background warns on material binary version skew while matching contract",
+          "packaging: popup renders version mismatch warning clearly without hiding status",
+          "packaging: package-extension.sh produces reproducible zip with only runtime files",
+          "packaging: install-host.sh supports multi-browser, --dry-run, and --uninstall with temp HOME"
         ],
         "style-inspect.test.mjs": [
           "truncamiento: medición con tolerancia y recorte exigido",

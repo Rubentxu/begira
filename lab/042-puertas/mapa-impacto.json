@@ -357,6 +357,16 @@
       ],
       "nota": "La propia prueba: tocar el fichero selecciona sus casos en ambos niveles según el manifiesto."
     },
+    "extension/tests/packaging.test.mjs": {
+      "pruebas": [
+        "packaging.test.mjs::packaging: background blocks data on missing/mismatched contract while preserving revoke",
+        "packaging.test.mjs::packaging: background warns on material binary version skew while matching contract",
+        "packaging.test.mjs::packaging: popup renders version mismatch warning clearly without hiding status",
+        "packaging.test.mjs::packaging: package-extension.sh produces reproducible zip with only runtime files",
+        "packaging.test.mjs::packaging: install-host.sh supports multi-browser, --dry-run, and --uninstall with temp HOME"
+      ],
+      "nota": "BEG-158: pure tests for host version/contract compatibility, popup warning, reproducible zip packaging, and multi-browser install-host.sh."
+    },
     "extension/tests/content.test.mjs": {
       "pruebas": [
         "content.test.mjs::probe describe origen, documento y capacidades sin valores",
@@ -2018,6 +2028,7 @@
   "fuera_cobertura": {
     "extension/README.md": "documentación fuera de la suite de puertas: ninguna prueba la carga; la puerta pura siempre corre completa",
     "extension/install-host.sh": "instalador del host nativo: lo ejecuta la instalación manual, no la suite de puertas",
+    "extension/package-extension.sh": "BEG-158: reproducible extension ZIP bundler covered by pure packaging.test.mjs",
     "extension/native-host-manifest.json": "manifiesto del host nativo para el navegador: no lo lee la suite de puertas",
     "extension/popup.html": "plantilla del panel: las pruebas «panel:» ejercen popup.js sobre DOM simulado y no cargan esta plantilla",
     "extension/tests/README.md": "documentación fuera de la suite de puertas: ninguna prueba la carga; la puerta pura siempre corre completa",

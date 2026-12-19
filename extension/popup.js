@@ -38,6 +38,40 @@
     return lines;
   }
 
+  function hostCompatibilityWarning(state) {
+    if (!state) return null;
+    var compat = state.hostCompatibility;
+    if (compat && typeof compat.warning === "string" && compat.warning.length > 0) {
+      return compat.warning;
+    }
+    var expected = typeof state.expectedContractVersion === "number"
+      ? state.expectedContractVersion : null;
+    var actual = state.contractVersion;
+    if (expected !== null && actual !== undefined) {
+      if (actual === null) {
+        return "Native host did not report contractVersion (expected v" + expected +
+          "). Update the begira binary and re-run extension/install-host.sh.";
+      }
+      if (typeof actual === "number" && actual !== expected) {
+        return "Native host contract v" + actual + " does not match extension contract v" +
+          expected + ". Update begira or reload the matching extension and re-run extension/install-host.sh.";
+      }
+    }
+    return null;
+  }
+
+  function formatHostVersion(state) {
+    if (!state) return "";
+    var compat = state.hostCompatibility || {};
+    var hostVersion = state.hostVersion || compat.hostVersion || null;
+    var contractVersion = state.contractVersion !== undefined
+      ? state.contractVersion : compat.contractVersion;
+    var parts = [];
+    if (hostVersion) parts.push("v" + hostVersion);
+    if (typeof contractVersion === "number") parts.push("contract v" + contractVersion);
+    return parts.length > 0 ? " (" + parts.join(", ") + ")" : "";
+  }
+
   function renderStateText(state) {
     state = state || {};
     var lines = [];
@@ -61,7 +95,12 @@
       lines.push("Capacidades observadas: —");
       lines.push("Cobertura: —");
     }
-    lines.push("Anfitrión: " + (state.hostConnected ? "conectado" : "no conectado"));
+    lines.push(
+      "Anfitrión: " + (state.hostConnected ? "conectado" : "no conectado") +
+      formatHostVersion(state)
+    );
+    var warning = hostCompatibilityWarning(state);
+    if (warning) lines.push("Version warning: " + warning);
     if (state.lastError) lines.push("Aviso: " + state.lastError);
     return lines.join("\n");
   }
@@ -69,6 +108,7 @@
   globalThis.__begiraPopup = {
     renderStateText: renderStateText,
     webmcpLines: webmcpLines,
+    hostCompatibilityWarning: hostCompatibilityWarning,
   };
 
   if (
@@ -85,6 +125,7 @@
       cobertura: document.getElementById("cobertura"),
       webmcp: document.getElementById("webmcp"),
       anfitrion: document.getElementById("anfitrion"),
+      hostWarning: document.getElementById("host-warning"),
       error: document.getElementById("error"),
       compartir: document.getElementById("btn-compartir"),
       parar: document.getElementById("btn-parar"),
@@ -113,7 +154,13 @@
         els.cobertura.textContent = "—";
         if (els.webmcp) els.webmcp.textContent = "—";
       }
-      els.anfitrion.textContent = state.hostConnected ? "conectado" : "no conectado";
+      els.anfitrion.textContent =
+        (state.hostConnected ? "conectado" : "no conectado") + formatHostVersion(state);
+      var warning = hostCompatibilityWarning(state);
+      if (els.hostWarning) {
+        els.hostWarning.textContent = warning ? "Version warning: " + warning : "";
+        els.hostWarning.hidden = !warning;
+      }
       if (els.error) els.error.textContent = state.lastError ? "Aviso: " + state.lastError : "";
       if (els.parar) els.parar.disabled = !state.sharing;
     }
