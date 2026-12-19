@@ -63,7 +63,7 @@ begira doctor --json
 
 | Clase | Alcance |
 | --- | --- |
-| **CONSULTA** | Observador: `status`, `wait`, `process`, `pressure`, `screen`, `events`, `evidence`, `marks`, `domain/operations`, `v1/obi/status`, `begira mcp` (7 herramientas `readOnlyHint: true`), `shoulder` y `remote query`. Nota: `GET /guide`, `/uat` y `/uat/report` evalúan y pueden avanzar su registro, nunca la PTY. |
+| **CONSULTA** | Observador: `status`, `wait`, `process`, `pressure`, `screen`, `events`, `evidence`, `marks`, `domain/operations`, `v1/obi/status`, `begira mcp` (10 herramientas `readOnlyHint: true`), `shoulder` y `remote query`. Nota: `GET /guide`, `/uat` y `/uat/report` evalúan y pueden avanzar su registro, nunca la PTY. |
 | **CONTROL LOCAL** | Propietario: `mark`, `discard`, `resize`, `guide`, `uat`, `finding`, `pressure`, `domain/*`, `POST /v1/traces`. Cambia el supervisor, nunca teclea en la PTY. |
 | **REVOCACIÓN** | Propietario: `revoke`, `turn revoke`, `remote revoke`. |
 | **ESCRITURA CONSENTIDA** | Solo con `--pty`: tecleo humano local o turno delegado explícito y revocable (`begira turn`). |

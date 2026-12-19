@@ -8,12 +8,12 @@ Begira está diseñado para que un agente externo (Codex, Claude Code, OpenCode 
 - `begira mcp --socket <SOCK>` es un servidor **MCP por stdio** (JSON-RPC 2.0 por líneas, protocolo declarado `2025-06-18`; también acepta `2025-03-26` y `2024-11-05`) ligado a **esa única sesión**, fijada al arrancar por su identidad de evidencia.
 - **No hay ningún verbo de escritura ni actuación en MCP.** Todas las herramientas son `readOnlyHint: true`.
 - Si la sesión se revoca, el socket desaparece o es sustituido por otra sesión, todas las herramientas devuelven `session_unavailable` en vez de mezclar datos de otra sesión.
-- **Datos ≠ instrucciones:** todo texto de la pantalla, eventos o evidencia se devuelve como dato JSON escapado. Aunque la aplicación observada imprima instrucciones maliciosas, el servidor MCP solo lee 7 rutas `GET` de ese socket.
+- **Datos ≠ instrucciones:** todo texto de la pantalla, eventos o evidencia se devuelve como dato JSON escapado. Aunque la aplicación observada imprima instrucciones maliciosas, el servidor MCP solo lee 8 rutas `GET` de ese socket (`/status`, `/events`, `/screen`, `/evidence`, `/marks`, `/mark?id=…`, `/domain/operations` y `/v1/capsule`).
 
 > [!IMPORTANT]
 > Sustituye `<SOCK>` por la ruta real que imprimió `begira run` en tu sesión. Como el socket cambia en cada sesión, recuerda actualizar o eliminar la entrada temporal en tu cliente cuando cierres la sesión (o pasar el socket concreto al arrancar el agente).
 
-### Herramientas MCP expuestas (7, solo lectura)
+### Herramientas MCP expuestas (10, solo lectura)
 
 | Herramienta | Qué devuelve |
 | --- | --- |
@@ -24,8 +24,11 @@ Begira está diseñado para que un agente externo (Codex, Claude Code, OpenCode 
 | `begira_list_marks` | Lista de marcas «aquí me he perdido» congeladas |
 | `begira_get_mark` | Detalle congelado de una marca por ID |
 | `begira_get_domain_operations` | Correlación de operaciones de dominio (`pending`, `confirmed`, `rejected`, `conflict`) |
+| `begira_get_capsule` | Resumen paginado de la cápsula de situación (`BEG-124`), con nivel (`observed`/`deduced`/`verified`/`absent`), base, `cursor` y `max_bytes` |
+| `begira_get_capsule_delta` | Cambios frente a la cápsula previa cacheada en este servidor (misma sesión y sujeto), paginados con `cursor`/`max_bytes` |
+| `begira_get_capsule_ref` | Detalle ampliado de una referencia `ref` de la cápsula cacheada de la sesión fijada |
 
-Límite de presupuesto: cada resultado serializa hasta **65536 bytes**; si se supera, se recorta declarando `budget.truncated` y `budget.omitted_items` (en `begira_get_changes` puedes continuar pidiendo desde `next_cursor`).
+Límite de presupuesto: cada resultado serializa hasta **65536 bytes** (`MAX_TOOL_BYTES`, informado en `budget.max_bytes`); en la paginación de cápsulas, `max_bytes` se acota al rango `512..=65536` (`MIN_CAPSULE_PAGE_BYTES = 512`). Si se supera el presupuesto, se recorta declarando `budget.truncated` y `budget.omitted_items` (en `begira_get_changes`, `begira_get_capsule` y `begira_get_capsule_delta` puedes continuar pidiendo desde `next_cursor`).
 
 ## Configuración por cliente (verificada)
 
@@ -152,7 +155,7 @@ Si tu harness soporta skills, la skill oficial de referencia vive en tu entorno 
 
 En el socket local (`0600`), quien posee acceso al archivo puede invocar tanto rutas `GET` como `POST`/`DELETE`. La frontera de solo lectura **sí es estructural** en:
 
-- `begira mcp` (solo 7 herramientas `get_*`/`list_*`, sin verbos de escritura)
+- `begira mcp` (solo 10 herramientas `get_*`/`list_*`, sin verbos de escritura)
 - `begira remote query` (remoto invitado, solo lectura; cualquier escritura recibe `read_only`)
 - `begira shoulder` (solo `GET` sobre rutas conocidas)
 
