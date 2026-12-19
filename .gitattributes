@@ -1,0 +1,14 @@
+# Exclude internal verification reports, labs, build artifacts, and repo
+# metadata from GitHub automatic source archives (`git archive`).
+# Preserves: src/, extension/, wit/, rules/, docs/, tests/, demo/,
+# Cargo.toml, Cargo.lock, rust-toolchain.toml, LICENSE, README.md.
+
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/BEG-*-VERIFICACION.md export-ignore
+/RETENCIONES.md export-ignore
+/lab/ export-ignore
+/target/ export-ignore
+/target-*/ export-ignore
+/.tmp*/ export-ignore
+/.lab-tools/ export-ignore
