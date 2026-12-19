@@ -277,11 +277,17 @@ fn rejects_invalid_toml_unknown_keys_and_malformed_values() {
         ("schema_version", "99"),
         ("findings_dir", "relative/findings"),
         ("jev.endpoint", "ftp://invalid.example"),
+        ("jev.endpoint", "https://?foo=bar"),
         ("default_profile", "Bad Profile!"),
     ] {
         let out = env.run(&["config", "set", key, val]);
         assert_ne!(out.status.code(), Some(0), "{key}={val} should fail");
     }
+
+    let userinfo = env.run(&["config", "set", "jev.endpoint", "https://user:pass@example.com/"]);
+    assert_ne!(userinfo.status.code(), Some(0), "userinfo URL should fail");
+    assert!(!stdout(&userinfo).contains("pass"));
+    assert!(!stderr(&userinfo).contains("pass"));
 
     fs::create_dir_all(env.config_dir()).unwrap();
     fs::write(env.config_file(), "this is not valid toml\n").unwrap();

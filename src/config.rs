@@ -873,7 +873,7 @@ impl Config {
 
 /// Initialize a new `config.toml` with secure permissions (`0700` dir, `0600` file).
 pub fn init_config_file(path: &Path, force: bool) -> Result<(), ConfigError> {
-    if path.exists() && !force {
+    if fs::symlink_metadata(path).is_ok() && !force {
         return Err(ConfigError::AlreadyExists {
             path: path.to_path_buf(),
         });
@@ -884,9 +884,30 @@ pub fn init_config_file(path: &Path, force: bool) -> Result<(), ConfigError> {
 
 /// Ensure a directory exists with `0700` permissions (explicitly tightening
 /// permissions even if the directory already existed or umask masked creation).
+/// Refuses symlinks so a foreign target is never `chmod`'d.
 pub fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
-    if !dir.exists() {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to use symlink as config directory: {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("config directory path is not a directory: {}", dir.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Err(e) => return Err(e),
     }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
@@ -1063,8 +1084,11 @@ fn is_valid_http_url(s: &str) -> bool {
     let Some(after_scheme) = rest else {
         return false;
     };
-    let host = after_scheme.split('/').next().unwrap_or("");
-    !host.is_empty() && !host.starts_with(':')
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    !authority.is_empty() && !authority.contains('@') && !authority.starts_with(':')
 }
 
 fn is_valid_env_var_name(name: &str) -> bool {
@@ -1351,6 +1375,19 @@ obi_producer = "otel-collector"
             Err(ConfigError::InvalidValue { .. })
         ));
         assert!(matches!(
+            Config::parse_toml("jev.endpoint = \"https://?foo=bar\"\n"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            Config::parse_toml("jev.endpoint = \"https://#frag\"\n"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        let userinfo_err =
+            Config::parse_toml("jev.endpoint = \"https://alice:s3cret-pass@example.com/\"\n")
+                .expect_err("userinfo must be rejected");
+        assert!(matches!(userinfo_err, ConfigError::InvalidValue { .. }));
+        assert!(!userinfo_err.to_string().contains("s3cret-pass"));
+        assert!(matches!(
             Config::parse_toml("not valid toml\n"),
             Err(ConfigError::Syntax { .. })
         ));
@@ -1385,6 +1422,37 @@ obi_producer = "otel-collector"
         let file_mode = fs::metadata(&cfg_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700, "dir mode was {dir_mode:o}");
         assert_eq!(file_mode, 0o600, "file mode was {file_mode:o}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refuses_symlink_config_dir_and_dangling_symlink_init() {
+        let base = std::env::temp_dir().join(format!(
+            "begira-cfg-symlink-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link_dir = base.join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let err = ensure_secure_dir(&link_dir).expect_err("symlink dir must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Foreign target permissions must remain unchanged.
+        assert_eq!(fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777, 0o755);
+
+        let dangling = real_dir.join("dangling-config.toml");
+        std::os::unix::fs::symlink(base.join("missing-target.toml"), &dangling).unwrap();
+        assert!(matches!(
+            init_config_file(&dangling, false),
+            Err(ConfigError::AlreadyExists { .. })
+        ));
 
         let _ = fs::remove_dir_all(&base);
     }
