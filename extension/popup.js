@@ -44,11 +44,14 @@
     if (compat && typeof compat.warning === "string" && compat.warning.length > 0) {
       return compat.warning;
     }
+    if (compat && (compat.status === "unknown" || compat.compatible === true)) {
+      return null;
+    }
     var expected = typeof state.expectedContractVersion === "number"
       ? state.expectedContractVersion : null;
     var actual = state.contractVersion;
     if (expected !== null && actual !== undefined) {
-      if (actual === null) {
+      if (actual === null && state.hostConnected) {
         return "Native host did not report contractVersion (expected v" + expected +
           "). Update the begira binary and re-run extension/install-host.sh.";
       }

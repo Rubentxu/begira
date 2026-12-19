@@ -310,6 +310,7 @@
 
     var grant = null;
     var port = null;
+    var portGeneration = 0;
     var portConnected = false;
     var grantSentOnPort = false;
     var reconnectAttempts = 0;
@@ -467,11 +468,15 @@
         return false;
       }
       port = p;
+      portGeneration += 1;
+      var myPortGen = portGeneration;
       portConnected = true;
       grantSentOnPort = false;
       hostCompatibility = makeUnknownCompatibility(expectedContractVersion);
       if (p.onMessage && typeof p.onMessage.addListener === "function") {
         p.onMessage.addListener(function (msg) {
+          if (myPortGen !== portGeneration) return;
+          if (port !== p && !(port === null && msg && msg.type === "revoked")) return;
           lastHostReply = msg || null;
           // Solo una respuesta del anfitrión prueba que volvió: ahí
           // se reinicia el contador de reconexiones.
@@ -510,9 +515,10 @@
       }
       if (p.onDisconnect && typeof p.onDisconnect.addListener === "function") {
         p.onDisconnect.addListener(function () {
+          if (port !== p) return;
+          port = null;
           portConnected = false;
           grantSentOnPort = false;
-          if (port === p) port = null;
           scheduleReconnect();
         });
       }

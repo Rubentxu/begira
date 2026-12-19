@@ -96,6 +96,8 @@ with open(os.path.join(ext_dir, "manifest.json"), "r", encoding="utf-8") as fh:
 
 if "host_permissions" in manifest:
     raise SystemExit("package-extension: refusing to package manifest with host_permissions")
+if "optional_host_permissions" in manifest:
+    raise SystemExit("package-extension: refusing to package manifest with optional_host_permissions")
 perms = list(manifest.get("permissions", []))
 if "debugger" in perms or "host_permissions" in perms:
     raise SystemExit("package-extension: refusing to package manifest with forbidden permissions")

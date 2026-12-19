@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -162,10 +162,69 @@ test("packaging: background warns on material binary version skew while matching
   assert.equal(state.hostCompatibility.status, "version-mismatch");
   assert.match(state.hostCompatibility.warning, /0\.2\.0.*0\.1\.0/);
   assert.equal(mock.sent.some((m) => m.type === "grant"), true, "matching contract allows grant");
+
+  // Guard: late callbacks from a superseded port must not affect the current port.
+  const ports = [];
+  const raceApi = {
+    runtime: {
+      getManifest: () => ({ manifest_version: 3, version: "0.1.0" }),
+      onMessage: { addListener: () => {} },
+      connectNative: () => {
+        const msgListeners = [];
+        const discListeners = [];
+        const p = {
+          postMessage: () => {},
+          onMessage: { addListener: (fn) => msgListeners.push(fn) },
+          onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+          disconnect: () => {},
+          _emitMessage: (m) => msgListeners.forEach((fn) => fn(m)),
+          _emitDisconnect: () => discListeners.forEach((fn) => fn()),
+        };
+        ports.push(p);
+        return p;
+      },
+    },
+    tabs: {
+      query: async () => [TAB],
+      sendMessage: async (tabId, msg) => (msg.type === "begira-probe" ? PROBE : {}),
+      onUpdated: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
+    },
+    scripting: { executeScript: async () => [{}] },
+  };
+  const bgRace = factory.createBackground(raceApi);
+  bgRace.connectPort();
+  bgRace.connectPort();
+  assert.equal(ports.length, 2);
+  ports[1]._emitMessage({ type: "status", hostVersion: "0.1.0", contractVersion: 1 });
+  assert.equal(bgRace.getState().hostCompatibility.compatible, true);
+  // Stale port fires mismatch message and disconnect: must be ignored.
+  ports[0]._emitMessage({ type: "status", hostVersion: "9.9.9", contractVersion: 99 });
+  ports[0]._emitDisconnect();
+  assert.equal(bgRace.getState().hostConnected, true);
+  assert.equal(bgRace.getState().hostCompatibility.compatible, true);
+  assert.equal(bgRace.getState().hostVersion, "0.1.0");
 });
 
 test("packaging: popup renders version mismatch warning clearly without hiding status", () => {
+  const factory = loadModule(`${EXT}background.js`).__begiraBackgroundFactory;
   const popup = loadModule(`${EXT}popup.js`).__begiraPopup;
+
+  // Initial state before clicking Share (status="unknown") must NOT warn.
+  const initialBg = factory.createBackground(makeMockChrome(null).api);
+  const initialText = popup.renderStateText(initialBg.getState());
+  assert.doesNotMatch(initialText, /Version warning:/);
+
+  // Connected with handshake still pending (status="unknown") must NOT warn.
+  const pendingText = popup.renderStateText({
+    sharing: true, origin: "https://app.example", documentId: "doc-1",
+    pathname: "/work", capabilities: ["route"], subFrameCount: 0,
+    hostConnected: true, expectedContractVersion: 1,
+    hostVersion: null, contractVersion: null,
+    hostCompatibility: { status: "unknown", compatible: null, warning: null },
+  });
+  assert.doesNotMatch(pendingText, /Version warning:/);
+
   const mismatchText = popup.renderStateText({
     sharing: true, origin: "https://app.example", documentId: "doc-1",
     pathname: "/work", capabilities: ["route"], subFrameCount: 0,
@@ -306,4 +365,18 @@ test("packaging: install-host.sh supports multi-browser, --dry-run, and --uninst
   // Unknown browser exits non-zero.
   const bad = spawnSync("bash", [script, "--browser", "safari"], { env, encoding: "utf8" });
   assert.equal(bad.status, 2);
+
+  // Explicit nonexistent --bin must fail instead of falling back.
+  const badBin = spawnSync(
+    "bash", [script, "--bin", join(tmp, "does-not-exist"), "--browser", "chrome"],
+    { env, encoding: "utf8" },
+  );
+  assert.equal(badBin.status, 1);
+  assert.match(badBin.stderr, /not executable/);
+
+  // --uninstall removes dangling symlinks too.
+  symlinkSync(join(tmp, "missing-target.json"), paths.brave);
+  assert.equal(lstatSync(paths.brave).isSymbolicLink(), true);
+  execFileSync("bash", [script, "--uninstall", "--browser", "brave"], { env, encoding: "utf8" });
+  assert.throws(() => lstatSync(paths.brave));
 });

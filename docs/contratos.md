@@ -134,12 +134,12 @@ Fuente: literales `type: "begira-…"` y comparaciones `msg.type ===/!== "begira
 
 | `type` | Apariciones (fichero:línea) |
 |---|
-| `begira-change` | `extension/background.js:627`, `extension/content.js:353` |
-| `begira-get-state` | `extension/background.js:693`, `extension/background.js:715`, `extension/popup.js:169` |
-| `begira-probe` | `extension/background.js:588`, `extension/content.js:575` |
-| `begira-refresh-webmcp` | `extension/background.js:449`, `extension/content.js:579` |
-| `begira-share` | `extension/background.js:697`, `extension/background.js:714`, `extension/popup.js:176` |
-| `begira-stop` | `extension/background.js:543`, `extension/background.js:703`, `extension/background.js:714`, `extension/content.js:577`, `extension/popup.js:184` |
+| `begira-change` | `extension/background.js:633`, `extension/content.js:353` |
+| `begira-get-state` | `extension/background.js:699`, `extension/background.js:721`, `extension/popup.js:172` |
+| `begira-probe` | `extension/background.js:594`, `extension/content.js:575` |
+| `begira-refresh-webmcp` | `extension/background.js:450`, `extension/content.js:579` |
+| `begira-share` | `extension/background.js:703`, `extension/background.js:720`, `extension/popup.js:179` |
+| `begira-stop` | `extension/background.js:549`, `extension/background.js:709`, `extension/background.js:720`, `extension/content.js:577`, `extension/popup.js:187` |
 
 ## 3. JSON wire (`src/jsonwire.rs`)
 

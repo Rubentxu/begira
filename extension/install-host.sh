@@ -21,6 +21,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST_MANIFEST_NAME="com.begira.tab.json"
 BIN=""
+BIN_EXPLICIT=0
 EXT_ID="${BEGIRA_EXTENSION_ID:-}"
 BROWSER=""
 DRY_RUN=0
@@ -31,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --bin)
       [[ $# -ge 2 ]] || { echo "install-host: --bin requires a path" >&2; exit 2; }
       BIN="$2"
+      BIN_EXPLICIT=1
       shift 2
       ;;
     --extension-id)
@@ -101,12 +103,12 @@ if (( UNINSTALL == 1 )); then
     cfg="$(browser_config_dir "$b")"
     out="$cfg/NativeMessagingHosts/$HOST_MANIFEST_NAME"
     if (( DRY_RUN == 1 )); then
-      if [[ -e "$out" ]]; then
+      if [[ -e "$out" || -L "$out" ]]; then
         echo "dry-run uninstall ($b): would remove $out"
       else
         echo "dry-run uninstall ($b): not installed ($out)"
       fi
-    elif [[ -e "$out" ]]; then
+    elif [[ -e "$out" || -L "$out" ]]; then
       rm -f "$out"
       echo "removed ($b): $out"
     else
@@ -116,21 +118,28 @@ if (( UNINSTALL == 1 )); then
   exit 0
 fi
 
-if [[ -z "$BIN" ]]; then
-  BIN="$(command -v begira || true)"
-fi
-if [[ -z "$BIN" || ! -x "$BIN" ]]; then
-  for candidate in "$SCRIPT_DIR/../target/release/begira" "$SCRIPT_DIR/../target/debug/begira"; do
-    if [[ -x "$candidate" ]]; then
-      BIN="$candidate"
-      break
-    fi
-  done
-fi
-if [[ -z "$BIN" || ! -x "$BIN" ]]; then
-  echo "install-host: could not find an executable begira binary." >&2
-  echo "  Build one: cargo build --release   (or pass --bin PATH)" >&2
-  exit 1
+if (( BIN_EXPLICIT == 1 )); then
+  if [[ ! -x "$BIN" ]]; then
+    echo "install-host: explicit --bin path is not executable: $BIN" >&2
+    exit 1
+  fi
+else
+  if [[ -z "$BIN" ]]; then
+    BIN="$(command -v begira || true)"
+  fi
+  if [[ -z "$BIN" || ! -x "$BIN" ]]; then
+    for candidate in "$SCRIPT_DIR/../target/release/begira" "$SCRIPT_DIR/../target/debug/begira"; do
+      if [[ -x "$candidate" ]]; then
+        BIN="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$BIN" || ! -x "$BIN" ]]; then
+    echo "install-host: could not find an executable begira binary." >&2
+    echo "  Build one: cargo build --release   (or pass --bin PATH)" >&2
+    exit 1
+  fi
 fi
 # Chromium requires an absolute path in the native host manifest.
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
