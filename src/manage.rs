@@ -139,7 +139,11 @@ impl InstallSource {
 /// Classify a binary path into a heuristic install source.
 pub fn detect_install_source(path: &Path, home: Option<&Path>) -> InstallSource {
     let s = path.to_string_lossy();
-    if s.contains("/linuxbrew/") || s.contains("/opt/homebrew/") || s.contains("/Cellar/begira/") {
+    if s.contains("/linuxbrew/")
+        || s.contains("/.linuxbrew/")
+        || s.contains("/opt/homebrew/")
+        || s.contains("/Cellar/begira/")
+    {
         return InstallSource::Homebrew;
     }
     if s.contains("/target/debug/")
@@ -1219,6 +1223,45 @@ pub fn cmd_update(args: &[String]) -> i32 {
             return 1;
         }
     };
+
+    // Inspect target with symlink_metadata before install-source detection, backup, or replace.
+    let (target_exists, target_mode) = match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return emit_update_error(
+                    json,
+                    "invalid_target",
+                    "refusing to replace symlink target binary",
+                    &target,
+                    false,
+                    None,
+                );
+            }
+            if !meta.file_type().is_file() {
+                return emit_update_error(
+                    json,
+                    "invalid_target",
+                    "refusing to replace non-regular target path",
+                    &target,
+                    false,
+                    None,
+                );
+            }
+            (true, meta.permissions().mode() & 0o777)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (false, 0o755),
+        Err(err) => {
+            return emit_update_error(
+                json,
+                "invalid_target",
+                &format!("cannot inspect target binary {}: {err}", target.display()),
+                &target,
+                false,
+                None,
+            );
+        }
+    };
+
     let source = detect_install_source(&target, home.as_deref());
 
     // Refuse overwriting managed package installs (Homebrew, system package manager).
@@ -1271,14 +1314,47 @@ pub fn cmd_update(args: &[String]) -> i32 {
         return 2;
     }
 
-    // 1. Verify archive SHA-256 before extraction.
-    let actual_sha = match sha256_file(&archive) {
+    // 1. Copy archive into a private staging dir first, then verify SHA-256 on the
+    // private copy (eliminates hash-then-extract TOCTOU).
+    let stamp = unique_stamp();
+    let stage_root = xdg
+        .cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join(config::APP_DIR_NAME))
+        .join("updates")
+        .join(format!("stage-{stamp}"));
+    let extract_dir = stage_root.join("extracted");
+    if let Err(err) = fs::create_dir_all(&extract_dir) {
+        return emit_update_error(
+            json,
+            "staging_failed",
+            &format!("failed to create staging dir {}: {err}", stage_root.display()),
+            &target,
+            false,
+            None,
+        );
+    }
+    let _ = fs::set_permissions(&stage_root, fs::Permissions::from_mode(0o700));
+    let staged_archive = stage_root.join("archive.tar");
+    if let Err(err) = copy_and_sync(&archive, &staged_archive, 0o600) {
+        let _ = fs::remove_dir_all(&stage_root);
+        return emit_update_error(
+            json,
+            "archive_read_failed",
+            &format!("failed to stage archive {}: {err}", archive.display()),
+            &target,
+            false,
+            None,
+        );
+    }
+
+    let actual_sha = match sha256_file(&staged_archive) {
         Ok(d) => d,
         Err(err) => {
+            let _ = fs::remove_dir_all(&stage_root);
             return emit_update_error(
                 json,
                 "archive_read_failed",
-                &format!("failed to read archive {}: {err}", archive.display()),
+                &format!("failed to hash staged archive: {err}"),
                 &target,
                 false,
                 None,
@@ -1286,6 +1362,7 @@ pub fn cmd_update(args: &[String]) -> i32 {
         }
     };
     if actual_sha != expected_sha {
+        let _ = fs::remove_dir_all(&stage_root);
         return emit_update_error(
             json,
             "checksum_mismatch",
@@ -1296,31 +1373,15 @@ pub fn cmd_update(args: &[String]) -> i32 {
         );
     }
 
-    // 2. Stage archive extraction under XDG_CACHE_HOME/begira/updates/.
-    let stamp = unique_stamp();
-    let stage_root = xdg
-        .cache_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join(config::APP_DIR_NAME))
-        .join("updates")
-        .join(format!("stage-{stamp}"));
-    if let Err(err) = fs::create_dir_all(&stage_root) {
-        return emit_update_error(
-            json,
-            "staging_failed",
-            &format!("failed to create staging dir {}: {err}", stage_root.display()),
-            &target,
-            false,
-            None,
-        );
-    }
-
-    let extract_res = extract_archive(&archive, &stage_root);
+    // 2. Validate archive entries (reject absolute, '..', symlinks, hardlinks, devices)
+    // and extract with --no-same-owner --no-same-permissions.
+    let extract_res = extract_archive(&staged_archive, &extract_dir);
     if let Err(msg) = extract_res {
         let _ = fs::remove_dir_all(&stage_root);
         return emit_update_error(json, "extract_failed", &msg, &target, false, None);
     }
 
-    let Some(staged_bin) = find_staged_binary(&stage_root) else {
+    let Some(staged_bin) = find_staged_binary(&extract_dir) else {
         let _ = fs::remove_dir_all(&stage_root);
         return emit_update_error(
             json,
@@ -1373,8 +1434,7 @@ pub fn cmd_update(args: &[String]) -> i32 {
     }
 
     // 3. Back up existing target binary and write rollback metadata.
-    let prev_version = target
-        .exists()
+    let prev_version = target_exists
         .then(|| {
             run_probe_cmd(&target.to_string_lossy(), &["version"], PROBE_TIMEOUT_MS)
                 .map(|s| s.trim().to_string())
@@ -1385,7 +1445,7 @@ pub fn cmd_update(args: &[String]) -> i32 {
         .join("update-backup")
         .join(format!("backup-{stamp}"));
     let mut backup_path: Option<PathBuf> = None;
-    if target.exists() {
+    if target_exists {
         if let Err(err) = fs::create_dir_all(&backup_dir) {
             let _ = fs::remove_dir_all(&stage_root);
             return emit_update_error(
@@ -1398,7 +1458,7 @@ pub fn cmd_update(args: &[String]) -> i32 {
             );
         }
         let bak = backup_dir.join("begira.bak");
-        if let Err(err) = fs::copy(&target, &bak) {
+        if let Err(err) = copy_and_sync(&target, &bak, target_mode) {
             let _ = fs::remove_dir_all(&stage_root);
             return emit_update_error(
                 json,
@@ -1422,21 +1482,22 @@ pub fn cmd_update(args: &[String]) -> i32 {
         backup_path = Some(bak);
     }
 
-    // 4. Atomic sibling copy + fsync + rename replacement with automatic rollback.
+    // 4. Atomic sibling copy + fsync + rename replacement (preserving target mode)
+    // with automatic rollback on failure.
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     let tmp_dest = parent.join(format!(".begira.update.tmp.{stamp}"));
     let replace_res = (|| -> io::Result<()> {
-        copy_and_sync(&staged_bin, &tmp_dest, 0o755)?;
+        copy_and_sync(&staged_bin, &tmp_dest, target_mode)?;
         fs::rename(&tmp_dest, &target)?;
         Ok(())
     })();
 
     if let Err(err) = replace_res {
         let _ = fs::remove_file(&tmp_dest);
-        let rolled_back = rollback_from_backup(backup_path.as_deref(), &target);
+        let rolled_back = rollback_from_backup(backup_path.as_deref(), &target, target_mode);
         let _ = fs::remove_dir_all(&stage_root);
         return emit_update_error(
             json,
@@ -1455,7 +1516,7 @@ pub fn cmd_update(args: &[String]) -> i32 {
     let _ = fs::remove_dir_all(&stage_root);
 
     if verified_after.is_none() {
-        let rolled_back = rollback_from_backup(backup_path.as_deref(), &target);
+        let rolled_back = rollback_from_backup(backup_path.as_deref(), &target, target_mode);
         return emit_update_error(
             json,
             "post_verify_failed",
@@ -1605,52 +1666,32 @@ pub fn cmd_uninstall(args: &[String]) -> i32 {
         }
     }
 
-    // 4. Cache dir removed only with --purge-cache.
+    // 4. Cache dir removed only with --purge-cache (refuse symlinks).
     if let Some(cache_dir) = xdg.cache_dir() {
-        if cache_dir.exists() {
-            if purge_cache {
-                if dry_run {
-                    removed.push(format!("would_remove cache_dir: {}", cache_dir.display()));
-                } else {
-                    match fs::remove_dir_all(&cache_dir) {
-                        Ok(()) => removed.push(format!("cache_dir: {}", cache_dir.display())),
-                        Err(err) => {
-                            warnings.push(format!(
-                                "failed to remove cache_dir {}: {err}",
-                                cache_dir.display()
-                            ));
-                            exit_code = 1;
-                        }
-                    }
-                }
-            } else {
-                preserved.push(format!("cache_dir: {}", cache_dir.display()));
-            }
-        }
+        remove_dir_if_real(
+            "cache_dir",
+            &cache_dir,
+            purge_cache,
+            dry_run,
+            &mut removed,
+            &mut preserved,
+            &mut warnings,
+            &mut exit_code,
+        );
     }
 
-    // 5. Data dir (findings, models) removed only with --purge-data --yes.
+    // 5. Data dir (findings, models) removed only with --purge-data --yes (refuse symlinks).
     if let Some(data_dir) = xdg.data_dir() {
-        if data_dir.exists() {
-            if purge_data && yes {
-                if dry_run {
-                    removed.push(format!("would_remove data_dir: {}", data_dir.display()));
-                } else {
-                    match fs::remove_dir_all(&data_dir) {
-                        Ok(()) => removed.push(format!("data_dir: {}", data_dir.display())),
-                        Err(err) => {
-                            warnings.push(format!(
-                                "failed to remove data_dir {}: {err}",
-                                data_dir.display()
-                            ));
-                            exit_code = 1;
-                        }
-                    }
-                }
-            } else {
-                preserved.push(format!("data_dir: {}", data_dir.display()));
-            }
-        }
+        remove_dir_if_real(
+            "data_dir",
+            &data_dir,
+            purge_data && yes,
+            dry_run,
+            &mut removed,
+            &mut preserved,
+            &mut warnings,
+            &mut exit_code,
+        );
     }
 
     if json {
@@ -2366,10 +2407,16 @@ fn install_browser_manifests(
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
             }
-            fs::write(&t.manifest_path, manifest_json.as_bytes())
+            if let Ok(meta) = fs::symlink_metadata(&t.manifest_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to overwrite symlink manifest: {}",
+                        t.manifest_path.display()
+                    ));
+                }
+            }
+            write_atomic_file(&t.manifest_path, manifest_json.as_bytes(), 0o644)
                 .map_err(|e| format!("failed to write {}: {e}", t.manifest_path.display()))?;
-            fs::set_permissions(&t.manifest_path, fs::Permissions::from_mode(0o644))
-                .map_err(|e| format!("failed to chmod {}: {e}", t.manifest_path.display()))?;
         }
     }
     Ok((planned_paths, false))
@@ -2431,8 +2478,152 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn remove_dir_if_real(
+    label: &str,
+    dir: &Path,
+    should_remove: bool,
+    dry_run: bool,
+    removed: &mut Vec<String>,
+    preserved: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    exit_code: &mut i32,
+) {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if !should_remove {
+        preserved.push(format!("{label}: {}", dir.display()));
+        return;
+    }
+    if meta.file_type().is_symlink() {
+        warnings.push(format!(
+            "refusing to purge symlink {label}: {}",
+            dir.display()
+        ));
+        preserved.push(format!("{label} (symlink): {}", dir.display()));
+        *exit_code = 1;
+        return;
+    }
+    if !meta.is_dir() {
+        warnings.push(format!(
+            "refusing to purge non-directory {label}: {}",
+            dir.display()
+        ));
+        preserved.push(format!("{label}: {}", dir.display()));
+        *exit_code = 1;
+        return;
+    }
+    if dry_run {
+        removed.push(format!("would_remove {label}: {}", dir.display()));
+    } else {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => removed.push(format!("{label}: {}", dir.display())),
+            Err(err) => {
+                warnings.push(format!(
+                    "failed to remove {label} {}: {err}",
+                    dir.display()
+                ));
+                *exit_code = 1;
+            }
+        }
+    }
+}
+
+fn write_atomic_file(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".tmp.{}.{}", NATIVE_HOST_NAME, unique_stamp()));
+    let res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn validate_tar_listing(listing: &str) -> Result<(), String> {
+    let mut saw_entry = false;
+    for raw_line in listing.lines() {
+        let line = raw_line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        saw_entry = true;
+        let entry_type = line.as_bytes()[0];
+        if !matches!(entry_type, b'-' | b'd') {
+            return Err(format!(
+                "archive contains disallowed entry type '{}': {line}",
+                entry_type as char
+            ));
+        }
+        let path = extract_tar_verbose_path(line)
+            .ok_or_else(|| format!("could not parse archive entry line: {line}"))?;
+        if path.is_empty() || path.starts_with('/') || path.contains('\0') {
+            return Err(format!("archive contains unsafe path: {path}"));
+        }
+        if path.contains(" -> ") {
+            return Err(format!("archive contains link entry: {path}"));
+        }
+        for comp in Path::new(path).components() {
+            if matches!(
+                comp,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            ) {
+                return Err(format!("archive contains traversal path: {path}"));
+            }
+        }
+    }
+    if !saw_entry {
+        return Err("archive is empty".to_string());
+    }
+    Ok(())
+}
+
+fn extract_tar_verbose_path(line: &str) -> Option<&str> {
+    // Standard `tar -tvf` columns: perms owner/group size date time path
+    let mut in_ws = false;
+    let mut col = 0usize;
+    for (idx, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            in_ws = true;
+        } else if in_ws || idx == 0 {
+            if col == 5 {
+                return Some(&line[idx..]);
+            }
+            col += 1;
+            in_ws = false;
+        }
+    }
+    None
+}
+
 fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
+    let list_out = Command::new("tar")
+        .env("LC_ALL", "C")
+        .arg("-tvf")
+        .arg(archive)
+        .output()
+        .map_err(|e| format!("failed to list archive with tar: {e}"))?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr);
+        return Err(format!("tar listing failed: {}", stderr.trim()));
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    validate_tar_listing(&listing)?;
+
     let out = Command::new("tar")
+        .arg("--no-same-owner")
+        .arg("--no-same-permissions")
         .arg("-xf")
         .arg(archive)
         .arg("-C")
@@ -2492,7 +2683,7 @@ fn copy_and_sync(src: &Path, dst: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn rollback_from_backup(backup: Option<&Path>, target: &Path) -> bool {
+fn rollback_from_backup(backup: Option<&Path>, target: &Path, mode: u32) -> bool {
     let Some(bak) = backup else {
         return false;
     };
@@ -2501,7 +2692,7 @@ fn rollback_from_backup(backup: Option<&Path>, target: &Path) -> bool {
     }
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".begira.rollback.tmp.{}", unique_stamp()));
-    if copy_and_sync(bak, &tmp, 0o755).is_err() {
+    if copy_and_sync(bak, &tmp, mode).is_err() {
         let _ = fs::remove_file(&tmp);
         return false;
     }
@@ -2820,6 +3011,10 @@ mod tests {
             InstallSource::Homebrew
         );
         assert_eq!(
+            detect_install_source(Path::new("/home/alice/.linuxbrew/bin/begira"), Some(home)),
+            InstallSource::Homebrew
+        );
+        assert_eq!(
             detect_install_source(Path::new("/opt/homebrew/bin/begira"), Some(home)),
             InstallSource::Homebrew
         );
@@ -2919,5 +3114,39 @@ mod tests {
         let (opencode, oc_cmd) = mcp_client_instructions("opencode", "/usr/local/bin/begira");
         assert!(opencode.contains("--socket"));
         assert!(oc_cmd.is_none());
+    }
+
+    #[test]
+    fn tar_listing_validation_rejects_traversal_absolute_and_links() {
+        assert!(validate_tar_listing(
+            "-rwxr-xr-x root/root 123 2026-12-19 20:30 begira\n"
+        )
+        .is_ok());
+        assert!(validate_tar_listing(
+            "drwxr-xr-x root/root 0 2026-12-19 20:30 pkg/\n\
+             -rwxr-xr-x root/root 123 2026-12-19 20:30 pkg/begira\n"
+        )
+        .is_ok());
+        assert!(validate_tar_listing(
+            "-rwxr-xr-x root/root 123 2026-12-19 20:30 ../escape/begira\n"
+        )
+        .is_err());
+        assert!(validate_tar_listing(
+            "-rwxr-xr-x root/root 123 2026-12-19 20:30 /etc/passwd\n"
+        )
+        .is_err());
+        assert!(validate_tar_listing(
+            "lrwxrwxrwx root/root 0 2026-12-19 20:30 begira -> /bin/sh\n"
+        )
+        .is_err());
+        assert!(validate_tar_listing(
+            "hrwxr-xr-x root/root 0 2026-12-19 20:30 begira link to other\n"
+        )
+        .is_err());
+        assert!(validate_tar_listing(
+            "crw-r--r-- root/root 1,3 2026-12-19 20:30 null\n"
+        )
+        .is_err());
+        assert!(validate_tar_listing("").is_err());
     }
 }

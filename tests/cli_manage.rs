@@ -492,3 +492,163 @@ fn uninstall_preserves_config_and_data_by_default_and_gates_purge_data() {
     assert!(!env.data_dir().exists());
     assert!(env.config_file().exists());
 }
+
+#[test]
+fn update_rejects_malicious_tarball_entries_even_with_matching_checksum() {
+    let env = TempEnv::new("update-malicious-tar");
+    let install_dir = env.root.join("install");
+    fs::create_dir_all(&install_dir).unwrap();
+    let target_bin = install_dir.join("begira");
+    fs::write(&target_bin, "#!/bin/sh\necho 'begira 0.0.1-safe'\n").unwrap();
+    fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // (a) Tarball containing a symlink entry.
+    let sym_pkg = env.root.join("sym-pkg");
+    fs::create_dir_all(&sym_pkg).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", sym_pkg.join("begira")).unwrap();
+    let sym_archive = env.root.join("sym.tar.gz");
+    assert!(Command::new("tar")
+        .args([
+            "-czf",
+            sym_archive.to_str().unwrap(),
+            "-C",
+            sym_pkg.to_str().unwrap(),
+            "begira",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let sym_sha = sha256_via_tool(&sym_archive);
+
+    let sym_out = env.run(&[
+        "update",
+        "--from-archive",
+        sym_archive.to_str().unwrap(),
+        "--checksum",
+        &sym_sha,
+        "--target-bin",
+        target_bin.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(sym_out.status.code(), Some(1), "{}", stdout(&sym_out));
+    assert!(stdout(&sym_out).contains("extract_failed"), "{}", stdout(&sym_out));
+    assert!(fs::read_to_string(&target_bin).unwrap().contains("0.0.1-safe"));
+
+    // (b) Tarball genuinely containing a `..` traversal path entry (-P prevents tar -c from stripping it).
+    let trav_pkg = env.root.join("trav-pkg/sub");
+    fs::create_dir_all(&trav_pkg).unwrap();
+    fs::write(trav_pkg.join("evil"), "boom").unwrap();
+    let trav_archive = env.root.join("trav.tar.gz");
+    assert!(Command::new("tar")
+        .args([
+            "-cPzf",
+            trav_archive.to_str().unwrap(),
+            "-C",
+            trav_pkg.to_str().unwrap(),
+            "../sub/evil",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let trav_sha = sha256_via_tool(&trav_archive);
+
+    let trav_out = env.run(&[
+        "update",
+        "--from-archive",
+        trav_archive.to_str().unwrap(),
+        "--checksum",
+        &trav_sha,
+        "--target-bin",
+        target_bin.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(trav_out.status.code(), Some(1), "{}", stdout(&trav_out));
+    assert!(stdout(&trav_out).contains("extract_failed"), "{}", stdout(&trav_out));
+    assert!(fs::read_to_string(&target_bin).unwrap().contains("0.0.1-safe"));
+}
+
+#[test]
+fn update_refuses_symlink_target_bin_and_preserves_target_mode() {
+    let env = TempEnv::new("update-symlink-target");
+    let real_bin = env.root.join("real-begira");
+    fs::write(&real_bin, "#!/bin/sh\necho 'begira 0.0.1-real'\n").unwrap();
+    fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let link_bin = env.root.join("link-begira");
+    std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+
+    let out = env.run(&[
+        "update",
+        "--target-bin",
+        link_bin.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stdout(&out).contains("invalid_target"), "{}", stdout(&out));
+    assert!(fs::symlink_metadata(&link_bin)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(fs::read_to_string(&real_bin).unwrap().contains("0.0.1-real"));
+
+    // Regular target with custom mode 0750 preserves mode after update.
+    let target_bin = env.root.join("begira-0750");
+    fs::write(&target_bin, "#!/bin/sh\necho 'begira 0.0.1-old'\n").unwrap();
+    fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o750)).unwrap();
+
+    let pkg_dir = env.root.join("pkg-mode");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let new_bin = pkg_dir.join("begira");
+    fs::write(&new_bin, "#!/bin/sh\necho 'begira 0.1.0-new'\n").unwrap();
+    fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let archive = env.root.join("mode.tar.gz");
+    assert!(Command::new("tar")
+        .args(["-czf", archive.to_str().unwrap(), "-C", pkg_dir.to_str().unwrap(), "begira"])
+        .status()
+        .unwrap()
+        .success());
+    let sha = sha256_via_tool(&archive);
+
+    let upd = env.run(&[
+        "update",
+        "--from-archive",
+        archive.to_str().unwrap(),
+        "--checksum",
+        &sha,
+        "--target-bin",
+        target_bin.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(upd.status.code(), Some(0), "{}\n{}", stdout(&upd), stderr(&upd));
+    assert_eq!(mode(&target_bin), 0o750);
+    assert!(fs::read_to_string(&target_bin).unwrap().contains("0.1.0-new"));
+}
+
+#[test]
+fn uninstall_refuses_symlink_data_dir_on_purge() {
+    let env = TempEnv::new("uninstall-symlink-data");
+    let foreign_dir = env.root.join("foreign-data");
+    fs::create_dir_all(&foreign_dir).unwrap();
+    fs::write(foreign_dir.join("keep.txt"), "precious").unwrap();
+
+    fs::create_dir_all(&env.xdg_data).unwrap();
+    std::os::unix::fs::symlink(&foreign_dir, env.data_dir()).unwrap();
+
+    let out = env.run(&["uninstall", "--purge-data", "--yes", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("refusing to purge symlink data_dir"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(fs::symlink_metadata(env.data_dir())
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(foreign_dir.join("keep.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(foreign_dir.join("keep.txt")).unwrap(),
+        "precious"
+    );
+}
