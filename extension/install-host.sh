@@ -1,97 +1,206 @@
 #!/usr/bin/env bash
-# BEG-007 — Registra el anfitrión Native Messaging de Begira para
-# Chromium en Linux (solo nivel de usuario, sin sudo):
-#   ~/.config/google-chrome/NativeMessagingHosts/com.begira.tab.json
-#   ~/.config/chromium/NativeMessagingHosts/com.begira.tab.json (si existe el perfil)
+# BEG-007 / BEG-158 — Register or remove the Begira Native Messaging host
+# manifest at user level (no sudo) on Linux:
+#   chrome:   ~/.config/google-chrome/NativeMessagingHosts/com.begira.tab.json
+#   chromium: ~/.config/chromium/NativeMessagingHosts/com.begira.tab.json
+#   brave:    ~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/com.begira.tab.json
+#   edge:     ~/.config/microsoft-edge/NativeMessagingHosts/com.begira.tab.json
 #
-# Uso:
+# Usage:
 #   cargo build --release
-#   extension/install-host.sh [--bin RUTA_BEGIRA] [--extension-id ID]
+#   extension/install-host.sh [--bin PATH] [--extension-id ID]
+#                             [--browser chrome|chromium|brave|edge|all]
+#                             [--dry-run] [--uninstall]
 #
-# Sin --extension-id se escribe un marcador visible que Chromium
-# rechazará hasta sustituirlo por el ID real (chrome://extensions,
-# modo desarrollador, «Cargar extensión descomprimida» sobre esta
-# carpeta extension/). El script imprime el paso exacto.
+# By default (no --browser), install writes to Chrome and any other
+# supported browser whose config directory already exists.
+# Without --extension-id, a visible placeholder is written that Chromium
+# rejects until replaced with the real extension ID.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOST_MANIFEST_NAME="com.begira.tab.json"
 BIN=""
+BIN_EXPLICIT=0
 EXT_ID="${BEGIRA_EXTENSION_ID:-}"
+BROWSER=""
+DRY_RUN=0
+UNINSTALL=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --bin) BIN="${2:?--bin necesita una ruta}"; shift 2 ;;
-    --extension-id) EXT_ID="${2:?--extension-id necesita un ID}"; shift 2 ;;
-    -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "install-host: argumento no reconocido: $1 (usa --help)" >&2; exit 2 ;;
+    --bin)
+      [[ $# -ge 2 ]] || { echo "install-host: --bin requires a path" >&2; exit 2; }
+      BIN="$2"
+      BIN_EXPLICIT=1
+      shift 2
+      ;;
+    --extension-id)
+      [[ $# -ge 2 ]] || { echo "install-host: --extension-id requires an ID" >&2; exit 2; }
+      EXT_ID="$2"
+      shift 2
+      ;;
+    --browser)
+      [[ $# -ge 2 ]] || { echo "install-host: --browser requires chrome|chromium|brave|edge|all" >&2; exit 2; }
+      BROWSER="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "install-host: unknown argument: $1 (use --help)" >&2
+      exit 2
+      ;;
   esac
 done
 
-if [[ -z "$BIN" ]]; then
-  BIN="$(command -v begira || true)"
-fi
-if [[ -z "$BIN" || ! -x "$BIN" ]]; then
-  for candidate in "$SCRIPT_DIR/../target/release/begira" "$SCRIPT_DIR/../target/debug/begira"; do
-    if [[ -x "$candidate" ]]; then BIN="$candidate"; break; fi
+browser_config_dir() {
+  case "$1" in
+    chrome)   printf '%s\n' "$HOME/.config/google-chrome" ;;
+    chromium) printf '%s\n' "$HOME/.config/chromium" ;;
+    brave)    printf '%s\n' "$HOME/.config/BraveSoftware/Brave-Browser" ;;
+    edge)     printf '%s\n' "$HOME/.config/microsoft-edge" ;;
+    *)        return 1 ;;
+  esac
+}
+
+TARGET_BROWSERS=()
+if [[ -n "$BROWSER" ]]; then
+  case "$BROWSER" in
+    chrome|chromium|brave|edge)
+      TARGET_BROWSERS=("$BROWSER")
+      ;;
+    all)
+      TARGET_BROWSERS=(chrome chromium brave edge)
+      ;;
+    *)
+      echo "install-host: unknown browser: $BROWSER (expected chrome|chromium|brave|edge|all)" >&2
+      exit 2
+      ;;
+  esac
+else
+  TARGET_BROWSERS=(chrome)
+  for b in chromium brave edge; do
+    cfg="$(browser_config_dir "$b")"
+    if [[ -d "$cfg" ]]; then
+      TARGET_BROWSERS+=("$b")
+    fi
   done
 fi
-if [[ -z "$BIN" || ! -x "$BIN" ]]; then
-  echo "install-host: no encuentro un binario begira ejecutable." >&2
-  echo "  Igualo uno: cargo build --release   (o pasa --bin RUTA)" >&2
-  exit 1
+
+if (( UNINSTALL == 1 )); then
+  for b in "${TARGET_BROWSERS[@]}"; do
+    cfg="$(browser_config_dir "$b")"
+    out="$cfg/NativeMessagingHosts/$HOST_MANIFEST_NAME"
+    if (( DRY_RUN == 1 )); then
+      if [[ -e "$out" || -L "$out" ]]; then
+        echo "dry-run uninstall ($b): would remove $out"
+      else
+        echo "dry-run uninstall ($b): not installed ($out)"
+      fi
+    elif [[ -e "$out" || -L "$out" ]]; then
+      rm -f "$out"
+      echo "removed ($b): $out"
+    else
+      echo "not installed ($b): $out"
+    fi
+  done
+  exit 0
 fi
-# Chromium exige ruta absoluta en el manifiesto del anfitrión.
+
+if (( BIN_EXPLICIT == 1 )); then
+  if [[ ! -x "$BIN" ]]; then
+    echo "install-host: explicit --bin path is not executable: $BIN" >&2
+    exit 1
+  fi
+else
+  if [[ -z "$BIN" ]]; then
+    BIN="$(command -v begira || true)"
+  fi
+  if [[ -z "$BIN" || ! -x "$BIN" ]]; then
+    for candidate in "$SCRIPT_DIR/../target/release/begira" "$SCRIPT_DIR/../target/debug/begira"; do
+      if [[ -x "$candidate" ]]; then
+        BIN="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$BIN" || ! -x "$BIN" ]]; then
+    echo "install-host: could not find an executable begira binary." >&2
+    echo "  Build one: cargo build --release   (or pass --bin PATH)" >&2
+    exit 1
+  fi
+fi
+# Chromium requires an absolute path in the native host manifest.
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 
 if [[ -n "$EXT_ID" ]]; then
   ALLOWED_ORIGIN="chrome-extension://$EXT_ID/"
 else
   ALLOWED_ORIGIN="chrome-extension://REPLACE-WITH-EXTENSION-ID/"
-  echo "install-host: SIN --extension-id: quedará un marcador que debes sustituir." >&2
+  echo "install-host: NO --extension-id provided; a placeholder will be written until replaced." >&2
 fi
 
-write_manifest() {
-  local dir="$1"
-  mkdir -p "$dir"
-  local out="$dir/com.begira.tab.json"
+render_manifest() {
   if command -v python3 >/dev/null 2>&1; then
-    BEGIRA_BIN="$BIN" ALLOWED_ORIGIN="$ALLOWED_ORIGIN" python3 - "$out" <<'PY'
-import json, os, sys
+    BEGIRA_BIN="$BIN" ALLOWED_ORIGIN="$ALLOWED_ORIGIN" python3 - <<'PY'
+import json, os
 manifest = {
     "name": "com.begira.tab",
-    "description": "Begira: compartir en lectura solo la pestaña elegida (Native Messaging).",
+    "description": "Begira: read-only sharing for the chosen tab (Native Messaging).",
     "path": os.environ["BEGIRA_BIN"],
     "type": "stdio",
     "allowed_origins": [os.environ["ALLOWED_ORIGIN"]],
 }
-with open(sys.argv[1], "w", encoding="utf-8") as fh:
-    json.dump(manifest, fh, indent=2)
-    fh.write("\n")
+print(json.dumps(manifest, indent=2))
 PY
   else
-    # Sin python3: escape mínimo de comillas y barras invertidas.
+    # Fallback without python3: minimal escaping for quotes and backslashes.
     local esc_bin="${BIN//\\/\\\\}"; esc_bin="${esc_bin//\"/\\\"}"
     local esc_origin="${ALLOWED_ORIGIN//\\/\\\\}"; esc_origin="${esc_origin//\"/\\\"}"
-    printf '{\n  "name": "com.begira.tab",\n  "description": "Begira: compartir en lectura solo la pestaña elegida (Native Messaging).",\n  "path": "%s",\n  "type": "stdio",\n  "allowed_origins": ["%s"]\n}\n' \
-      "$esc_bin" "$esc_origin" > "$out"
+    printf '{\n  "name": "com.begira.tab",\n  "description": "Begira: read-only sharing for the chosen tab (Native Messaging).",\n  "path": "%s",\n  "type": "stdio",\n  "allowed_origins": ["%s"]\n}\n' \
+      "$esc_bin" "$esc_origin"
   fi
-  chmod 0644 "$out"
-  echo "instalado: $out  (path=$BIN)"
 }
 
-write_manifest "$HOME/.config/google-chrome/NativeMessagingHosts"
-if [[ -d "$HOME/.config/chromium" ]]; then
-  write_manifest "$HOME/.config/chromium/NativeMessagingHosts"
-fi
+MANIFEST_JSON="$(render_manifest)"
+
+for b in "${TARGET_BROWSERS[@]}"; do
+  cfg="$(browser_config_dir "$b")"
+  dir="$cfg/NativeMessagingHosts"
+  out="$dir/$HOST_MANIFEST_NAME"
+  if (( DRY_RUN == 1 )); then
+    echo "dry-run install ($b): would write $out (path=$BIN)"
+  else
+    mkdir -p "$dir"
+    printf '%s\n' "$MANIFEST_JSON" > "$out"
+    chmod 0644 "$out"
+    echo "installed ($b): $out (path=$BIN)"
+  fi
+done
 
 if [[ -z "$EXT_ID" ]]; then
   cat >&2 <<'EOF'
-install-host: paso siguiente (obligatorio para que Chrome acepte el anfitrión):
-  1. Abre chrome://extensions y activa «Modo de desarrollador».
-  2. «Cargar extensión descomprimida» → elige la carpeta extension/ de este repo.
-  3. Copia el ID (32 letras) y reejecuta:
+install-host: next step (required for the browser to accept the native host):
+  1. Open chrome://extensions and enable Developer mode.
+  2. Click "Load unpacked" and choose the extension/ folder (or load the packaged extension).
+  3. Copy the 32-character extension ID and re-run:
        extension/install-host.sh --extension-id <ID>
-  4. Recarga la extensión si Chrome la tenía abierta.
+  4. Reload the extension if the browser already had it open.
 EOF
 fi
-echo "install-host: listo. Prueba: abre una pestaña http(s), pulsa el icono de Begira y «Compartir esta pestaña»."
+if (( DRY_RUN == 1 )); then
+  echo "install-host: dry-run complete (no files modified)."
+else
+  echo "install-host: done. Open an http(s) tab, click the Begira icon, and share the tab."
+fi

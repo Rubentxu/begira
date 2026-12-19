@@ -11,7 +11,7 @@ Cada fila cita su declaración o fuente. Las secciones 1 y 3 nacen de las declar
 | Mensajes al anfitrión despachados por `TabHostState::handle_message` | 14 |
 | Respuestas del anfitrión declaradas | 16 |
 | Tipos de respuesta observados en `extension/background.js` | 5 |
-| Mensajes extensión→anfitrión declarados en `extension/background.js` | 3 |
+| Mensajes extensión→anfitrión declarados en `extension/background.js` | 4 |
 | `kind` de evento en `validate_event` (`src/tabhost.rs`) | 4 |
 | Listas de claves `EVENT_KEYS` en `extension/background.js` | 5 |
 | `kind` emitidos desde `extension/content.js` | 4 |
@@ -27,20 +27,20 @@ Fuente: la tabla declarada `INCOMING_MESSAGES` en `src/tabhost.rs` (bloque BEG-1
 
 | `type` entrante | Manejador declarado | Claves permitidas | Fuente de la declaración |
 |---|---|---|---|
-| `grant` | `handle_grant` | `type`, `tabId`, `origin`, `documentId`, `pathname`, `capabilities`, `gesture` | `src/tabhost.rs:107` |
-| `change` | `handle_change` | `type`, `tabId`, `origin`, `documentId`, `event` | `src/tabhost.rs:108` |
-| `revoke` | `handle_revoke` | `type`, `tabId`, `reason` | `src/tabhost.rs:109` |
-| `delegate-silent` | `handle_delegate_silent` | `type`, `silent` | `src/tabhost.rs:110` |
-| `delegate-present` | `handle_delegate_present` | `type`, `toolName`, `intention` | `src/tabhost.rs:111` |
-| `delegate-grant` | `handle_delegate_grant` | `type`, `toolName`, `identity`, `generation`, `intention`, `confirm`, `ttlMs` | `src/tabhost.rs:112` |
-| `delegate-authorize` | `handle_delegate_authorize` | `type`, `token` | `src/tabhost.rs:113` |
-| `delegate-complete` | `handle_delegate_complete` | `type`, `token`, `verified` | `src/tabhost.rs:114` |
-| `delegate-uncertain` | `handle_delegate_uncertain` | `type`, `token`, `reason` | `src/tabhost.rs:115` |
-| `delegate-reconcile` | `handle_delegate_reconcile` | `type`, `token`, `verified` | `src/tabhost.rs:116` |
-| `delegate-revoke` | `handle_delegate_revoke` | `type`, `token` | `src/tabhost.rs:117` |
-| `delegate-document` | `handle_delegate_document` | `type`, `documentId` | `src/tabhost.rs:118` |
-| `delegate-status` | `handle_delegate_status` | `type` | `src/tabhost.rs:119` |
-| `status` | `handle_status` | `type` | `src/tabhost.rs:120` |
+| `grant` | `handle_grant` | `type`, `tabId`, `origin`, `documentId`, `pathname`, `capabilities`, `gesture` | `src/tabhost.rs:111` |
+| `change` | `handle_change` | `type`, `tabId`, `origin`, `documentId`, `event` | `src/tabhost.rs:112` |
+| `revoke` | `handle_revoke` | `type`, `tabId`, `reason` | `src/tabhost.rs:113` |
+| `delegate-silent` | `handle_delegate_silent` | `type`, `silent` | `src/tabhost.rs:114` |
+| `delegate-present` | `handle_delegate_present` | `type`, `toolName`, `intention` | `src/tabhost.rs:115` |
+| `delegate-grant` | `handle_delegate_grant` | `type`, `toolName`, `identity`, `generation`, `intention`, `confirm`, `ttlMs` | `src/tabhost.rs:116` |
+| `delegate-authorize` | `handle_delegate_authorize` | `type`, `token` | `src/tabhost.rs:117` |
+| `delegate-complete` | `handle_delegate_complete` | `type`, `token`, `verified` | `src/tabhost.rs:118` |
+| `delegate-uncertain` | `handle_delegate_uncertain` | `type`, `token`, `reason` | `src/tabhost.rs:119` |
+| `delegate-reconcile` | `handle_delegate_reconcile` | `type`, `token`, `verified` | `src/tabhost.rs:120` |
+| `delegate-revoke` | `handle_delegate_revoke` | `type`, `token` | `src/tabhost.rs:121` |
+| `delegate-document` | `handle_delegate_document` | `type`, `documentId` | `src/tabhost.rs:122` |
+| `delegate-status` | `handle_delegate_status` | `type` | `src/tabhost.rs:123` |
+| `status` | `handle_status` | `type` | `src/tabhost.rs:124` |
 
 ### Respuestas del anfitrión
 
@@ -48,22 +48,22 @@ Fuente: la tabla declarada `HOST_RESPONSES` con las constantes `RESP_*` en `src/
 
 | `type` de respuesta | Constructor declarado | Fuente de la declaración |
 |---|---|---|
-| `delegate-status` | `handle_delegate_status` | `src/tabhost.rs:125` |
-| `granted` | `handle_grant` | `src/tabhost.rs:126` |
-| `accepted` | `handle_change` | `src/tabhost.rs:127` |
-| `revoked` | `handle_revoke` | `src/tabhost.rs:128` |
-| `status` | `status_reply` | `src/tabhost.rs:129` |
-| `delegate-silent-set` | `handle_delegate_silent` | `src/tabhost.rs:130` |
-| `delegate-presented` | `handle_delegate_present` | `src/tabhost.rs:131` |
-| `delegate-granted` | `handle_delegate_grant` | `src/tabhost.rs:132` |
-| `delegate-authorized` | `handle_delegate_authorize` | `src/tabhost.rs:133` |
-| `delegate-completed` | `handle_delegate_complete` | `src/tabhost.rs:134` |
-| `delegate-uncertain` | `handle_delegate_uncertain` | `src/tabhost.rs:135` |
-| `delegate-reconciled` | `handle_delegate_reconcile` | `src/tabhost.rs:136` |
-| `delegate-revoked` | `handle_delegate_revoke` | `src/tabhost.rs:137` |
-| `delegate-document-changed` | `handle_delegate_document` | `src/tabhost.rs:138` |
-| `rejected` | `reject` | `src/tabhost.rs:139` |
-| `rejected` | `run_stdio` | `src/tabhost.rs:140` |
+| `delegate-status` | `handle_delegate_status` | `src/tabhost.rs:129` |
+| `granted` | `handle_grant` | `src/tabhost.rs:130` |
+| `accepted` | `handle_change` | `src/tabhost.rs:131` |
+| `revoked` | `handle_revoke` | `src/tabhost.rs:132` |
+| `status` | `status_reply` | `src/tabhost.rs:133` |
+| `delegate-silent-set` | `handle_delegate_silent` | `src/tabhost.rs:134` |
+| `delegate-presented` | `handle_delegate_present` | `src/tabhost.rs:135` |
+| `delegate-granted` | `handle_delegate_grant` | `src/tabhost.rs:136` |
+| `delegate-authorized` | `handle_delegate_authorize` | `src/tabhost.rs:137` |
+| `delegate-completed` | `handle_delegate_complete` | `src/tabhost.rs:138` |
+| `delegate-uncertain` | `handle_delegate_uncertain` | `src/tabhost.rs:139` |
+| `delegate-reconciled` | `handle_delegate_reconcile` | `src/tabhost.rs:140` |
+| `delegate-revoked` | `handle_delegate_revoke` | `src/tabhost.rs:141` |
+| `delegate-document-changed` | `handle_delegate_document` | `src/tabhost.rs:142` |
+| `rejected` | `reject` | `src/tabhost.rs:143` |
+| `rejected` | `run_stdio` | `src/tabhost.rs:144` |
 
 ### Tipos de respuesta que la extensión observa
 
@@ -71,11 +71,11 @@ Fuente: la declaración `HOST_RESPONSES_OBSERVED` en `extension/background.js` (
 
 | `type` observado | Fuente de la declaración |
 |---|
-| `granted` | `extension/background.js:40` |
-| `accepted` | `extension/background.js:40` |
-| `status` | `extension/background.js:40` |
-| `revoked` | `extension/background.js:40` |
-| `rejected` | `extension/background.js:40` |
+| `granted` | `extension/background.js:42` |
+| `accepted` | `extension/background.js:42` |
+| `status` | `extension/background.js:42` |
+| `revoked` | `extension/background.js:42` |
+| `rejected` | `extension/background.js:42` |
 
 ### Mensajes que la extensión envía al anfitrión
 
@@ -83,14 +83,15 @@ Fuente: la declaración `HOST_OUTGOING` en `extension/background.js` (bloque BEG
 
 | `type` enviado | Claves de primer nivel | Claves de `event` | Fuente de la declaración |
 |---|---|---|---|
-| `grant` | `type`, `tabId`, `origin`, `documentId`, `pathname`, `capabilities`, `gesture` | — | `extension/background.js:36` |
-| `change` | `type`, `tabId`, `origin`, `documentId`, `event` | `kind`, `supported`, `surface`, `enumerable`, `tools` | `extension/background.js:37` |
-| `revoke` | `type`, `tabId`, `reason` | — | `extension/background.js:38` |
+| `status` | `type` | — | `extension/background.js:37` |
+| `grant` | `type`, `tabId`, `origin`, `documentId`, `pathname`, `capabilities`, `gesture` | — | `extension/background.js:38` |
+| `change` | `type`, `tabId`, `origin`, `documentId`, `event` | `kind`, `supported`, `surface`, `enumerable`, `tools` | `extension/background.js:39` |
+| `revoke` | `type`, `tabId`, `reason` | — | `extension/background.js:40` |
 
 ### Capacidades cerradas
 
-- Rust (`ALLOWED_CAPABILITIES`): `route`, `focus`, `control` — `src/tabhost.rs:82`
-- Extensión (`ALLOWED_CAPABILITIES`): `route`, `focus`, `control` — `extension/background.js:25`
+- Rust (`ALLOWED_CAPABILITIES`): `route`, `focus`, `control` — `src/tabhost.rs:86`
+- Extensión (`ALLOWED_CAPABILITIES`): `route`, `focus`, `control` — `extension/background.js:26`
 
 ### Sub-objetos JSON de la respuesta `status`
 
@@ -112,11 +113,11 @@ Fuentes: las declaraciones `EVENT_KINDS` en `src/tabhost.rs` y `EVENT_KEYS` en `
 
 | `kind` (anfitrión) | Claves en `validate_event` | Claves en `validateEvent` (contexto) | Fuente anfitrión | Fuente extensión |
 |---|---|---|---|---|
-| `route` | `kind`, `pathname`, `queryKeys`, `hashRoute` | `kind`, `pathname`, `queryKeys`, `hashRoute` (`extension/background.js:27`) | `src/tabhost.rs:149` | `extension/background.js:27` |
-| `focus` | `kind`, `focused`, `visibility` | `kind`, `focused`, `visibility` (`extension/background.js:28`) | `src/tabhost.rs:150` | `extension/background.js:28` |
-| `control` | `kind`, `phase`, `tag`, `role` | `kind`, `phase`, `tag`, `role` (`extension/background.js:29`) | `src/tabhost.rs:151` | `extension/background.js:29` |
-| `webmcp` | — | `kind`, `supported`, `surface`, `enumerable`, `tools` (`extension/background.js:30`) | `src/tabhost.rs:152` | `extension/background.js:30` |
-| `tool` | — (sin entrada en `EVENT_KINDS`) | `name`, `kind`, `origin`, `frame`, `description`, `params`, `effects`, `effectsStatus`, `formId`, `formName`, `formLinked` | — | `extension/background.js:31` |
+| `route` | `kind`, `pathname`, `queryKeys`, `hashRoute` | `kind`, `pathname`, `queryKeys`, `hashRoute` (`extension/background.js:28`) | `src/tabhost.rs:153` | `extension/background.js:28` |
+| `focus` | `kind`, `focused`, `visibility` | `kind`, `focused`, `visibility` (`extension/background.js:29`) | `src/tabhost.rs:154` | `extension/background.js:29` |
+| `control` | `kind`, `phase`, `tag`, `role` | `kind`, `phase`, `tag`, `role` (`extension/background.js:30`) | `src/tabhost.rs:155` | `extension/background.js:30` |
+| `webmcp` | — | `kind`, `supported`, `surface`, `enumerable`, `tools` (`extension/background.js:31`) | `src/tabhost.rs:156` | `extension/background.js:31` |
+| `tool` | — (sin entrada en `EVENT_KINDS`) | `name`, `kind`, `origin`, `frame`, `description`, `params`, `effects`, `effectsStatus`, `formId`, `formName`, `formLinked` | — | `extension/background.js:32` |
 
 #### `kind` emitidos desde el contenido
 
@@ -133,12 +134,12 @@ Fuente: literales `type: "begira-…"` y comparaciones `msg.type ===/!== "begira
 
 | `type` | Apariciones (fichero:línea) |
 |---|
-| `begira-change` | `extension/background.js:459`, `extension/content.js:353` |
-| `begira-get-state` | `extension/background.js:519`, `extension/background.js:541`, `extension/popup.js:122` |
-| `begira-probe` | `extension/background.js:420`, `extension/content.js:575` |
-| `begira-refresh-webmcp` | `extension/background.js:311`, `extension/content.js:579` |
-| `begira-share` | `extension/background.js:523`, `extension/background.js:540`, `extension/popup.js:129` |
-| `begira-stop` | `extension/background.js:376`, `extension/background.js:529`, `extension/background.js:540`, `extension/content.js:577`, `extension/popup.js:137` |
+| `begira-change` | `extension/background.js:633`, `extension/content.js:353` |
+| `begira-get-state` | `extension/background.js:699`, `extension/background.js:721`, `extension/popup.js:172` |
+| `begira-probe` | `extension/background.js:594`, `extension/content.js:575` |
+| `begira-refresh-webmcp` | `extension/background.js:450`, `extension/content.js:579` |
+| `begira-share` | `extension/background.js:703`, `extension/background.js:720`, `extension/popup.js:179` |
+| `begira-stop` | `extension/background.js:549`, `extension/background.js:709`, `extension/background.js:720`, `extension/content.js:577`, `extension/popup.js:187` |
 
 ## 3. JSON wire (`src/jsonwire.rs`)
 

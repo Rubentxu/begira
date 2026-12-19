@@ -67,6 +67,10 @@ use crate::jsonwire::{
 /// Tamaño máximo de un mensaje Native Messaging aceptado (1 MiB es el
 /// límite del protocolo; aquí acotamos mucho antes).
 pub const MAX_MESSAGE_BYTES: u32 = 1_048_576;
+/// Binary version exposed in `status` replies (BEG-158).
+pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Native Messaging contract version exposed in `status` replies (BEG-158).
+pub const HOST_CONTRACT_VERSION: u32 = 1;
 /// Capacidades observables cerradas de esta entrega.
 // BEG-117:DECLARATIONS-BEGIN — Declaraciones explícitas de contrato
 // anfitrión↔extensión (fuente de verdad consumida por este módulo y
@@ -371,10 +375,13 @@ impl TabHostState {
         let delegate_json = self.delegate.status_json(std::time::Instant::now());
         match self.grant.as_ref() {
             Some(g) => format!(
-                "{{\"type\":\"{}\",\"sharing\":true,\"tabId\":{},\"origin\":{},\
+                "{{\"type\":\"{}\",\"hostVersion\":{},\"contractVersion\":{},\
+                 \"sharing\":true,\"tabId\":{},\"origin\":{},\
                  \"documentId\":{},\"pathname\":{},\"capabilities\":{},\
                  \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{},\"delegate\":{}}}",
                 RESP_STATUS,
+                json_string(HOST_VERSION),
+                HOST_CONTRACT_VERSION,
                 g.tab_id,
                 json_string(&g.origin),
                 json_string(&g.document_id),
@@ -387,10 +394,13 @@ impl TabHostState {
                 delegate_json
             ),
             None => format!(
-                "{{\"type\":\"{}\",\"sharing\":false,\"tabId\":null,\"origin\":null,\
+                "{{\"type\":\"{}\",\"hostVersion\":{},\"contractVersion\":{},\
+                 \"sharing\":false,\"tabId\":null,\"origin\":null,\
                  \"documentId\":null,\"pathname\":null,\"capabilities\":[],\
                  \"seq\":{},\"accepted\":{},\"rejected\":{},\"webmcp\":{},\"delegate\":{}}}",
                 RESP_STATUS,
+                json_string(HOST_VERSION),
+                HOST_CONTRACT_VERSION,
                 self.seq,
                 self.accepted,
                 self.rejected,
@@ -940,6 +950,21 @@ mod tests {
         let mut s = TabHostState::default();
         let reply = s.handle_message("{\"type\":\"status\"}");
         assert!(reply.contains("\"sharing\":false"), "reply={reply}");
+        let expected_version = format!("\"hostVersion\":\"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(reply.contains(&expected_version), "reply={reply}");
+        let expected_contract = format!("\"contractVersion\":{HOST_CONTRACT_VERSION}");
+        assert!(reply.contains(&expected_contract), "reply={reply}");
+    }
+
+    #[test]
+    fn status_with_grant_exposes_version_and_contract() {
+        let mut s = granted();
+        let reply = s.handle_message("{\"type\":\"status\"}");
+        assert!(reply.contains("\"sharing\":true"), "reply={reply}");
+        let expected_version = format!("\"hostVersion\":\"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(reply.contains(&expected_version), "reply={reply}");
+        let expected_contract = format!("\"contractVersion\":{HOST_CONTRACT_VERSION}");
+        assert!(reply.contains(&expected_contract), "reply={reply}");
     }
 
     #[test]

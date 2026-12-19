@@ -16,6 +16,7 @@
   "use strict";
 
   var HOST_NAME = "com.begira.tab";
+  var EXPECTED_CONTRACT_VERSION = 1;
   // BEG-117:DECLARATIONS-BEGIN — Declaraciones explícitas de contrato
   // con el anfitrión (fuente de verdad consumida por validateEvent,
   // postToHost y el listener del puerto, y leída por
@@ -33,6 +34,7 @@
            "formId", "formName", "formLinked"],
   };
   var HOST_OUTGOING = {
+    status: { claves: ["type"], event: null },
     grant: { claves: ["type", "tabId", "origin", "documentId", "pathname", "capabilities", "gesture"], event: null },
     change: { claves: ["type", "tabId", "origin", "documentId", "event"], event: EVENT_KEYS.webmcp },
     revoke: { claves: ["type", "tabId", "reason"], event: null },
@@ -198,31 +200,153 @@
     return "unknown-event-kind";
   }
 
+  function parseVersionCore(version) {
+    if (typeof version !== "string") return null;
+    var m = version.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?/);
+    if (!m) return null;
+    return {
+      major: Number(m[1]),
+      minor: Number(m[2]),
+      patch: m[3] !== undefined ? Number(m[3]) : 0,
+    };
+  }
+
+  function versionsDifferMaterially(hostVersion, extensionVersion) {
+    var h = parseVersionCore(hostVersion);
+    var e = parseVersionCore(extensionVersion);
+    if (!h || !e) return false;
+    return h.major !== e.major || h.minor !== e.minor;
+  }
+
+  function makeUnknownCompatibility(expectedContractVersion) {
+    return {
+      status: "unknown",
+      compatible: null,
+      code: null,
+      hostVersion: null,
+      contractVersion: null,
+      expectedContractVersion: expectedContractVersion,
+      warning: null,
+    };
+  }
+
+  // Evaluate native host version/contract compatibility from a status
+  // (or pre-handshake rejected) reply. Fail-closed on missing or
+  // mismatched contractVersion.
+  function evaluateHostCompatibility(msg, expectedContractVersion, extensionVersion) {
+    var expected = typeof expectedContractVersion === "number"
+      ? expectedContractVersion : EXPECTED_CONTRACT_VERSION;
+    if (!isPlainObject(msg)) {
+      return {
+        status: "contract-missing",
+        compatible: false,
+        code: "host-contract-missing",
+        hostVersion: null,
+        contractVersion: null,
+        expectedContractVersion: expected,
+        warning: "Native host did not report contractVersion (expected v" + expected + "). Update the begira binary and re-run extension/install-host.sh.",
+      };
+    }
+    var hostVersion = typeof msg.hostVersion === "string" && msg.hostVersion.trim().length > 0
+      ? msg.hostVersion.trim() : null;
+    var contractVersion = typeof msg.contractVersion === "number" && Number.isInteger(msg.contractVersion)
+      ? msg.contractVersion : null;
+    if (msg.type === "rejected" || contractVersion === null) {
+      return {
+        status: "contract-missing",
+        compatible: false,
+        code: "host-contract-missing",
+        hostVersion: hostVersion,
+        contractVersion: null,
+        expectedContractVersion: expected,
+        warning: "Native host did not report contractVersion (expected v" + expected + "). Update the begira binary and re-run extension/install-host.sh.",
+      };
+    }
+    if (contractVersion !== expected) {
+      return {
+        status: "contract-mismatch",
+        compatible: false,
+        code: "host-contract-mismatch",
+        hostVersion: hostVersion,
+        contractVersion: contractVersion,
+        expectedContractVersion: expected,
+        warning: "Native host contract v" + contractVersion + " does not match extension contract v" + expected + ". Update begira or reload the matching extension and re-run extension/install-host.sh.",
+      };
+    }
+    if (versionsDifferMaterially(hostVersion, extensionVersion)) {
+      return {
+        status: "version-mismatch",
+        compatible: true,
+        code: "host-version-mismatch",
+        hostVersion: hostVersion,
+        contractVersion: contractVersion,
+        expectedContractVersion: expected,
+        warning: "Native host version " + hostVersion + " differs from extension version " + extensionVersion + " (contract v" + contractVersion + " matches). Rebuild begira or update the extension if behavior differs.",
+      };
+    }
+    return {
+      status: "compatible",
+      compatible: true,
+      code: null,
+      hostVersion: hostVersion,
+      contractVersion: contractVersion,
+      expectedContractVersion: expected,
+      warning: null,
+    };
+  }
+
   function createBackground(chromeApi, opts) {
     opts = opts || {};
     var setTimeoutFn = opts.setTimeoutFn || setTimeout;
     var reconnectDelayMs = typeof opts.reconnectDelayMs === "number"
       ? opts.reconnectDelayMs : 1000;
+    var expectedContractVersion = typeof opts.expectedContractVersion === "number"
+      ? opts.expectedContractVersion : EXPECTED_CONTRACT_VERSION;
+    var extensionVersion = typeof opts.extensionVersion === "string"
+      ? opts.extensionVersion
+      : (chromeApi && chromeApi.runtime && typeof chromeApi.runtime.getManifest === "function"
+          ? ((chromeApi.runtime.getManifest() || {}).version || null)
+          : null);
 
     var grant = null;
     var port = null;
+    var portGeneration = 0;
     var portConnected = false;
+    var grantSentOnPort = false;
     var reconnectAttempts = 0;
     var reconnectTimer = null;
     var lastError = null;
     var lastHostReply = null;
+    var hostCompatibility = makeUnknownCompatibility(expectedContractVersion);
 
     // BEG-010 — resumen WebMCP para el panel. La autoridad del
     // catálogo es el anfitrión (status.webmcp); aquí solo se
     // conserva la última instantánea aceptada de esta concesión.
     var EMPTY_WEBMCP = { supported: false, surface: "none", enumerable: false, tools: [] };
 
+    function copyCompatibility() {
+      return {
+        status: hostCompatibility.status,
+        compatible: hostCompatibility.compatible,
+        code: hostCompatibility.code,
+        hostVersion: hostCompatibility.hostVersion,
+        contractVersion: hostCompatibility.contractVersion,
+        expectedContractVersion: hostCompatibility.expectedContractVersion,
+        warning: hostCompatibility.warning,
+      };
+    }
+
     function getState() {
+      var compat = copyCompatibility();
       if (!grant) {
         return {
           sharing: false, tabId: null, origin: null, documentId: null,
           pathname: null, capabilities: [], subFrameCount: 0,
           hasHistory: false, hostConnected: portConnected,
+          expectedContractVersion: expectedContractVersion,
+          hostVersion: compat.hostVersion,
+          contractVersion: compat.contractVersion,
+          hostCompatibility: compat,
           lastError: lastError, lastHostReply: lastHostReply,
           webmcp: EMPTY_WEBMCP,
         };
@@ -232,7 +356,12 @@
         documentId: grant.documentId, pathname: grant.pathname,
         capabilities: grant.capabilities.slice(),
         subFrameCount: grant.subFrameCount, hasHistory: grant.hasHistory,
-        hostConnected: portConnected, lastError: lastError,
+        hostConnected: portConnected,
+        expectedContractVersion: expectedContractVersion,
+        hostVersion: compat.hostVersion,
+        contractVersion: compat.contractVersion,
+        hostCompatibility: compat,
+        lastError: lastError,
         lastHostReply: lastHostReply,
         webmcp: grant.webmcp || EMPTY_WEBMCP,
       };
@@ -245,6 +374,13 @@
       var declarada = message && HOST_OUTGOING[message.type];
       if (!declarada || !keysSubset(message, declarada.claves)) {
         lastError = "host-contract-violation";
+        return false;
+      }
+      // BEG-158: fail-closed gate. Never send grant or page change
+      // data until the native host confirms a compatible contract;
+      // status (handshake) and revoke (stop sharing) always pass.
+      if ((message.type === "grant" || message.type === "change") &&
+          hostCompatibility.compatible !== true) {
         return false;
       }
       try {
@@ -295,7 +431,10 @@
     function sendGrantAndSnapshotToHost() {
       if (!grant) return false;
       var sent = sendGrantToHost();
-      if (sent) sendWebmcpToHost();
+      if (sent) {
+        grantSentOnPort = true;
+        sendWebmcpToHost();
+      }
       return sent;
     }
 
@@ -329,9 +468,15 @@
         return false;
       }
       port = p;
+      portGeneration += 1;
+      var myPortGen = portGeneration;
       portConnected = true;
+      grantSentOnPort = false;
+      hostCompatibility = makeUnknownCompatibility(expectedContractVersion);
       if (p.onMessage && typeof p.onMessage.addListener === "function") {
         p.onMessage.addListener(function (msg) {
+          if (myPortGen !== portGeneration) return;
+          if (port !== p && !(port === null && msg && msg.type === "revoked")) return;
           lastHostReply = msg || null;
           // Solo una respuesta del anfitrión prueba que volvió: ahí
           // se reinicia el contador de reconexiones.
@@ -339,19 +484,47 @@
               msg.type !== "rejected") {
             reconnectAttempts = 0;
           }
-          if (msg && msg.type === "rejected") lastError = String(msg.reason || "rejected");
+          if (msg && msg.type === "status") {
+            hostCompatibility = evaluateHostCompatibility(
+              msg, expectedContractVersion, extensionVersion,
+            );
+            if (hostCompatibility.compatible === false) {
+              lastError = hostCompatibility.code;
+              return;
+            }
+            if (lastError === "host-contract-missing" ||
+                lastError === "host-contract-mismatch") {
+              lastError = null;
+            }
+            // BEG-043: reconectar no basta con el grant; la instantánea
+            // WebMCP vigente se reenvía en el mismo puerto, tras el grant.
+            if (grant && !grantSentOnPort) sendGrantAndSnapshotToHost();
+            return;
+          }
+          if (msg && msg.type === "rejected") {
+            if (hostCompatibility.compatible === null) {
+              hostCompatibility = evaluateHostCompatibility(
+                msg, expectedContractVersion, extensionVersion,
+              );
+              lastError = hostCompatibility.code;
+              return;
+            }
+            lastError = String(msg.reason || "rejected");
+          }
         });
       }
       if (p.onDisconnect && typeof p.onDisconnect.addListener === "function") {
         p.onDisconnect.addListener(function () {
+          if (port !== p) return;
+          port = null;
           portConnected = false;
-          if (port === p) port = null;
+          grantSentOnPort = false;
           scheduleReconnect();
         });
       }
-      // BEG-043: reconectar no basta con el grant; la instantánea
-      // WebMCP vigente se reenvía en el mismo puerto, tras el grant.
-      if (grant) sendGrantAndSnapshotToHost();
+      // BEG-158: probe host version and contract before sending grant or
+      // any page data.
+      postToHost({ type: "status" });
       return true;
     }
 
@@ -393,6 +566,7 @@
         port = null;
       }
       portConnected = false;
+      grantSentOnPort = false;
       reconnectAttempts = 0;
       return { ok: true, state: getState() };
     }
@@ -467,6 +641,9 @@
         lastError = reason;
         return reason;
       }
+      if (hostCompatibility.compatible === false) {
+        return hostCompatibility.code || "host-contract-mismatch";
+      }
       if (msg.event.kind === "route") grant.pathname = msg.event.pathname;
       if (msg.event.kind === "webmcp") {
         // Solo se conserva tras validar (arriba): el panel muestra
@@ -485,6 +662,9 @@
             };
           }),
         };
+      }
+      if (hostCompatibility.compatible === null) {
+        return "host-version-pending";
       }
       var sent = postToHost({
         type: "change", tabId: grant.tabId, origin: grant.origin,
@@ -575,8 +755,10 @@
   globalThis.__begiraBackgroundFactory = {
     createBackground: createBackground,
     validateEvent: validateEvent,
+    evaluateHostCompatibility: evaluateHostCompatibility,
     originOf: originOf,
     HOST_NAME: HOST_NAME,
+    EXPECTED_CONTRACT_VERSION: EXPECTED_CONTRACT_VERSION,
   };
 
   // ── Cableado real en Chromium (service worker MV3) ──

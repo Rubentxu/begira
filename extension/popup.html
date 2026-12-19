@@ -13,6 +13,7 @@
     button { padding: 6px 10px; cursor: pointer; }
     .note { font-size: 11.5px; color: #444; margin-top: 8px; }
     .error { color: #a00; font-size: 12px; margin-top: 6px; }
+    .warning { color: #7a4b00; background: #fff4d6; border: 1px solid #e6c465; border-radius: 4px; padding: 6px 8px; font-size: 12px; margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -30,6 +31,7 @@
     <button id="btn-compartir" type="button">Compartir esta pestaña</button>
     <button id="btn-parar" type="button">Dejar de compartir</button>
   </div>
+  <div id="host-warning" class="warning" role="alert" hidden></div>
   <div id="error" class="error" role="alert"></div>
   <p class="note">Solo se comparte el marco principal de esta pestaña:
     ruta, foco y control. Nunca valores de formulario ni cuerpos de red.
